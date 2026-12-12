@@ -1,0 +1,565 @@
+// Package agent runs the `towerhound-agent run` loops: heartbeat, command polling and collection/ingest.
+// The agent listens on no port; all traffic is outbound through api.Client.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/api"
+	"github.com/TowerHound/TowerHound_Agent/internal/collector"
+	"github.com/TowerHound/TowerHound_Agent/internal/command"
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
+	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/spool"
+	"github.com/TowerHound/TowerHound_Agent/internal/state"
+	"github.com/TowerHound/TowerHound_Agent/internal/trust"
+	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
+)
+
+// ExitRevoked protocol §4.2: agent_revoked → exit code 78 (systemd RestartPreventExitStatus=78).
+const ExitRevoked = 78
+
+// ErrRevoked means the agent credentials were revoked.
+var ErrRevoked = errors.New("agent identity revoked (server was removed from the panel)")
+
+// ExecutorMissing: commands are not executed in this version (planned: command executor).
+const ExecutorMissing = "this agent version has no command executor; the command was verified but not executed"
+
+// Agent is the running agent.
+type Agent struct {
+	Paths       config.Paths
+	Config      *config.Agent
+	Client      *api.Client
+	Engine      scanner.Engine
+	Runner      scanner.Runner // Engine if nil
+	Probe       hostinfo.Probe
+	CommandKeys trust.KeySet
+	Log         *slog.Logger
+
+	state *state.Store
+	spool *spool.Spool
+	coll  *collector.Collector
+
+	mu             sync.Mutex
+	intervals      api.Intervals
+	longPollWait   int
+	lastList       *scanner.List
+	sendTargets    bool
+	suspendedUntil time.Time
+	unknownSince   time.Time
+	updateLogged   bool
+	startedAt      time.Time
+
+	wakeHeartbeat chan struct{}
+	wakePoll      chan struct{}
+	wakeCollect   chan struct{}
+	cancel        context.CancelCauseFunc
+	revokeOnce    sync.Once
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// sleep waits for d or until woken; returns false if the context is done.
+func sleep(ctx context.Context, d time.Duration, wake <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	case <-wake:
+	}
+	return true
+}
+
+// Run starts the loops; returns nil when the context is done and ErrRevoked when the identity is revoked.
+func (a *Agent) Run(ctx context.Context) error {
+	if b, err := os.ReadFile(a.Paths.RevokedFile()); err == nil {
+		a.Log.Error("this server was removed from the panel; to reconnect run `towerhound-agent enroll --token … --reinstall`", "revoked", string(b))
+		return ErrRevoked
+	}
+	if a.Runner == nil {
+		a.Runner = a.Engine
+	}
+	var err error
+	if a.state, err = state.Open(a.Paths.StateFile()); err != nil {
+		return err
+	}
+	if a.spool, err = spool.New(a.Paths.SpoolDir()); err != nil {
+		return err
+	}
+	a.coll = &collector.Collector{Runner: a.Runner, Spool: a.spool, State: a.state, Log: a.Log}
+	a.intervals = api.DefaultIntervals
+	a.startedAt = time.Now()
+	a.revokeOnce = sync.Once{}
+	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	_ = a.state.Update(func(s *state.State) { s.StartedAt = a.startedAt.Unix() })
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	a.cancel = cancel
+	defer cancel(nil)
+	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
+
+	var wg sync.WaitGroup
+	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop} {
+		wg.Add(1)
+		go func() { defer wg.Done(); loop(ctx) }()
+	}
+	wg.Wait()
+	if errors.Is(context.Cause(ctx), ErrRevoked) {
+		return ErrRevoked
+	}
+	return nil
+}
+
+func (a *Agent) getIntervals() api.Intervals {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.intervals
+}
+
+func (a *Agent) suspended() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Until(a.suspendedUntil)
+}
+
+// revoke handles protocol §4.2 agent_revoked: write the revoked file and stop all loops.
+func (a *Agent) revoke(e *api.Error) {
+	a.revokeOnce.Do(func() { a.doRevoke(e) })
+}
+
+func (a *Agent) doRevoke(e *api.Error) {
+	msg := fmt.Sprintf("%s %s: %s\n", time.Now().UTC().Format(time.RFC3339), e.Code, e.Message)
+	_ = fsutil.WriteFileAtomic(a.Paths.RevokedFile(), []byte(msg), 0o600)
+	a.Log.Error("server was removed from the panel; agent is stopping", "code", e.Code)
+	a.cancel(ErrRevoked)
+}
+
+// backoffFor picks the wait duration per the protocol §4.2 table and updates state where needed.
+func (a *Agent) backoffFor(loop string, err error, b *api.Backoff) time.Duration {
+	e, ok := api.AsError(err)
+	if !ok {
+		d := b.Next()
+		a.Log.Warn("API unreachable", "loop", loop, "err", err, "retry_in", d.Round(time.Second))
+		return d
+	}
+	if e.Code != api.CodeUnknownAgent {
+		a.mu.Lock()
+		a.unknownSince = time.Time{}
+		a.mu.Unlock()
+	}
+	var d time.Duration
+	switch e.Code {
+	case api.CodeAgentRevoked:
+		a.revoke(e)
+		return 0
+	case api.CodeUnknownAgent:
+		a.mu.Lock()
+		if a.unknownSince.IsZero() {
+			a.unknownSince = time.Now()
+		}
+		since := time.Since(a.unknownSince)
+		a.mu.Unlock()
+		if since > 24*time.Hour {
+			a.revoke(e)
+			return 0
+		}
+		d = b.NextCapped(30 * time.Minute)
+	case api.CodeBadSignature:
+		d = b.NextCapped(30 * time.Minute)
+	case api.CodeRateLimited, api.CodeMaintenance:
+		if d = e.RetryAfter(); d == 0 {
+			d = b.Next()
+		}
+	case api.CodeOrganizationSuspended:
+		d = time.Hour
+		a.mu.Lock()
+		a.suspendedUntil = time.Now().Add(d)
+		a.mu.Unlock()
+	case api.CodeAgentUpgradeRequired:
+		signal(a.wakeHeartbeat)
+		d = b.Next()
+	default:
+		d = b.Next()
+	}
+	a.Log.Warn("API error", "loop", loop, "status", e.HTTPStatus, "code", e.Code, "message", e.Message, "retry_in", d.Round(time.Second))
+	return d
+}
+
+// ---- heartbeat ----
+
+func (a *Agent) heartbeatLoop(ctx context.Context) {
+	b := api.NewBackoff()
+	for ctx.Err() == nil {
+		wait := time.Duration(a.getIntervals().Heartbeat) * time.Second
+		if err := a.heartbeat(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			wait = a.backoffFor("heartbeat", err, b)
+			_ = a.state.Update(func(s *state.State) { s.LastHeartbeatErr = err.Error() })
+		} else {
+			b.Reset()
+		}
+		if !sleep(ctx, wait, a.wakeHeartbeat) {
+			return
+		}
+	}
+}
+
+func (a *Agent) heartbeat(ctx context.Context) error {
+	pol := policy.Load(a.Paths.PolicyFile())
+	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
+	sha := hostinfo.TargetsSHA256(targets)
+	var lastSHA string
+	a.state.View(func(s state.State) { lastSHA = s.ScanTargetsSHA256 })
+	a.mu.Lock()
+	withItems := sha != lastSHA || a.sendTargets
+	a.mu.Unlock()
+
+	req := api.HeartbeatRequest{
+		Agent:       a.agentInfo(),
+		Host:        a.Probe.Host(),
+		Scanner:     a.scannerInfo(ctx),
+		Policy:      pol.Info(),
+		ScanTargets: hostinfo.BuildScanTargets(targets, withItems),
+		Disk:        a.Probe.Disk("/", a.Engine.Dir),
+		Spool:       a.spool.Stats(),
+		Clock:       api.ClockInfo{OffsetSeconds: a.Client.ClockOffset()},
+	}
+	resp, err := a.Client.Heartbeat(ctx, req)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.intervals = resp.Intervals.Clamp()
+	a.longPollWait = resp.LongPoll.MaxWait
+	a.sendTargets = resp.SendScanTargets
+	a.suspendedUntil = time.Time{}
+	a.unknownSince = time.Time{}
+	logUpdate := len(resp.Update) > 0 && string(resp.Update) != "null" && !a.updateLogged
+	if logUpdate {
+		a.updateLogged = true
+	}
+	a.mu.Unlock()
+	if logUpdate {
+		a.Log.Info("API offered a new version; self-update is not available in this version (planned: installer, systemd unit and self-update)")
+	}
+	var resend []string
+	for _, id := range resp.ResendReports {
+		if scanner.ValidScanID(id) {
+			resend = append(resend, id)
+		}
+	}
+	_ = a.state.Update(func(s *state.State) {
+		s.LastHeartbeatAt = time.Now().Unix()
+		s.LastHeartbeatErr = ""
+		if withItems {
+			s.ScanTargetsSHA256 = sha
+		}
+		for _, id := range resend {
+			s.ForgetReport(id)
+		}
+	})
+	if len(resend) > 0 {
+		a.Log.Info("API requested reports again", "scan_ids", resend)
+		signal(a.wakeCollect)
+	}
+	if resp.PendingCommands > 0 {
+		signal(a.wakePoll)
+	}
+	a.Log.Debug("heartbeat", "pending_commands", resp.PendingCommands, "targets_sent", withItems)
+	return nil
+}
+
+func (a *Agent) agentInfo() api.AgentInfo {
+	return api.AgentInfo{
+		Version: version.Version, Channel: a.Config.Channel, StartedAt: a.startedAt.Unix(),
+		AutoUpdate: a.Config.AutoUpdate, Update: &api.UpdateInfo{LastAttempt: nil},
+	}
+}
+
+// scannerInfo returns scanner info from the last list output; reads it once if not yet available.
+func (a *Agent) scannerInfo(ctx context.Context) api.ScannerInfo {
+	return ScannerInfo(ctx, a.Engine, a.Runner, a.Paths, a.cachedList)
+}
+
+func (a *Agent) cachedList(ctx context.Context) (*scanner.List, error) {
+	a.mu.Lock()
+	l := a.lastList
+	a.mu.Unlock()
+	if l != nil {
+		return l, nil
+	}
+	l, err := scanner.ReadList(ctx, a.Runner)
+	if err == nil {
+		a.setList(l)
+	}
+	return l, err
+}
+
+func (a *Agent) setList(l *scanner.List) {
+	a.mu.Lock()
+	a.lastList = l
+	a.mu.Unlock()
+}
+
+// ScannerInfo builds the scanner block for enroll and heartbeat.
+func ScannerInfo(ctx context.Context, m scanner.Engine, r scanner.Runner, paths config.Paths, list func(context.Context) (*scanner.List, error)) api.ScannerInfo {
+	var meta struct {
+		InstalledByTowerHound bool `json:"installed_by_towerhound"`
+	}
+	if b, err := os.ReadFile(paths.ScannerMetaFile()); err == nil {
+		_ = json.Unmarshal(b, &meta)
+	}
+	info := api.ScannerInfo{InstalledByTowerHound: meta.InstalledByTowerHound}
+	if !m.Available() {
+		return info
+	}
+	if list == nil {
+		list = func(ctx context.Context) (*scanner.List, error) { return scanner.ReadList(ctx, r) }
+	}
+	l, err := list(ctx)
+	if err != nil {
+		return info
+	}
+	str := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return &s
+	}
+	active := len(l.Active)
+	info.Available = true
+	info.Version, info.SigVersion, info.SchemaVersion = str(l.ScannerVer), str(l.SigVersion), str(l.SchemaVersion)
+	info.ActiveScans = &active
+	if at, ok := m.SigUpdatedAt(); ok {
+		info.SigUpdatedAt = &at
+	}
+	return info
+}
+
+// ---- commands ----
+
+func (a *Agent) commandLoop(ctx context.Context) {
+	b := api.NewBackoff()
+	for ctx.Err() == nil {
+		if d := a.suspended(); d > 0 {
+			if !sleep(ctx, d, nil) {
+				return
+			}
+			continue
+		}
+		a.resendResults(ctx)
+		a.mu.Lock()
+		wait := a.longPollWait
+		a.mu.Unlock()
+		env, err := a.Client.NextCommand(ctx, wait)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if !sleep(ctx, a.backoffFor("commands", err, b), nil) {
+				return
+			}
+			continue
+		}
+		b.Reset()
+		if env == nil {
+			if !sleep(ctx, time.Duration(a.getIntervals().CommandPoll)*time.Second, a.wakePoll) {
+				return
+			}
+			continue
+		}
+		a.handleCommand(ctx, env) // then poll again immediately (drain the queue)
+	}
+}
+
+func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
+	now := a.Client.Now()
+	p, rj := command.VerifyEnvelope(env, a.CommandKeys, a.Config.AgentID, now)
+	if rj != nil {
+		lvl := slog.LevelWarn
+		if rj.Code == command.CodeBadSignature || rj.Code == command.CodeWrongAgent {
+			lvl = slog.LevelError // security event
+		}
+		a.Log.Log(ctx, lvl, "command rejected", "id", env.ID, "key_id", env.KeyID, "code", rj.Code, "reason", rj.Message)
+		if ulid.Valid(env.ID) {
+			a.finish(ctx, env.ID, api.CommandResult{Status: "rejected", FinishedAt: now.Unix(), Error: rj.APIError()})
+		}
+		return
+	}
+	by := ""
+	if p.RequestedBy != nil {
+		by = p.RequestedBy.Name
+	}
+	a.Log.Info("command received", "id", p.ID, "action", p.Action, "requested_by", by)
+
+	// 6. redelivery: execute at most once.
+	var rec *state.Command
+	a.state.View(func(s state.State) {
+		if c := s.Commands[p.ID]; c != nil {
+			cp := *c
+			rec = &cp
+		}
+	})
+	if rec != nil {
+		if rec.Status == "started" {
+			a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: rec.At, FinishedAt: now.Unix(),
+				Execution: &api.Execution{Argv: []string{"scanner"}},
+				Error:     &api.CommandError{Code: command.CodeAgentRestarted, Message: "agent restarted during execution; result unknown"}})
+			return
+		}
+		a.Log.Info("command already processed; resending stored result", "id", p.ID)
+		a.send(ctx, p.ID, rec.Result)
+		return
+	}
+	// 7–9. allowlist, policy, arguments.
+	chk := command.Checker{Policy: policy.Load(a.Paths.PolicyFile()), ScannerDir: a.Engine.Dir}
+	v, rj := chk.Check(p)
+	if rj != nil {
+		a.Log.Warn("command rejected", "id", p.ID, "action", p.Action, "code", rj.Code, "reason", rj.Message)
+		a.finish(ctx, p.ID, api.CommandResult{Status: "rejected", FinishedAt: now.Unix(), Error: rj.APIError()})
+		return
+	}
+	// 10. scanner engine.
+	if !a.Engine.Available() {
+		a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: now.Unix(), FinishedAt: now.Unix(),
+			Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeScannerUnavailable, Message: "scanner engine not found: " + a.Engine.Bin()}})
+		return
+	}
+	// 11. execution: not available in this version. Even a verified command is not run; the result is explicitly failed/exec_error.
+	a.Log.Warn("command verified but no executor available", "id", p.ID, "argv", v.Argv)
+	a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: now.Unix(), FinishedAt: now.Unix(),
+		Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeExecError, Message: ExecutorMissing}})
+}
+
+// finish writes the result to disk first (so redelivery sends the identical result), then sends it.
+func (a *Agent) finish(ctx context.Context, id string, res api.CommandResult) {
+	res.V = 1
+	body, err := json.Marshal(res)
+	if err != nil {
+		a.Log.Error("failed to encode result", "id", id, "err", err)
+		return
+	}
+	_ = a.state.Update(func(s *state.State) {
+		s.Commands[id] = &state.Command{Status: "finished", Result: body, At: time.Now().Unix()}
+	})
+	a.send(ctx, id, body)
+}
+
+func (a *Agent) send(ctx context.Context, id string, body []byte) {
+	err := a.Client.SendResultRaw(ctx, id, body)
+	mark := func(fn func(*state.Command)) {
+		_ = a.state.Update(func(s *state.State) {
+			if c := s.Commands[id]; c != nil {
+				fn(c)
+			}
+		})
+	}
+	switch {
+	case err == nil:
+		mark(func(c *state.Command) { c.Delivered = true })
+	case api.IsCode(err, api.CodeNotFound):
+		a.Log.Warn("command not found in API; result marked undeliverable", "id", id)
+		mark(func(c *state.Command) { c.Undeliverable = true })
+	case api.IsCode(err, api.CodeResultConflict):
+		a.Log.Warn("command is already in a different terminal state in API", "id", id)
+		mark(func(c *state.Command) { c.Delivered = true })
+	case api.IsCode(err, api.CodeAgentRevoked):
+		e, _ := api.AsError(err)
+		a.revoke(e)
+	default:
+		a.Log.Warn("failed to send command result; will retry", "id", id, "err", err)
+	}
+}
+
+// resendResults retries undelivered results.
+func (a *Agent) resendResults(ctx context.Context) {
+	type pending struct {
+		id   string
+		body []byte
+	}
+	var ps []pending
+	a.state.View(func(s state.State) {
+		for id, c := range s.Commands {
+			if c.Status == "finished" && !c.Delivered && !c.Undeliverable && len(ps) < 20 {
+				ps = append(ps, pending{id, c.Result})
+			}
+		}
+	})
+	for _, p := range ps {
+		a.send(ctx, p.id, p.body)
+	}
+}
+
+// ---- collection ----
+
+func (a *Agent) collectLoop(ctx context.Context) {
+	b := api.NewBackoff()
+	lastPrune := time.Time{}
+	for ctx.Err() == nil {
+		if d := a.suspended(); d > 0 {
+			if !sleep(ctx, d, nil) {
+				return
+			}
+			continue
+		}
+		res, err := a.coll.Collect(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.Log.Warn("failed to collect scanner output", "err", err)
+		} else {
+			a.setList(res.List)
+			if res.Batches > 0 {
+				a.Log.Info("ingest batch prepared", "batches", res.Batches, "reports", res.Reports)
+			}
+		}
+		iv := a.getIntervals()
+		wait := time.Duration(iv.IngestIdle) * time.Second
+		var lastScan int64
+		a.state.View(func(s state.State) { lastScan = s.LastScanCommandAt })
+		if (res != nil && res.Active) || time.Since(time.Unix(lastScan, 0)) < 2*time.Minute {
+			wait = time.Duration(iv.IngestActive) * time.Second
+		}
+		if _, ferr := a.coll.Flush(ctx, a.Client); ferr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(ferr, collector.ErrStop) {
+				wait = 0
+			} else {
+				wait = a.backoffFor("ingest", ferr, b)
+			}
+		} else {
+			b.Reset()
+		}
+		if time.Since(lastPrune) > time.Hour {
+			lastPrune = time.Now()
+			a.spool.PruneRejected(time.Now())
+			_ = a.state.Update(func(s *state.State) { s.Prune(time.Now()) })
+		}
+		if !sleep(ctx, wait, a.wakeCollect) {
+			return
+		}
+	}
+}

@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.2",
+  "type": "report_list",
+  "scanner": {
+    "name": "Scanner Engine",
+    "version": "2.0.1",
+    "sig_version": "2026120390478"
+  },
+  "host": {
+    "hostname": "server1.example",
+    "host_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+  },
+  "active": [
+    {
+      "scan_id": "261205-2029.1698579",
+      "state": "running",
+      "pid": 1698631,
+      "ppid": 1698577,
+      "path": "/var/www/vhosts/big-site.example.com/",
+      "started": "Dec 05 2026 20:29:26 +0000",
+      "started_epoch": 1796502566,
+      "elapsed_seconds": 6,
+      "engine": "native",
+      "hash_type": "md5",
+      "workers": 8,
+      "sig_version": "2026120390478",
+      "quarantine_enabled": false,
+      "total_files": 12232,
+      "total_hits": 0,
+      "total_cleaned": null,
+      "total_quarantined": null,
+      "eta": 85,
+      "progress": {
+        "position": 800,
+        "total": 12232
+      }
+    }
+  ],
+  "stopped": [],
+  "reports": [
+    {
+      "scan_id": "261205-2029.1694636",
+      "path": "/home/exampleuser/",
+      "started": "Dec  5 2026 20:29:04 +0000",
+      "started_epoch": 1796502544,
+      "completed_epoch": 1796502553,
+      "elapsed_seconds": 9,
+      "sig_version": "2026120390478",
+      "quarantine_enabled": false,
+      "total_files": 252,
+      "total_hits": 0,
+      "total_cleaned": 0,
+      "total_quarantined": 0,
+      "completed": "Dec  5 2026 20:29:13 +0000",
+      "engine": "native",
+      "hash_type": "md5"
+    },
+    {
+      "scan_id": "261205-2028.1690581",
+      "path": "/var/www/vhosts/example.org/",
+      "started": "Dec  5 2026 20:28:19 +0000",
+      "started_epoch": 1796502499,
+      "completed_epoch": 1796502509,
+      "elapsed_seconds": 10,
+      "sig_version": "2026120390478",
+      "quarantine_enabled": false,
+      "total_files": 146,
+      "total_hits": 0,
+      "total_cleaned": 0,
+      "total_quarantined": 0,
+      "completed": "Dec  5 2026 20:28:29 +0000",
+      "engine": "native",
+      "hash_type": "md5"
+    },
+    {
+      "scan_id": "261205-2028.1687211",
+      "path": "/var/www/vhosts/example.com/",
+      "started": "Dec  5 2026 20:28:09 +0000",
+      "started_epoch": 1796502489,
+      "completed_epoch": 1796502499,
+      "elapsed_seconds": 10,
+      "sig_version": "2026120390478",
+      "quarantine_enabled": false,
+      "total_files": 148,
+      "total_hits": 2,
+      "total_cleaned": 0,
+      "total_quarantined": 0,
+      "completed": "Dec  5 2026 20:28:19 +0000",
+      "engine": "native",
+      "hash_type": "md5"
+    }
+  ]
+}

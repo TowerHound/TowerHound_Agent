@@ -1,0 +1,237 @@
+package api
+
+import "encoding/json"
+
+// Intervals are loop intervals in seconds (protocol §5.2).
+type Intervals struct {
+	Heartbeat    int `json:"heartbeat"`
+	CommandPoll  int `json:"command_poll"`
+	IngestActive int `json:"ingest_active"`
+	IngestIdle   int `json:"ingest_idle"`
+}
+
+// DefaultIntervals are used until the API responds.
+var DefaultIntervals = Intervals{Heartbeat: 60, CommandPoll: 10, IngestActive: 30, IngestIdle: 300}
+
+// Clamp clamps to the protocol bounds; zero/missing values fall back to defaults.
+func (i Intervals) Clamp() Intervals {
+	c := func(v, def, lo, hi int) int {
+		if v <= 0 {
+			v = def
+		}
+		return min(max(v, lo), hi)
+	}
+	d := DefaultIntervals
+	return Intervals{
+		Heartbeat:    c(i.Heartbeat, d.Heartbeat, 30, 600),
+		CommandPoll:  c(i.CommandPoll, d.CommandPoll, 5, 300),
+		IngestActive: c(i.IngestActive, d.IngestActive, 10, 300),
+		IngestIdle:   c(i.IngestIdle, d.IngestIdle, 60, 3600),
+	}
+}
+
+// AgentInfo is the agent block in enroll and heartbeat.
+type AgentInfo struct {
+	Version    string      `json:"version"`
+	Channel    string      `json:"channel,omitempty"`
+	StartedAt  int64       `json:"started_at,omitempty"`
+	AutoUpdate bool        `json:"auto_update"`
+	Update     *UpdateInfo `json:"update,omitempty"`
+}
+
+// UpdateInfo is heartbeat agent.update; LastAttempt is sent as null when there has been no attempt.
+type UpdateInfo struct {
+	LastAttempt *UpdateAttempt `json:"last_attempt"`
+}
+
+// UpdateAttempt follows protocol §8.4 (updates are not implemented in this version; the field layout is in place).
+type UpdateAttempt struct {
+	Version string  `json:"version"`
+	At      int64   `json:"at"`
+	Result  string  `json:"result"`
+	Error   *string `json:"error"`
+}
+
+// HostInfo is the server inventory.
+type HostInfo struct {
+	Hostname      string `json:"hostname"`
+	MachineIDHash string `json:"machine_id_hash"`
+	OSID          string `json:"os_id"`
+	OSVersion     string `json:"os_version"`
+	Kernel        string `json:"kernel,omitempty"`
+	Arch          string `json:"arch"`
+	PanelType     string `json:"panel_type"`
+	UptimeSeconds int64  `json:"uptime_seconds"`
+}
+
+// ScannerInfo is the scanner engine status. If available=false, the other fields are null.
+type ScannerInfo struct {
+	Available             bool    `json:"available"`
+	Version               *string `json:"version"`
+	SigVersion            *string `json:"sig_version"`
+	SigUpdatedAt          *int64  `json:"sig_updated_at"`
+	SchemaVersion         *string `json:"schema_version"`
+	InstalledByTowerHound bool    `json:"installed_by_towerhound"`
+	ActiveScans           *int    `json:"active_scans,omitempty"`
+}
+
+// EnrollRequest is the POST /enroll body.
+type EnrollRequest struct {
+	V               int         `json:"v"`
+	Token           string      `json:"token"`
+	PublicKey       string      `json:"public_key"`
+	ReplaceExisting bool        `json:"replace_existing"`
+	Agent           AgentInfo   `json:"agent"`
+	Host            HostInfo    `json:"host"`
+	Scanner         ScannerInfo `json:"scanner"`
+}
+
+// EnrollResponse is the 201 response.
+type EnrollResponse struct {
+	AgentID        string `json:"agent_id"`
+	KeyFingerprint string `json:"key_fingerprint"`
+	Server         struct {
+		Name         string `json:"name"`
+		Organization struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"organization"`
+	} `json:"server"`
+	Intervals  Intervals `json:"intervals"`
+	ServerTime int64     `json:"server_time"`
+}
+
+// PolicyInfo is the heartbeat policy block (protocol §6.5).
+type PolicyInfo struct {
+	Mode           string   `json:"mode"`
+	Allow          []string `json:"allow"`
+	ExtraScanRoots []string `json:"extra_scan_roots"`
+	SHA256         *string  `json:"sha256"`
+	Error          string   `json:"error,omitempty"`
+}
+
+// ScanTarget is a discovered scan root.
+type ScanTarget struct {
+	Path  string `json:"path"`
+	Kind  string `json:"kind"`
+	Owner string `json:"owner,omitempty"`
+}
+
+// ScanTargets is heartbeat scan_targets; Items is sent only when the digest has changed.
+type ScanTargets struct {
+	SHA256    string       `json:"sha256"`
+	Count     int          `json:"count"`
+	Items     []ScanTarget `json:"items,omitempty"`
+	Truncated bool         `json:"truncated,omitempty"`
+}
+
+// DiskInfo is the usage of a mount point.
+type DiskInfo struct {
+	Path       string `json:"path"`
+	TotalBytes uint64 `json:"total_bytes"`
+	FreeBytes  uint64 `json:"free_bytes"`
+}
+
+// SpoolInfo describes pending ingest batches.
+type SpoolInfo struct {
+	PendingBatches  int   `json:"pending_batches"`
+	Bytes           int64 `json:"bytes"`
+	RejectedBatches int   `json:"rejected_batches"`
+}
+
+// ClockInfo is the clock skew.
+type ClockInfo struct {
+	OffsetSeconds int64 `json:"offset_seconds"`
+}
+
+// HeartbeatRequest is the POST /heartbeat body.
+type HeartbeatRequest struct {
+	V           int         `json:"v"`
+	Agent       AgentInfo   `json:"agent"`
+	Host        HostInfo    `json:"host"`
+	Scanner     ScannerInfo `json:"scanner"`
+	Policy      PolicyInfo  `json:"policy"`
+	ScanTargets ScanTargets `json:"scan_targets"`
+	Disk        []DiskInfo  `json:"disk"`
+	Spool       SpoolInfo   `json:"spool"`
+	Clock       ClockInfo   `json:"clock"`
+}
+
+// HeartbeatResponse is the 200 response.
+type HeartbeatResponse struct {
+	ServerTime int64     `json:"server_time"`
+	Status     string    `json:"status"`
+	Intervals  Intervals `json:"intervals"`
+	LongPoll   struct {
+		MaxWait int `json:"max_wait"`
+	} `json:"long_poll"`
+	PendingCommands int             `json:"pending_commands"`
+	CommandsEnabled bool            `json:"commands_enabled"`
+	SendScanTargets bool            `json:"send_scan_targets"`
+	ResendReports   []string        `json:"resend_reports"`
+	Update          json.RawMessage `json:"update"` // signed manifest; verification is handled by the updater
+}
+
+// CommandEnvelope is the envelope in the GET /commands/next 200 response.
+type CommandEnvelope struct {
+	ID      string `json:"id"`
+	KeyID   string `json:"key_id"`
+	Payload string `json:"payload"`
+	Sig     string `json:"sig"`
+}
+
+// CommandError is the error field of a result (protocol §6.6).
+type CommandError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// CommandResult is the POST /commands/{id}/result body; fields are filled according to status.
+// Execution fields are kept separate because exit_code is "null if the command could not be run".
+type CommandResult struct {
+	V          int             `json:"v"`
+	Status     string          `json:"status"`
+	StartedAt  int64           `json:"started_at,omitempty"`
+	FinishedAt int64           `json:"finished_at,omitempty"`
+	Execution  *Execution      `json:"-"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      *CommandError   `json:"error,omitempty"`
+}
+
+// Execution holds the fields shared by succeeded/failed.
+type Execution struct {
+	ExitCode        *int     `json:"exit_code"`
+	Argv            []string `json:"argv"`
+	Output          string   `json:"output,omitempty"`
+	OutputTruncated bool     `json:"output_truncated"`
+}
+
+// MarshalJSON merges the Execution fields into the flat body.
+func (r CommandResult) MarshalJSON() ([]byte, error) {
+	type plain CommandResult
+	base, err := json.Marshal(plain(r))
+	if err != nil || r.Execution == nil {
+		return base, err
+	}
+	ex, err := json.Marshal(r.Execution)
+	if err != nil {
+		return nil, err
+	}
+	// Merge the two objects: {...base} + {...ex}
+	return append(append(base[:len(base)-1:len(base)-1], ','), ex[1:]...), nil
+}
+
+// IngestResponse is the 200/202 response.
+type IngestResponse struct {
+	BatchID    string `json:"batch_id"`
+	Status     string `json:"status"`
+	Documents  int    `json:"documents"`
+	ReceivedAt int64  `json:"received_at"`
+}
+
+// DeregisterRequest is the POST /deregister body.
+type DeregisterRequest struct {
+	V            int    `json:"v"`
+	Reason       string `json:"reason"`
+	PurgeScanner bool   `json:"purge_scanner"`
+}

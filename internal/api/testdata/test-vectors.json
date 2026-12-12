@@ -1,0 +1,98 @@
+{
+  "_comment": "TowerHound agent protocol v1 test vectors (test keys only). Identical to the protocol spec vectors.",
+  "command": {
+    "name": "quarantine",
+    "payload_json": "{\"v\":1,\"id\":\"01JF9A2C4E6G8J0K2M4P6R8T0V\",\"agent_id\":\"01JF8Q3T5V7X9Z1B3D5F7H9K2M\",\"action\":\"quarantine\",\"args\":{\"scan_id\":\"261205-2034.1737497\"},\"issued_at\":1796503000,\"expires_at\":1796503900,\"requested_by\":{\"id\":\"01JD0P2R4T6V8X0Z2B4D6F8H0J\",\"name\":\"Jane Doe\"}}",
+    "signed_message_prefix": "towerhound-command-v1\n",
+    "envelope": {
+      "id": "01JF9A2C4E6G8J0K2M4P6R8T0V",
+      "key_id": "cmd-test-1",
+      "payload": "eyJ2IjoxLCJpZCI6IjAxSkY5QTJDNEU2RzhKMEsyTTRQNlI4VDBWIiwiYWdlbnRfaWQiOiIwMUpGOFEzVDVWN1g5WjFCM0Q1RjdIOUsyTSIsImFjdGlvbiI6InF1YXJhbnRpbmUiLCJhcmdzIjp7InNjYW5faWQiOiIyNjEyMDUtMjAzNC4xNzM3NDk3In0sImlzc3VlZF9hdCI6MTc5NjUwMzAwMCwiZXhwaXJlc19hdCI6MTc5NjUwMzkwMCwicmVxdWVzdGVkX2J5Ijp7ImlkIjoiMDFKRDBQMlI0VDZWOFgwWjJCNEQ2RjhIMEoiLCJuYW1lIjoiSmFuZSBEb2UifX0=",
+      "sig": "F1BhQUH0DJL2SsEYnjQhVIam261CquQSkFC7Jh23r4FIKcg8hYiLYBHmyhd18Rb1hGPaHubAvmIGc7njvffXBw=="
+    }
+  },
+  "keys": {
+    "agent": {
+      "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+    },
+    "command": {
+      "key_id": "cmd-test-1",
+      "public_key": "Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=",
+      "seed_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    "release": {
+      "key_id": "rel-test-1",
+      "public_key": "JUO5L/EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0=",
+      "seed_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    }
+  },
+  "release": {
+    "name": "manifest_0.2.0",
+    "payload_json": "{\"v\":1,\"product\":\"towerhound-agent\",\"version\":\"0.2.0\",\"channel\":\"stable\",\"released_at\":1796600000,\"scanner_version\":\"2.0.1\",\"min_from_version\":\"0.1.0\",\"artifacts\":{\"linux-amd64\":{\"url\":\"https://get.towerhound.com/agent/0.2.0/towerhound-agent-linux-amd64\",\"sha256\":\"e13fe14606ab7de126acdb632145cd899dbc2f60878c94d203c814f684d1b153\",\"size\":10485760}},\"revoke_key_ids\":[]}",
+    "signed_message_prefix": "towerhound-release-v1\n",
+    "envelope": {
+      "key_id": "rel-test-1",
+      "manifest": "eyJ2IjoxLCJwcm9kdWN0IjoidG93ZXJob3VuZC1hZ2VudCIsInZlcnNpb24iOiIwLjIuMCIsImNoYW5uZWwiOiJzdGFibGUiLCJyZWxlYXNlZF9hdCI6MTc5NjYwMDAwMCwic2Nhbm5lcl92ZXJzaW9uIjoiMi4wLjEiLCJtaW5fZnJvbV92ZXJzaW9uIjoiMC4xLjAiLCJhcnRpZmFjdHMiOnsibGludXgtYW1kNjQiOnsidXJsIjoiaHR0cHM6Ly9nZXQudG93ZXJob3VuZC5jb20vYWdlbnQvMC4yLjAvdG93ZXJob3VuZC1hZ2VudC1saW51eC1hbWQ2NCIsInNoYTI1NiI6ImUxM2ZlMTQ2MDZhYjdkZTEyNmFjZGI2MzIxNDVjZDg5OWRiYzJmNjA4NzhjOTRkMjAzYzgxNGY2ODRkMWIxNTMiLCJzaXplIjoxMDQ4NTc2MH19LCJyZXZva2Vfa2V5X2lkcyI6W119",
+      "manifest_sig": "7hKGoC6S+DzlFhXKNFULbeUBzyzsNGvaZyb2xdNKZy2ZAJyhp5bTGxKq63f8rmdSX3OOUf6HFUoAXaQ3L4IGCA=="
+    }
+  },
+  "requests": [
+    {
+      "name": "heartbeat",
+      "method": "POST",
+      "request_target": "/agent/v1/heartbeat",
+      "agent_id": "01JF8Q3T5V7X9Z1B3D5F7H9K2M",
+      "timestamp": "1796503000",
+      "nonce": "9f86d081884c7d659a2feaa0c55ad015",
+      "body": "{\"v\":1,\"agent\":{\"version\":\"0.1.0\",\"started_at\":1796490000,\"auto_update\":true},\"scanner\":{\"version\":\"2.0.1\",\"sig_version\":\"2026120390478\"}}",
+      "body_sha256": "62ecb0015901e569236fe415292d8052eaf45f398abaa25f288a22346b7d2ced",
+      "canonical_string": "TH-AGENT-REQ-V1\nPOST\n/agent/v1/heartbeat\n01JF8Q3T5V7X9Z1B3D5F7H9K2M\n1796503000\n9f86d081884c7d659a2feaa0c55ad015\n62ecb0015901e569236fe415292d8052eaf45f398abaa25f288a22346b7d2ced",
+      "signature": "DFTOkbdXymMnzQhTxM3ccQkjjoSjLJJ/ObUjda85pvk8rP9hbXXtuQZVjW6XuG8+eG9826gIIrsUMhuO109GAg==",
+      "headers": {
+        "X-TH-Agent": "01JF8Q3T5V7X9Z1B3D5F7H9K2M",
+        "X-TH-Content-SHA256": "62ecb0015901e569236fe415292d8052eaf45f398abaa25f288a22346b7d2ced",
+        "X-TH-Nonce": "9f86d081884c7d659a2feaa0c55ad015",
+        "X-TH-Signature": "DFTOkbdXymMnzQhTxM3ccQkjjoSjLJJ/ObUjda85pvk8rP9hbXXtuQZVjW6XuG8+eG9826gIIrsUMhuO109GAg==",
+        "X-TH-Timestamp": "1796503000"
+      }
+    },
+    {
+      "name": "commands_next_empty_body",
+      "method": "GET",
+      "request_target": "/agent/v1/commands/next?wait=0",
+      "agent_id": "01JF8Q3T5V7X9Z1B3D5F7H9K2M",
+      "timestamp": "1796503010",
+      "nonce": "3c59dc048e8850243be8079a5c74d079",
+      "body": "",
+      "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical_string": "TH-AGENT-REQ-V1\nGET\n/agent/v1/commands/next?wait=0\n01JF8Q3T5V7X9Z1B3D5F7H9K2M\n1796503010\n3c59dc048e8850243be8079a5c74d079\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "FgPaJU9q6KTMsimNk9LwqPFqMDWhfcxbmuAoXNAdMnpc4q1xqaa2yF+1Zp6/63rF+KQv7NkQ4hcfypr9PWz2Cw==",
+      "headers": {
+        "X-TH-Agent": "01JF8Q3T5V7X9Z1B3D5F7H9K2M",
+        "X-TH-Content-SHA256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "X-TH-Nonce": "3c59dc048e8850243be8079a5c74d079",
+        "X-TH-Signature": "FgPaJU9q6KTMsimNk9LwqPFqMDWhfcxbmuAoXNAdMnpc4q1xqaa2yF+1Zp6/63rF+KQv7NkQ4hcfypr9PWz2Cw==",
+        "X-TH-Timestamp": "1796503010"
+      }
+    },
+    {
+      "name": "enroll_no_agent_id",
+      "method": "POST",
+      "request_target": "/agent/v1/enroll",
+      "agent_id": "",
+      "timestamp": "1796502990",
+      "nonce": "b6d767d2f8ed5d21a44b0e5886680cb9",
+      "body": "{\"v\":1,\"token\":\"th_enr_7Hq2Lw9Xc4Vb8Nm1Pz6Rt3Ys5Ka0Dg2F\",\"public_key\":\"A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\",\"agent\":{\"version\":\"0.1.0\"}}",
+      "body_sha256": "f0cd14239bd4f49ffa700dfc6c5016622b330a197f9268be7a54c2d8cb4aaa6e",
+      "canonical_string": "TH-AGENT-REQ-V1\nPOST\n/agent/v1/enroll\n\n1796502990\nb6d767d2f8ed5d21a44b0e5886680cb9\nf0cd14239bd4f49ffa700dfc6c5016622b330a197f9268be7a54c2d8cb4aaa6e",
+      "signature": "TfRdA4A2vSRLJl6JJixg2SrX3iDlIeYVpO3NjgKz1+toytgk9/NH/tEbAQ0ZTDIt3qJ5UAXK5aD60LEMIWOgDg==",
+      "headers": {
+        "X-TH-Content-SHA256": "f0cd14239bd4f49ffa700dfc6c5016622b330a197f9268be7a54c2d8cb4aaa6e",
+        "X-TH-Nonce": "b6d767d2f8ed5d21a44b0e5886680cb9",
+        "X-TH-Signature": "TfRdA4A2vSRLJl6JJixg2SrX3iDlIeYVpO3NjgKz1+toytgk9/NH/tEbAQ0ZTDIt3qJ5UAXK5aD60LEMIWOgDg==",
+        "X-TH-Timestamp": "1796502990"
+      }
+    }
+  ]
+}

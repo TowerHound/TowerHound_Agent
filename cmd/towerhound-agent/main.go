@@ -1,0 +1,266 @@
+// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, uninstall, version.
+//
+// The agent only makes outbound HTTPS connections; it never listens on any port.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/agent"
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/identity"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/trust"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
+)
+
+const usage = `Usage: towerhound-agent [global flags] <command> [flags]
+
+Commands:
+  enroll --token th_enr_…   Generate a key pair and enroll this server in the panel
+         [--reinstall] [--api-url URL] [--proxy URL]
+  run                       Heartbeat, command polling and scan collection loops (systemd)
+  status [--json]           Local status (does not contact the API)
+  uninstall --yes           Remove from the panel (deregister) and delete agent files; the scanner engine and quarantine are kept
+  version                   Print version
+
+Global flags:
+  --config-dir DIR   (default /etc/towerhound, env TOWERHOUND_CONFIG_DIR)
+  --state-dir DIR    (default /var/lib/towerhound, env TOWERHOUND_STATE_DIR)
+  --log-level LEVEL  debug|info|warn|error (env TOWERHOUND_LOG_LEVEL)
+
+Exit codes: 0 success, 1 error, 2 usage error, 78 server removed from the panel (agent_revoked).
+`
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	g := flag.NewFlagSet("towerhound-agent", flag.ContinueOnError)
+	g.SetOutput(stderr)
+	g.Usage = func() { fmt.Fprint(stderr, usage) }
+	paths := config.Paths{}
+	g.StringVar(&paths.ConfigDir, "config-dir", envOr("TOWERHOUND_CONFIG_DIR", config.DefaultConfigDir), "")
+	g.StringVar(&paths.StateDir, "state-dir", envOr("TOWERHOUND_STATE_DIR", config.DefaultStateDir), "")
+	level := g.String("log-level", envOr("TOWERHOUND_LOG_LEVEL", "info"), "")
+	if err := g.Parse(args); err != nil {
+		return 2
+	}
+	var lv slog.Level
+	if err := lv.UnmarshalText([]byte(*level)); err != nil {
+		fmt.Fprintf(stderr, "invalid --log-level %q\n", *level)
+		return 2
+	}
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lv}))
+	rest := g.Args()
+	if len(rest) == 0 {
+		g.Usage()
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cmd, cargs := rest[0], rest[1:]
+	switch cmd {
+	case "version", "--version", "-v":
+		dev := ""
+		if trust.Dev {
+			dev = " (dev build: test keys embedded)"
+		}
+		fmt.Fprintf(stdout, "%s%s\n", version.UserAgent(), dev)
+		return 0
+	case "enroll":
+		return cmdEnroll(ctx, paths, cargs, stdout, stderr, log)
+	case "run":
+		return cmdRun(ctx, paths, cargs, stderr, log)
+	case "status":
+		return cmdStatus(paths, cargs, stdout, stderr)
+	case "uninstall":
+		return cmdUninstall(ctx, paths, cargs, stdout, stderr, log)
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	fmt.Fprintf(stderr, "unknown command %q\n\n%s", cmd, usage)
+	return 2
+}
+
+func cmdEnroll(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o agent.EnrollOptions
+	fs.StringVar(&o.Token, "token", "", "enrollment token (th_enr_…)")
+	fs.StringVar(&o.APIURL, "api-url", "", "API base URL (default "+config.DefaultAPIURL+")")
+	fs.StringVar(&o.Proxy, "proxy", "", "HTTPS proxy")
+	fs.BoolVar(&o.Reinstall, "reinstall", false, "replace this machine's existing enrollment")
+	if err := fs.Parse(args); err != nil || o.Token == "" || fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "usage: towerhound-agent enroll --token th_enr_… [--reinstall] [--api-url URL] [--proxy URL]")
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	resp, _, err := agent.Enroll(ctx, paths, o, hostinfo.Probe{MachineIDFile: paths.MachineIDFile()}, scanner.Engine{}, log)
+	if err != nil {
+		fmt.Fprintf(stderr, "enrollment failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Server enrolled.\n  agent_id:     %s\n  server:       %s\n  organization: %s\n  key:          %s\n  config:       %s\n",
+		resp.AgentID, resp.Server.Name, resp.Server.Organization.Name, resp.KeyFingerprint, paths.AgentFile())
+	return 0
+}
+
+func loadRuntime(paths config.Paths, log *slog.Logger) (*config.Agent, *identity.Key, error) {
+	cfg, err := config.LoadAgent(paths.AgentFile())
+	if err != nil {
+		return nil, nil, err
+	}
+	if !cfg.Enrolled() {
+		return nil, nil, config.ErrNotEnrolled
+	}
+	key, err := identity.Load(paths.KeyFile())
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot read agent key: %w", err)
+	}
+	return cfg, key, nil
+}
+
+func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Writer, log *slog.Logger) int {
+	if len(args) > 0 {
+		fmt.Fprintln(stderr, "usage: towerhound-agent run")
+		return 2
+	}
+	cfg, key, err := loadRuntime(paths, log)
+	if err != nil {
+		log.Error("failed to start", "err", err)
+		return 1
+	}
+	client, err := agent.NewClient(cfg, key, nil, log)
+	if err != nil {
+		log.Error("failed to start", "err", err)
+		return 1
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		log.Error("cannot create directories", "err", err)
+		return 1
+	}
+	a := &agent.Agent{
+		Paths: paths, Config: cfg, Client: client,
+		Engine:      scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin},
+		Probe:       hostinfo.Probe{MachineIDFile: paths.MachineIDFile()},
+		CommandKeys: trust.CommandKeys, Log: log,
+	}
+	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
+		return agent.ExitRevoked
+	} else if err != nil {
+		log.Error("agent stopped with error", "err", err)
+		return 1
+	}
+	log.Info("agent stopped")
+	return 0
+}
+
+func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	si, err := agent.Status(paths, trust.Dev)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot read status: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(si)
+		return 0
+	}
+	ts := func(u int64) string {
+		if u == 0 {
+			return "—"
+		}
+		t := time.Unix(u, 0)
+		return fmt.Sprintf("%s (%s ago)", t.UTC().Format("2006-01-02 15:04:05 UTC"), time.Since(t).Round(time.Second))
+	}
+	or := func(s, def string) string {
+		if s == "" {
+			return def
+		}
+		return s
+	}
+	fmt.Fprintf(stdout, "TowerHound agent %s\n", si.Version)
+	if si.DevBuild {
+		fmt.Fprintln(stdout, "  WARNING: dev build (test keys embedded) — do not use in production")
+	}
+	if !si.Enrolled {
+		fmt.Fprintln(stdout, "  Enrollment:   none (run `towerhound-agent enroll --token ...`)")
+	} else {
+		fmt.Fprintf(stdout, "  agent_id:     %s\n  Server:       %s / %s\n", si.AgentID, or(si.ServerName, "?"), or(si.Organization, "?"))
+	}
+	fmt.Fprintf(stdout, "  API:          %s\n", si.APIURL)
+	fmt.Fprintf(stdout, "  Key:          %s\n", or(si.KeyFingerprint, or(si.KeyError, "none")))
+	if si.Revoked != "" {
+		fmt.Fprintf(stdout, "  REVOKED:      %s\n", si.Revoked)
+	}
+	pol := "no local restriction (command mode set in the panel)"
+	if si.LocalPolicy {
+		pol = "policy.toml " + si.Policy.Mode + " [" + strings.Join(si.Policy.Allow, ", ") + "]"
+		if si.Policy.Error != "" {
+			pol += " — " + si.Policy.Error
+		}
+	}
+	fmt.Fprintf(stdout, "  Policy:       %s\n", pol)
+	scannerState := "not found"
+	if si.ScannerAvailable {
+		scannerState = "found"
+	}
+	fmt.Fprintf(stdout, "  scanner:      %s (%s)\n", scannerState, si.ScannerBinary)
+	fmt.Fprintf(stdout, "  Heartbeat:    %s\n", ts(si.LastHeartbeatAt))
+	if si.LastHeartbeatErr != "" {
+		fmt.Fprintf(stdout, "  Last error:   %s\n", si.LastHeartbeatErr)
+	}
+	fmt.Fprintf(stdout, "  Last ingest:  %s\n  Reports:      %d delivered\n  Spool:        %d pending (%d bytes), %d rejected\n",
+		ts(si.LastIngestAt), si.ReportsSent, si.Spool.PendingBatches, si.Spool.Bytes, si.Spool.RejectedBatches)
+	return 0
+}
+
+func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	yes := fs.Bool("yes", false, "confirm")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*yes {
+		fmt.Fprintf(stderr, "This removes the server from the panel and deletes the agent files under %s and %s.\nThe scanner engine and quarantine are left in place. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir)
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := agent.Uninstall(ctx, paths, nil, log); err != nil {
+		fmt.Fprintf(stderr, "uninstall failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "TowerHound agent uninstalled. The installer (planned) removes the binary and systemd unit.")
+	return 0
+}

@@ -1,0 +1,260 @@
+package agent
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/api"
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/identity"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/spool"
+	"github.com/TowerHound/TowerHound_Agent/internal/state"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
+)
+
+var tokenPattern = regexp.MustCompile(`^th_enr_[0-9A-Za-z]{32}$`)
+
+// NewClient builds a client from the config and key.
+func NewClient(cfg *config.Agent, key *identity.Key, rootCAs *x509.CertPool, log *slog.Logger) (*api.Client, error) {
+	return api.New(api.Options{BaseURL: cfg.APIURL, Signer: key, AgentID: cfg.AgentID, Proxy: cfg.Proxy, RootCAs: rootCAs, Logger: log})
+}
+
+// EnrollOptions holds the `enroll` flags.
+type EnrollOptions struct {
+	Token     string
+	APIURL    string // if empty, agent.toml / default
+	Proxy     string
+	Reinstall bool
+	RootCAs   *x509.CertPool // tests
+}
+
+// EnrollError is a human-readable error shown to the user (exit code 1).
+type EnrollError struct{ Msg string }
+
+func (e *EnrollError) Error() string { return e.Msg }
+
+// Enroll implements protocol §5.1: generates the key pair, writes it to disk, enrolls and writes agent.toml.
+func Enroll(ctx context.Context, paths config.Paths, opts EnrollOptions, probe hostinfo.Probe, engine scanner.Engine, log *slog.Logger) (*api.EnrollResponse, *config.Agent, error) {
+	if !tokenPattern.MatchString(opts.Token) {
+		return nil, nil, &EnrollError{"invalid enrollment token format (th_enr_ + 32 characters); get a new token from the panel"}
+	}
+	cfg, err := config.LoadAgent(paths.AgentFile())
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Enrolled() && !opts.Reinstall {
+		return nil, nil, &EnrollError{fmt.Sprintf("this server is already enrolled (agent_id %s); use --reinstall to replace the existing enrollment", cfg.AgentID)}
+	}
+	if opts.APIURL != "" {
+		cfg.APIURL = opts.APIURL
+	}
+	if opts.Proxy != "" {
+		cfg.Proxy = opts.Proxy
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		return nil, nil, err
+	}
+	// The new key is written to disk before the request (protocol §5.1) but replaces the existing agent.key only
+	// after enrollment succeeds: a failed --reinstall must not break the working identity.
+	key, err := identity.Generate()
+	if err != nil {
+		return nil, nil, err
+	}
+	newKey := paths.KeyFile() + ".new"
+	if err := key.Save(newKey); err != nil {
+		return nil, nil, fmt.Errorf("failed to write %s: %w", newKey, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(newKey)
+		}
+	}()
+	enrollCfg := *cfg
+	enrollCfg.AgentID = "" // enroll is signed without agent_id
+	client, err := NewClient(&enrollCfg, key, opts.RootCAs, log)
+	if err != nil {
+		return nil, nil, err
+	}
+	if engine.Dir == "" {
+		engine.Dir = cfg.ScannerDir
+	}
+	if engine.BinPath == "" {
+		engine.BinPath = cfg.ScannerBin
+	}
+	if probe.MachineIDFile == "" {
+		probe.MachineIDFile = paths.MachineIDFile()
+	}
+	req := api.EnrollRequest{
+		Token: opts.Token, PublicKey: key.PublicKeyBase64(), ReplaceExisting: opts.Reinstall,
+		Agent:   api.AgentInfo{Version: version.Version, Channel: cfg.Channel, AutoUpdate: cfg.AutoUpdate},
+		Host:    probe.Host(),
+		Scanner: ScannerInfo(ctx, engine, engine, paths, nil),
+	}
+	resp, err := client.Enroll(ctx, req)
+	if err != nil {
+		return nil, nil, enrollError(err)
+	}
+	if resp.KeyFingerprint != key.Fingerprint() {
+		return nil, nil, fmt.Errorf("key fingerprint reported by the API (%s) does not match the local key (%s)", resp.KeyFingerprint, key.Fingerprint())
+	}
+	if err := os.Rename(newKey, paths.KeyFile()); err != nil {
+		return nil, nil, fmt.Errorf("failed to move key into place: %w", err)
+	}
+	committed = true
+	cfg.AgentID = resp.AgentID
+	cfg.EnrolledAt = time.Now().Unix()
+	cfg.ServerName = resp.Server.Name
+	cfg.OrganizationName = resp.Server.Organization.Name
+	if err := cfg.Save(paths.AgentFile()); err != nil {
+		return nil, nil, err
+	}
+	_ = os.Remove(paths.RevokedFile())
+	return resp, cfg, nil
+}
+
+func enrollError(err error) error {
+	e, ok := api.AsError(err)
+	if !ok {
+		return fmt.Errorf("API unreachable: %w", err)
+	}
+	switch e.Code {
+	case api.CodeTokenInvalid:
+		return &EnrollError{"invalid enrollment token; get a new token from the panel"}
+	case api.CodeTokenExpired:
+		return &EnrollError{"enrollment token has expired (1 hour); get a new token from the panel"}
+	case api.CodeTokenUsed:
+		return &EnrollError{"enrollment token has already been used; get a new token from the panel"}
+	case api.CodeServerQuotaExceeded:
+		return &EnrollError{"server quota reached; increase the server count in the panel"}
+	case api.CodeOrganizationSuspended:
+		return &EnrollError{"organization is suspended; check the billing status in the panel"}
+	case api.CodeAlreadyEnrolled:
+		name := ""
+		if e.ExistingServer != nil {
+			name = e.ExistingServer.Name
+		}
+		return &EnrollError{fmt.Sprintf("this machine is already enrolled in the panel (%q); use --reinstall to replace the existing enrollment", name)}
+	case api.CodeValidationFailed:
+		return &EnrollError{fmt.Sprintf("API rejected the enrollment request: %s %v", e.Message, e.Fields)}
+	}
+	return err
+}
+
+// StatusInfo is the `status` output (does not contact the API).
+type StatusInfo struct {
+	Version          string         `json:"version"`
+	DevBuild         bool           `json:"dev_build"`
+	Enrolled         bool           `json:"enrolled"`
+	AgentID          string         `json:"agent_id,omitempty"`
+	APIURL           string         `json:"api_url"`
+	ServerName       string         `json:"server_name,omitempty"`
+	Organization     string         `json:"organization,omitempty"`
+	KeyFingerprint   string         `json:"key_fingerprint,omitempty"`
+	KeyError         string         `json:"key_error,omitempty"`
+	Revoked          string         `json:"revoked,omitempty"`
+	Policy           api.PolicyInfo `json:"policy"`
+	LocalPolicy      bool           `json:"local_policy"`
+	ScannerAvailable bool           `json:"scanner_available"`
+	ScannerBinary    string         `json:"scanner_binary"`
+	LastHeartbeatAt  int64          `json:"last_heartbeat_at,omitempty"`
+	LastHeartbeatErr string         `json:"last_heartbeat_error,omitempty"`
+	LastIngestAt     int64          `json:"last_ingest_at,omitempty"`
+	ReportsSent      int            `json:"reports_sent"`
+	Spool            api.SpoolInfo  `json:"spool"`
+}
+
+// Status builds a status summary from local files.
+func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
+	cfg, err := config.LoadAgent(paths.AgentFile())
+	if err != nil {
+		return nil, err
+	}
+	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
+	si := &StatusInfo{Version: version.Version, DevBuild: devBuild, Enrolled: cfg.Enrolled(), AgentID: cfg.AgentID, APIURL: cfg.APIURL,
+		ServerName: cfg.ServerName, Organization: cfg.OrganizationName,
+		ScannerAvailable: m.Available(), ScannerBinary: m.Bin()}
+	pol := policy.Load(paths.PolicyFile())
+	si.Policy, si.LocalPolicy = pol.Info(), pol.Local()
+	if k, err := identity.Load(paths.KeyFile()); err == nil {
+		si.KeyFingerprint = k.Fingerprint()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		si.KeyError = err.Error()
+	}
+	if b, err := os.ReadFile(paths.RevokedFile()); err == nil {
+		si.Revoked = strings.TrimSpace(string(b))
+	}
+	if _, err := os.Stat(paths.StateFile()); err == nil {
+		if st, err := state.Open(paths.StateFile()); err == nil {
+			st.View(func(s state.State) {
+				si.LastHeartbeatAt, si.LastHeartbeatErr, si.LastIngestAt, si.ReportsSent = s.LastHeartbeatAt, s.LastHeartbeatErr, s.LastIngestAt, len(s.ReportsSent)
+			})
+		}
+	}
+	si.Spool = (&spool.Spool{Dir: paths.SpoolDir()}).Stats()
+	return si, nil
+}
+
+// Uninstall sends deregister to the API (continues even if it fails), stops the service and removes the
+// agent's own files. the scanner engine and quarantine are left in place (the customer's files live there). Removing the
+// unit file and the binary is the installer's job (planned: installer, systemd unit and self-update).
+func Uninstall(ctx context.Context, paths config.Paths, rootCAs *x509.CertPool, log *slog.Logger) error {
+	cfg, err := config.LoadAgent(paths.AgentFile())
+	if err != nil {
+		return err
+	}
+	if cfg.Enrolled() {
+		if key, err := identity.Load(paths.KeyFile()); err != nil {
+			log.Warn("failed to read key; skipping deregister", "err", err)
+		} else if client, err := NewClient(cfg, key, rootCAs, log); err != nil {
+			log.Warn("failed to build client; skipping deregister", "err", err)
+		} else if err := client.Deregister(ctx, "uninstall", false); api.IsCode(err, api.CodeAgentRevoked) {
+			log.Info("server was already removed from the panel")
+		} else if err != nil {
+			log.Warn("deregister failed; the server will appear offline in the panel, remove it manually", "err", err)
+		} else {
+			log.Info("server removed from the panel (deregister)")
+		}
+	}
+	stopService(log)
+	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.PolicyFile()} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.RemoveAll(paths.StateDir); err != nil {
+		return err
+	}
+	_ = os.Remove(paths.ConfigDir) // if empty
+	log.Info("agent files removed; scanner engine and quarantine left in place", "config_dir", paths.ConfigDir, "state_dir", paths.StateDir)
+	return nil
+}
+
+// stopService stops and disables the systemd unit if present (best effort).
+func stopService(log *slog.Logger) {
+	const unit = "/etc/systemd/system/towerhound-agent.service"
+	if _, err := os.Stat(unit); err != nil {
+		return
+	}
+	for _, bin := range []string{"/usr/bin/systemctl", "/bin/systemctl"} {
+		if _, err := os.Stat(bin); err != nil {
+			continue
+		}
+		out, err := exec.Command(bin, "disable", "--now", "towerhound-agent.service").CombinedOutput()
+		if err != nil {
+			log.Warn("failed to stop service", "err", err, "output", strings.TrimSpace(string(out)))
+		}
+		return
+	}
+}

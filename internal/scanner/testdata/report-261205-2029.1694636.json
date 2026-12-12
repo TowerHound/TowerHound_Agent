@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.2",
+  "scanner": {
+    "name": "Scanner Engine",
+    "version": "2.0.1",
+    "engine": "native",
+    "hash_type": "md5",
+    "sig_version": "2026120390478"
+  },
+  "host": {
+    "hostname": "server1.example",
+    "host_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+  },
+  "reports": [
+    {
+      "scan_id": "261205-2029.1694636",
+      "type": "scan",
+      "path": "/home/exampleuser/",
+      "range_days": "all",
+      "started": "Dec  5 2026 20:29:04 +0000",
+      "started_epoch": 1796502544,
+      "completed": "Dec  5 2026 20:29:13 +0000",
+      "completed_epoch": 1796502553,
+      "elapsed_seconds": 9,
+      "filelist_seconds": 0,
+      "total_files": 252,
+      "total_hits": 0,
+      "total_cleaned": 0,
+      "total_quarantined": 0,
+      "quarantine_enabled": false,
+      "hits": [],
+      "summary": {
+        "total_hits": 0,
+        "total_quarantined": 0,
+        "total_cleaned": 0,
+        "quarantine_status": "None quarantined",
+        "by_type": {}
+      }
+    }
+  ]
+}

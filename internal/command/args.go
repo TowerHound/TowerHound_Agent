@@ -1,0 +1,255 @@
+package command
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+)
+
+// Validated is a command that passed the allow list and is ready to run.
+type Validated struct {
+	Action string
+	// Argv is the argv defined by the protocol; the first element is "scanner" (the executor substitutes the real binary path).
+	Argv []string
+	// Path is the resolved path passed to the scanner engine for scan actions (trailing /).
+	Path string
+}
+
+// Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
+type Checker struct {
+	Policy     policy.Policy
+	ScannerDir string // scanner engine directory; scanner.DefaultDir if empty
+	// Root is a fake root directory in tests; empty in production.
+	Root string
+}
+
+var (
+	userPattern = regexp.MustCompile(`^[a-z_][a-z0-9_.-]{0,31}$`)
+	// The protocol pattern without lookahead; the length (4-253) is checked separately.
+	domainPattern = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$`)
+	homePattern   = regexp.MustCompile(`^/home[0-9]*/([^/]+)/`)
+	vhostPattern  = regexp.MustCompile(`^/var/www/vhosts/([^/]+)/`)
+)
+
+// ValidDomain reports whether a Plesk vhost directory name matches the protocol pattern.
+func ValidDomain(d string) bool { return len(d) >= 4 && len(d) <= 253 && domainPattern.MatchString(d) }
+
+// ValidUser reports whether a home directory user name matches the pattern.
+func ValidUser(u string) bool { return userPattern.MatchString(u) }
+
+// Check validates the action and builds the argv.
+func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
+	// 7. allow list.
+	if !slices.Contains(policy.Actions, p.Action) {
+		return nil, reject(CodeUnknownAction, "action %q is not in the allow list", p.Action)
+	}
+	// 8. local restriction (policy.toml).
+	if !c.Policy.Permits(p.Action) {
+		return nil, reject(CodePolicyDenied, "policy.toml mode=%s: %s is not permitted", c.Policy.Mode, p.Action)
+	}
+	// 9. arguments.
+	switch p.Action {
+	case policy.ScanAll, policy.ScanRecent:
+		var a struct {
+			Path *string `json:"path"`
+			Days *int    `json:"days"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.Path == nil {
+			return nil, reject(CodeInvalidArgs, "expected args {path%s}", map[bool]string{true: ", days"}[p.Action == policy.ScanRecent])
+		}
+		if (p.Action == policy.ScanAll) != (a.Days == nil) {
+			return nil, reject(CodeInvalidArgs, "days is only allowed, and required, for scan_recent")
+		}
+		if a.Days != nil && (*a.Days < 1 || *a.Days > 365) {
+			return nil, reject(CodeInvalidArgs, "days must be between 1 and 365")
+		}
+		real, rj := c.ScanPath(*a.Path)
+		if rj != nil {
+			return nil, rj
+		}
+		if p.Action == policy.ScanAll {
+			return &Validated{Action: p.Action, Path: real, Argv: []string{"scanner", "-b", "-a", real}}, nil
+		}
+		return &Validated{Action: p.Action, Path: real, Argv: []string{"scanner", "-b", "-r", real, strconv.Itoa(*a.Days)}}, nil
+
+	case policy.Kill, policy.Quarantine, policy.Clean:
+		var a struct {
+			ScanID *string `json:"scan_id"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.ScanID == nil || !scanner.ValidScanID(*a.ScanID) {
+			return nil, reject(CodeInvalidArgs, "expected args {scan_id: SCANID}")
+		}
+		argv := map[string][]string{
+			policy.Kill:       {"scanner", "--kill", *a.ScanID},
+			policy.Quarantine: {"scanner", "-q", *a.ScanID},
+			policy.Clean:      {"scanner", "-co", "quarantine_clean=1", "-n", *a.ScanID},
+		}[p.Action]
+		return &Validated{Action: p.Action, Argv: argv}, nil
+
+	case policy.Restore:
+		var a struct {
+			FindingID      *string `json:"finding_id"`
+			File           *string `json:"file"`
+			QuarantinePath *string `json:"quarantine_path"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.FindingID == nil || a.File == nil || a.QuarantinePath == nil || !ulid.Valid(*a.FindingID) {
+			return nil, reject(CodeInvalidArgs, "expected args {finding_id, file, quarantine_path}")
+		}
+		qp, rj := c.RestoreTarget(*a.File, *a.QuarantinePath)
+		if rj != nil {
+			return nil, rj
+		}
+		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}}, nil
+	}
+	return nil, reject(CodeUnknownAction, "action %q", p.Action)
+}
+
+// strictDecode rejects unknown fields (protocol §6.4: here an unknown field is a security boundary).
+func strictDecode(raw json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("extra data after args")
+	}
+	return nil
+}
+
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
+// realpath runs EvalSymlinks under the root prefix; it fails if the result escapes the root.
+func (c Checker) realpath(p string) (string, error) {
+	r, err := filepath.EvalSymlinks(c.Root + p)
+	if err != nil {
+		return "", err
+	}
+	if c.Root != "" {
+		root, err := filepath.EvalSymlinks(c.Root)
+		if err != nil {
+			return "", err
+		}
+		if r != root && !strings.HasPrefix(r, root+"/") {
+			return "", fmt.Errorf("%s is outside the test root", r)
+		}
+		r = strings.TrimPrefix(r, root)
+		if r == "" {
+			r = "/"
+		}
+	}
+	return r, nil
+}
+
+// ScanPath implements the protocol §6.4 scan path check; it returns the resolved path (trailing /) to pass to the scanner engine.
+func (c Checker) ScanPath(p string) (string, *Rejection) {
+	// 1. format.
+	if !strings.HasPrefix(p, "/") || !strings.HasSuffix(p, "/") || len(p) > 4096 || !utf8.ValidString(p) || hasControl(p) ||
+		strings.Contains(p, "//") || strings.Contains(p, "/./") || strings.Contains(p, "/../") {
+		return "", reject(CodeInvalidArgs, "path must be absolute, clean and end with /")
+	}
+	// 2. realpath is a directory.
+	real, err := c.realpath(p)
+	if err != nil {
+		return "", reject(CodePathNotAllowed, "could not resolve path")
+	}
+	if st, err := os.Stat(c.Root + real); err != nil || !st.IsDir() {
+		return "", reject(CodePathNotAllowed, "path is not a directory")
+	}
+	// 3. inside, or equal to, one of the allowed scan roots (roots are resolved with realpath too).
+	roots := slices.Clone(c.Policy.ExtraScanRoots)
+	if m := homePattern.FindStringSubmatch(p); m != nil && ValidUser(m[1]) {
+		roots = append(roots, m[0])
+	}
+	if m := vhostPattern.FindStringSubmatch(p); m != nil && ValidDomain(m[1]) {
+		roots = append(roots, m[0])
+	}
+	for _, root := range roots {
+		rr, err := c.realpath(root)
+		if err != nil || rr == "/" {
+			continue
+		}
+		if real == rr || strings.HasPrefix(real, rr+"/") {
+			// 4. pass the resolved path to the scanner engine.
+			return real + "/", nil
+		}
+	}
+	return "", reject(CodePathNotAllowed, "path is outside the allowed scan roots")
+}
+
+// RestoreTarget implements the protocol §6.4 restore check; it returns the resolved path of the quarantine file.
+// .info format (scanner engine quarantine metadata): a header line starting with "#" plus a single
+// data line owner:group:mode:size:hash:atime:mtime:ctime:path; the path is the last field and may contain ":".
+func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection) {
+	if !strings.HasPrefix(file, "/") || strings.ContainsRune(file, 0) || !strings.HasPrefix(quarantinePath, "/") || strings.ContainsRune(quarantinePath, 0) {
+		return "", reject(CodeInvalidArgs, "file and quarantine_path must be absolute and contain no NUL")
+	}
+	qdir, err := c.realpath(filepath.Join(c.scannerDir(), "quarantine"))
+	if err != nil {
+		return "", reject(CodeInvalidArgs, "quarantine directory does not exist")
+	}
+	real, err := c.realpath(quarantinePath)
+	if err != nil || filepath.Dir(real) != qdir {
+		return "", reject(CodeInvalidArgs, "quarantine_path is not in the quarantine directory")
+	}
+	if st, err := os.Lstat(c.Root + real); err != nil || !st.Mode().IsRegular() {
+		return "", reject(CodeInvalidArgs, "quarantine_path is not a regular file")
+	}
+	orig, err := readInfoPath(c.Root + real + ".info")
+	if err != nil {
+		return "", reject(CodeInvalidArgs, "could not read %s.info", filepath.Base(real))
+	}
+	if orig != file {
+		return "", reject(CodeInvalidArgs, "original path in .info does not match args.file")
+	}
+	return real, nil
+}
+
+func (c Checker) scannerDir() string {
+	if c.ScannerDir == "" {
+		return scanner.DefaultDir
+	}
+	return c.ScannerDir
+}
+
+// readInfoPath reads the original path from a quarantine .info file.
+func readInfoPath(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(io.LimitReader(f, 64<<10))
+	sc.Buffer(make([]byte, 0, 8192), 64<<10)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.SplitN(line, ":", 9)
+		if len(fields) != 9 || !strings.HasPrefix(fields[8], "/") {
+			return "", errors.New("unexpected .info format")
+		}
+		return fields[8], nil
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return "", errors.New("no data line in .info")
+}
