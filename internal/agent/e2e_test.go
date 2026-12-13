@@ -247,7 +247,7 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 	}
 
 	// --- uninstall: deregister (error is swallowed for a revoked identity), agent files removed, scanner engine stays ---
-	if err := Uninstall(ctx, paths, rootCAs, log); err != nil {
+	if err := Uninstall(ctx, paths, UninstallOptions{RootCAs: rootCAs}, log); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.StateDir} {
@@ -276,7 +276,7 @@ func TestUninstallSendsDeregister(t *testing.T) {
 	if mock.Enrolls[0].Scanner.Available {
 		t.Fatal("scanner.available must be false when the engine is missing")
 	}
-	if err := Uninstall(context.Background(), paths, rootCAs, log); err != nil {
+	if err := Uninstall(context.Background(), paths, UninstallOptions{RootCAs: rootCAs}, log); err != nil {
 		t.Fatal(err)
 	}
 	ev, _, _, _ := mock.Snapshot()

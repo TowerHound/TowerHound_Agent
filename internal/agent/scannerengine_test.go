@@ -1,0 +1,144 @@
+package agent
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/engine"
+	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/mockapi"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+)
+
+// testBundle builds a bundle whose setup "installs" the fake engine in engineDir and removes it again.
+func testBundle(t *testing.T, engineDir string) engine.Options {
+	t.Helper()
+	setup := fmt.Sprintf(`#!/bin/sh
+dir=%q
+case "$1" in
+ensure)
+	if [ -f "$dir/.installed" ]; then a=unchanged; by=false; p='"2.0.1"'; else a=installed; by=true; p=null; touch "$dir/.installed"; fi
+	echo "{\"action\":\"$a\",\"version\":\"2.0.1\",\"previous_version\":$p,\"installed_by_bundle\":$by,\"engine_dir\":\"$dir\",\"engine_bin\":\"$dir/scanner\",\"settings_changed\":{}}"
+	;;
+remove)
+	[ "$2" = "--quarantine-backup" ] || exit 2
+	echo "$3" > "$dir/../removed"
+	rm -rf "$dir"
+	echo '{"action":"removed","quarantine_backup":null}'
+	;;
+esac
+`, engineDir)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	tw.WriteHeader(&tar.Header{Name: "setup", Mode: 0o755, Size: int64(len(setup)), Typeflag: tar.TypeReg})
+	tw.Write([]byte(setup))
+	tw.Close()
+	gz.Close()
+	sum := sha256.Sum256(buf.Bytes())
+	return engine.Options{Bundle: buf.Bytes(), ExpectedSHA256: hex.EncodeToString(sum[:])}
+}
+
+func TestEnsureScannerAndUninstallPurge(t *testing.T) {
+	mock := mockapi.New(token)
+	srv := httptest.NewTLSServer(mock)
+	defer srv.Close()
+	rootCAs := x509.NewCertPool()
+	rootCAs.AddCert(srv.Certificate())
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	engineDir := filepath.Join(dir, "engine")
+	fakeEngine(t, engineDir)
+	o := testBundle(t, engineDir)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	res, err := EnsureScanner(ctx, paths, o, false, log)
+	if err != nil || res.Action != "installed" {
+		t.Fatalf("ensure: %+v %v", res, err)
+	}
+	cfg, _ := config.LoadAgent(paths.AgentFile())
+	if cfg.ScannerDir != engineDir || cfg.ScannerBin != engineDir+"/scanner" {
+		t.Fatalf("agent.toml scanner_dir=%q scanner_bin=%q", cfg.ScannerDir, cfg.ScannerBin)
+	}
+	if m := readScannerMeta(paths); !m.InstalledByTowerHound || m.Version != "2.0.1" || m.BundleSHA256 != o.ExpectedSHA256 {
+		t.Fatalf("scanner.json %+v", m)
+	}
+	// A later ensure reports "unchanged" but must not forget that the agent installed the engine.
+	if res, err = EnsureScanner(ctx, paths, o, false, log); err != nil || res.Action != "unchanged" || !readScannerMeta(paths).InstalledByTowerHound {
+		t.Fatalf("second ensure: %+v %v", res, err)
+	}
+
+	_, _, err = Enroll(ctx, paths, EnrollOptions{Token: token, APIURL: srv.URL + "/agent/v1", RootCAs: rootCAs}, hostinfo.Probe{}, scanner.Engine{}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := mock.Enrolls[0].Scanner; !e.Available || !e.InstalledByTowerHound || e.Version == nil || *e.Version != "2.0.1" {
+		t.Fatalf("enroll scanner block %+v", e)
+	}
+
+	// Without a bundle the engine cannot be removed: uninstall stops before deleting the agent files.
+	if engine.Embedded() {
+		t.Skip("binary embeds a real bundle")
+	}
+	err = Uninstall(ctx, paths, UninstallOptions{RootCAs: rootCAs}, log)
+	if !errors.Is(err, engine.ErrNoBundle) || !strings.Contains(err.Error(), "--keep-scanner") {
+		t.Fatalf("uninstall without bundle: %v", err)
+	}
+	if _, err := os.Stat(paths.ScannerMetaFile()); err != nil {
+		t.Fatal("scanner.json must survive a failed engine removal")
+	}
+
+	backup := filepath.Join(dir, "backups")
+	if err := Uninstall(ctx, paths, UninstallOptions{RootCAs: rootCAs, Engine: o, QuarantineBackupDir: backup}, log); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(engineDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("engine installed by the agent was not removed")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "removed")); !strings.HasPrefix(string(b), backup+"/quarantine-") {
+		t.Fatalf("quarantine backup path %q", b)
+	}
+	for _, p := range []string{paths.AgentFile(), paths.StateDir} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was not removed", p)
+		}
+	}
+	if len(mock.Deregisters) == 0 || !mock.Deregisters[len(mock.Deregisters)-1].PurgeScanner {
+		t.Fatalf("deregister purge_scanner not set: %+v", mock.Deregisters)
+	}
+}
+
+func TestUninstallKeepsPreexistingEngine(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	engineDir := filepath.Join(dir, "engine")
+	fakeEngine(t, engineDir)
+	os.WriteFile(filepath.Join(engineDir, ".installed"), nil, 0o644) // already on the server
+	o := testBundle(t, engineDir)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if res, err := EnsureScanner(context.Background(), paths, o, false, log); err != nil || res.InstalledByBundle {
+		t.Fatalf("ensure: %+v %v", res, err)
+	}
+	if err := Uninstall(context.Background(), paths, UninstallOptions{Engine: o}, log); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(engineDir, "scanner")); err != nil {
+		t.Fatal("a pre-existing engine must be left in place")
+	}
+}

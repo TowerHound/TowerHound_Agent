@@ -1,0 +1,297 @@
+// Package engine installs, upgrades, configures and removes the scanner engine from the bundle that release builds
+// embed (build tag `engine`, see engine.lock).
+//
+// The bundle is a gzip tar archive with an executable `setup` at its root; the agent only knows this contract:
+//
+//	setup ensure [--no-upgrade] [--set key=value]...
+//	setup remove --quarantine-backup DIR
+//
+// setup writes progress to stderr and a single JSON object as the last line of stdout. Exit code 3 from ensure means
+// the installed engine is older than the bundled minimum and --no-upgrade was given.
+package engine
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+//go:embed engine.lock
+var lockFile string
+
+// Lock is the pinned bundle (engine.lock).
+type Lock struct {
+	Name    string // file name of the bundle
+	Version string // minimum engine version the bundle installs
+	SHA256  string // hex SHA-256 of the bundle file
+}
+
+// Pinned returns the bundle pinned in engine.lock.
+func Pinned() Lock {
+	var l Lock
+	for _, line := range strings.Split(lockFile, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.HasPrefix(k, "#") {
+			continue
+		}
+		switch k {
+		case "name":
+			l.Name = v
+		case "version":
+			l.Version = v
+		case "sha256":
+			l.SHA256 = v
+		}
+	}
+	return l
+}
+
+// Embedded reports whether this binary carries the bundle.
+func Embedded() bool { return len(embedded) > 0 }
+
+// DefaultSettings are written into the engine configuration on every ensure: no automatic quarantine or cleaning
+// (destructive actions only on user request from the panel), signature updates on, and no engine self-upgrade
+// (engine versions ship with signed agent releases).
+var DefaultSettings = []string{
+	"quarantine_hits=0",
+	"quarantine_clean=0",
+	"autoupdate_signatures=1",
+	"autoupdate_version=0",
+}
+
+// ErrNoBundle means the binary was built without the engine tag and no bundle file was given.
+var ErrNoBundle = errors.New("this build does not include the scanner engine bundle; use --bundle FILE or a release build")
+
+// ErrUpgradeRequired means the installed engine is older than the bundled minimum and upgrades were disabled.
+var ErrUpgradeRequired = errors.New("installed scanner engine is older than the supported minimum")
+
+// Options control a single ensure/remove run.
+type Options struct {
+	Bundle         []byte        // bundle contents; the embedded bundle if nil
+	ExpectedSHA256 string        // hex hash the bundle must match; Pinned().SHA256 if empty
+	WorkDir        string        // the bundle is extracted into a private temporary directory under it; os.TempDir() if empty
+	Stderr         io.Writer     // setup progress output; discarded if nil
+	Timeout        time.Duration // upper bound for setup (signature download included); 20 minutes if zero
+}
+
+// SettingChange is one configuration value that ensure changed.
+type SettingChange struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// EnsureResult is the JSON line printed by `setup ensure`.
+type EnsureResult struct {
+	Action            string                   `json:"action"` // installed | upgraded | unchanged
+	Version           string                   `json:"version"`
+	PreviousVersion   *string                  `json:"previous_version"`
+	InstalledByBundle bool                     `json:"installed_by_bundle"`
+	EngineDir         string                   `json:"engine_dir"`
+	EngineBin         string                   `json:"engine_bin"`
+	SettingsChanged   map[string]SettingChange `json:"settings_changed"`
+	Error             string                   `json:"error,omitempty"`
+}
+
+// RemoveResult is the JSON line printed by `setup remove`.
+type RemoveResult struct {
+	Action           string  `json:"action"` // removed | absent
+	QuarantineBackup *string `json:"quarantine_backup"`
+	Error            string  `json:"error,omitempty"`
+}
+
+// Ensure installs the engine if missing, upgrades it if older than the bundled version (unless noUpgrade) and writes
+// the given settings into its configuration.
+func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (*EnsureResult, error) {
+	args := []string{"ensure"}
+	if noUpgrade {
+		args = append(args, "--no-upgrade")
+	}
+	for _, s := range settings {
+		args = append(args, "--set", s)
+	}
+	var res EnsureResult
+	code, err := runSetup(ctx, o, args, &res)
+	if code == 3 {
+		return &res, fmt.Errorf("%w: %s", ErrUpgradeRequired, res.Error)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case res.Action != "installed" && res.Action != "upgraded" && res.Action != "unchanged":
+		return nil, fmt.Errorf("scanner engine setup: unexpected action %q", res.Action)
+	case !filepath.IsAbs(res.EngineDir) || !filepath.IsAbs(res.EngineBin) || res.Version == "":
+		return nil, errors.New("scanner engine setup: incomplete result")
+	}
+	return &res, nil
+}
+
+// Remove uninstalls the engine; a non-empty quarantine is copied to quarantineBackup first.
+func Remove(ctx context.Context, o Options, quarantineBackup string) (*RemoveResult, error) {
+	var res RemoveResult
+	if _, err := runSetup(ctx, o, []string{"remove", "--quarantine-backup", quarantineBackup}, &res); err != nil {
+		return nil, err
+	}
+	if res.Action != "removed" && res.Action != "absent" {
+		return nil, fmt.Errorf("scanner engine setup: unexpected action %q", res.Action)
+	}
+	return &res, nil
+}
+
+// runSetup verifies and extracts the bundle, runs setup and decodes its last stdout line into out.
+// It returns setup's exit code (-1 if it did not run).
+func runSetup(ctx context.Context, o Options, args []string, out any) (int, error) {
+	bundle := o.Bundle
+	if bundle == nil {
+		bundle = embedded
+	}
+	if len(bundle) == 0 {
+		return -1, ErrNoBundle
+	}
+	want := o.ExpectedSHA256
+	if want == "" {
+		want = Pinned().SHA256
+	}
+	sum := sha256.Sum256(bundle)
+	if got := hex.EncodeToString(sum[:]); !strings.EqualFold(got, want) {
+		return -1, fmt.Errorf("scanner engine bundle hash mismatch: got %s, want %s", got, want)
+	}
+	if o.WorkDir != "" {
+		if err := os.MkdirAll(o.WorkDir, 0o700); err != nil {
+			return -1, err
+		}
+	}
+	dir, err := os.MkdirTemp(o.WorkDir, "engine-")
+	if err != nil {
+		return -1, err
+	}
+	defer os.RemoveAll(dir)
+	if err := extract(bundle, dir); err != nil {
+		return -1, fmt.Errorf("scanner engine bundle: %w", err)
+	}
+
+	timeout := o.Timeout
+	if timeout == 0 {
+		timeout = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "setup"), args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "HOME=/root"}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = o.Stderr
+	runErr := cmd.Run()
+	code := -1
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	}
+
+	line := lastLine(stdout.Bytes())
+	decodeErr := json.Unmarshal(line, out)
+	if runErr != nil {
+		msg := runErr.Error()
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(line, &e) == nil && e.Error != "" {
+			msg = e.Error
+		}
+		return code, fmt.Errorf("scanner engine setup %s failed: %s", args[0], msg)
+	}
+	if decodeErr != nil {
+		return code, fmt.Errorf("scanner engine setup %s: unreadable result %q", args[0], line)
+	}
+	return code, nil
+}
+
+func lastLine(b []byte) []byte {
+	var last []byte
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		if l := bytes.TrimSpace(sc.Bytes()); len(l) > 0 {
+			last = append(last[:0], l...)
+		}
+	}
+	return last
+}
+
+// extract unpacks a gzip tar archive into dir. Only directories, regular files and relative symlinks that stay inside
+// dir are accepted; permissions are limited to 0755.
+func extract(bundle []byte, dir string) error {
+	gz, err := gzip.NewReader(bytes.NewReader(bundle))
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(gz)
+	inside := func(p string) bool {
+		rel, err := filepath.Rel(dir, p)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && !filepath.IsAbs(rel)
+	}
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.IsAbs(h.Name) {
+			return fmt.Errorf("absolute path in archive: %s", h.Name)
+		}
+		target := filepath.Join(dir, h.Name)
+		if !inside(target) {
+			return fmt.Errorf("path escapes the archive: %s", h.Name)
+		}
+		mode := os.FileMode(h.Mode) & 0o755
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, io.LimitReader(tr, h.Size))
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if filepath.IsAbs(h.Linkname) || !inside(filepath.Join(filepath.Dir(target), h.Linkname)) {
+				return fmt.Errorf("symlink escapes the archive: %s -> %s", h.Name, h.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(h.Linkname, target); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported entry type %q: %s", h.Typeflag, h.Name)
+		}
+	}
+}

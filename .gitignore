@@ -3,3 +3,4 @@
 /towerhound-mockapi
 *.pem
 /lab/
+/internal/engine/bundle.tar.gz
