@@ -259,11 +259,15 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 	fmt.Fprintf(stdout, "  Policy:       %s\n", pol)
-	scannerState := "not found"
+	// The engine's install path is not shown: it is an implementation detail of the scanner engine.
+	scannerState := "not installed (run `towerhound-agent scanner ensure`)"
 	if si.ScannerAvailable {
-		scannerState = "found"
+		scannerState = "installed"
+		if si.ScannerVersion != "" {
+			scannerState += " (" + si.ScannerVersion + ")"
+		}
 	}
-	fmt.Fprintf(stdout, "  scanner:      %s (%s)\n", scannerState, si.ScannerBinary)
+	fmt.Fprintf(stdout, "  Scanner:      %s\n", scannerState)
 	fmt.Fprintf(stdout, "  Heartbeat:    %s\n", ts(si.LastHeartbeatAt))
 	if si.LastHeartbeatErr != "" {
 		fmt.Fprintf(stdout, "  Last error:   %s\n", si.LastHeartbeatErr)
@@ -330,7 +334,7 @@ func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, 
 	if res.MonitorService != "" && res.MonitorService != "unchanged" {
 		fmt.Fprintf(stdout, "  engine monitor service: %s\n", strings.ReplaceAll(res.MonitorService, "_", " "))
 	}
-	fmt.Fprintf(stdout, "  entry point: %s\n  config:      %s\n", res.EngineBin, paths.AgentFile())
+	fmt.Fprintf(stdout, "  config:      %s\n", paths.AgentFile())
 	return 0
 }
 

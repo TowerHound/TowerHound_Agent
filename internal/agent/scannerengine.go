@@ -90,7 +90,7 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
 	if !m.Available() {
-		return res, fmt.Errorf("scanner engine entry point is not executable: %s", m.Bin())
+		return res, errors.New("scanner engine is installed but its entry point is not executable")
 	}
 	if _, err := scanner.ReadList(ctx, m); err != nil {
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)
