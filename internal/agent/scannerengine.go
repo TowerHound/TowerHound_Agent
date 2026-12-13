@@ -81,7 +81,7 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		if err := cfg.Save(paths.AgentFile()); err != nil {
 			return res, err
 		}
-		log.Info("agent.toml updated", "scanner_dir", res.EngineDir, "scanner_bin", res.EngineBin)
+		log.Info("agent.toml updated with the scanner engine location")
 	}
 
 	if err := writeDropIn(res.EngineDir, log); err != nil {
@@ -127,7 +127,7 @@ func writeDropIn(engineDir string, log *slog.Logger) error {
 		return nil // not a systemd host
 	}
 	if strings.ContainsAny(engineDir, " \t\r\n\"'\\%$") {
-		return fmt.Errorf("scanner engine directory %q cannot be written into a systemd unit", engineDir)
+		return errors.New("the scanner engine directory cannot be written into a systemd unit (unsupported characters in its path)")
 	}
 	body := "# Written by `towerhound-agent scanner ensure`: the scanner engine writes inside its own directory\n" +
 		"# (sessions, reports, quarantine) while the unit runs with ProtectSystem=full.\n" +
@@ -141,7 +141,7 @@ func writeDropIn(engineDir string, log *slog.Logger) error {
 	if err := fsutil.WriteFileAtomic(SystemdDropIn, []byte(body), 0o644); err != nil {
 		return err
 	}
-	log.Info("systemd drop-in written", "path", SystemdDropIn, "read_write_path", engineDir)
+	log.Info("systemd drop-in written", "path", SystemdDropIn)
 	daemonReload(log)
 	return nil
 }

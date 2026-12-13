@@ -287,8 +287,9 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 }
 
 // bundleOptions reads --bundle FILE (the hash is still checked against engine.lock); nil means the embedded bundle.
-func bundleOptions(file string, stderr io.Writer) (engine.Options, error) {
-	o := engine.Options{Stderr: stderr}
+// The raw setup output goes to setupOut, not to the terminal.
+func bundleOptions(file string, setupOut io.Writer) (engine.Options, error) {
+	o := engine.Options{Stderr: setupOut}
 	if file != "" {
 		b, err := os.ReadFile(file)
 		if err != nil {
@@ -297,6 +298,14 @@ func bundleOptions(file string, stderr io.Writer) (engine.Options, error) {
 		o.Bundle = b
 	}
 	return o, nil
+}
+
+// openSetupLog truncates and opens the scanner engine setup log under the state directory.
+func openSetupLog(paths config.Paths) (*os.File, error) {
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(paths.ScannerSetupLog(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 }
 
 func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
@@ -313,14 +322,20 @@ func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, 
 		fmt.Fprintln(stderr, use)
 		return 2
 	}
-	o, err := bundleOptions(*bundle, stderr)
+	setupOut, err := openSetupLog(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot open the setup log: %v\n", err)
+		return 1
+	}
+	defer setupOut.Close()
+	o, err := bundleOptions(*bundle, setupOut)
 	if err != nil {
 		fmt.Fprintf(stderr, "cannot read bundle: %v\n", err)
 		return 1
 	}
 	res, err := agent.EnsureScanner(ctx, paths, o, *noUpgrade, log)
 	if err != nil {
-		fmt.Fprintf(stderr, "scanner ensure failed: %v\n", err)
+		fmt.Fprintf(stderr, "scanner ensure failed: %v\n  setup output: %s\n", err, paths.ScannerSetupLog())
 		return 1
 	}
 	prev := "none"
@@ -353,7 +368,13 @@ func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout
 			"is copied to %s first. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir, agent.DefaultQuarantineBackupDir)
 		return 2
 	}
-	o, err := bundleOptions(*bundle, stderr)
+	setupOut, err := openSetupLog(paths)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot open the setup log: %v\n", err)
+		return 1
+	}
+	defer setupOut.Close()
+	o, err := bundleOptions(*bundle, setupOut)
 	if err != nil {
 		fmt.Fprintf(stderr, "cannot read bundle: %v\n", err)
 		return 1
@@ -361,7 +382,7 @@ func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	if err := agent.Uninstall(ctx, paths, agent.UninstallOptions{KeepScanner: *keep, Engine: o}, log); err != nil {
-		fmt.Fprintf(stderr, "uninstall failed: %v\n", err)
+		fmt.Fprintf(stderr, "uninstall failed: %v\n  setup output: %s\n", err, paths.ScannerSetupLog())
 		return 1
 	}
 	agent.RemoveProgram(log)
