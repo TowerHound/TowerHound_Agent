@@ -296,14 +296,18 @@ main() {
 	fi
 
 	install_binary
-	"$BIN" service install </dev/null || die "cannot write the systemd unit"
+	if ! "$BIN" service install </dev/null >"$WORK/service.log" 2>&1; then
+		cat "$WORK/service.log" >&2
+		die "cannot write the systemd unit"
+	fi
 	say "setting up the scanner engine (this can take a minute)"
-	# The engine's own progress output goes to a log; it is shown only if the setup fails.
+	# The engine's own progress output goes to a log; it is shown only if the setup fails. Only the one-line
+	# summary (version and action) is printed.
 	if ! "$BIN" scanner ensure </dev/null >"$WORK/scanner.out" 2>"$WORK/scanner.log"; then
 		tail -n 40 "$WORK/scanner.log" >&2
 		die "scanner engine setup failed (see the messages above); fix it and run this command again"
 	fi
-	sed 's/^/  /' "$WORK/scanner.out"
+	sed -n '1s/^/  /p' "$WORK/scanner.out"
 
 	if [ -n "$TOKEN" ]; then
 		if enrolled && [ -z "$REINSTALL" ]; then
@@ -313,7 +317,11 @@ main() {
 			[ -z "$REINSTALL" ] || set -- "$@" --reinstall
 			[ -z "$API_URL" ] || set -- "$@" --api-url "$API_URL"
 			[ -z "$PROXY" ] || set -- "$@" --proxy "$PROXY"
-			"$BIN" "$@" </dev/null || die "enrollment failed (see the message above); get a new token from the panel and run this command again"
+			if ! "$BIN" "$@" </dev/null >"$WORK/enroll.out" 2>"$WORK/enroll.log"; then
+				cat "$WORK/enroll.out" "$WORK/enroll.log" >&2
+				die "enrollment failed (see the message above); get a new token from the panel and run this command again"
+			fi
+			sed 's/^/  /' "$WORK/enroll.out"
 		fi
 	fi
 	if ! enrolled; then
