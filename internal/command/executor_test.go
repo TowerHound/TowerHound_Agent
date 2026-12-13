@@ -222,3 +222,23 @@ func TestExecuteWrap(t *testing.T) {
 		t.Fatalf("%+v", o)
 	}
 }
+
+func TestAffectedResultStaysWithinBudget(t *testing.T) {
+	var items []Affected
+	for i := 0; i < 5000; i++ {
+		items = append(items, Affected{File: "/home/site/" + strings.Repeat("x", 100) + fmt.Sprint(i), Signature: "{HEX}php.x", Status: StatusQuarantined})
+	}
+	b, _ := json.Marshal(affectedResult(items))
+	var r struct {
+		Affected  []Affected `json:"affected"`
+		Truncated bool       `json:"affected_truncated"`
+	}
+	json.Unmarshal(b, &r)
+	if len(b) > MaxAffectedBytes+1024 || !r.Truncated || len(r.Affected) == 0 || len(r.Affected) >= len(items) {
+		t.Fatalf("size %d, %d items, truncated %v", len(b), len(r.Affected), r.Truncated)
+	}
+	b, _ = json.Marshal(affectedResult(items[:3]))
+	if strings.Contains(string(b), "affected_truncated") {
+		t.Fatal("small list must not be marked truncated")
+	}
+}

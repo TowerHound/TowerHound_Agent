@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,7 +53,7 @@ type Agent struct {
 	CommandScope func(id string, argv []string) []string
 	// CommandTimeouts overrides the per-action timeouts (tests).
 	CommandTimeouts map[string]time.Duration
-	Log     *slog.Logger
+	Log             *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -501,10 +502,20 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	}
 }
 
+// MaxResultBody is the API's limit for a command result body (protocol §1).
+const MaxResultBody = 256 << 10
+
 // finish writes the result to disk first (so redelivery sends the identical result), then sends it.
 func (a *Agent) finish(ctx context.Context, id string, res api.CommandResult) {
 	res.V = 1
 	body, err := json.Marshal(res)
+	// Escaped output can grow past the limit (control characters); keep its tail.
+	for err == nil && len(body) > MaxResultBody && res.Execution != nil && res.Execution.Output != "" {
+		out := res.Execution.Output
+		res.Execution.Output = strings.ToValidUTF8(out[len(out)/2:], "")
+		res.Execution.OutputTruncated = true
+		body, err = json.Marshal(res)
+	}
 	if err != nil {
 		a.Log.Error("failed to encode result", "id", id, "err", err)
 		return

@@ -36,10 +36,12 @@ var Timeouts = map[string]time.Duration{
 	policy.Restore:    10 * time.Minute,
 }
 
-// Limits of the result body (protocol §5.4, §6.4).
+// Limits of the result body (protocol §5.4, §6.4). The whole result body is limited to 256 KiB, so the affected list
+// also has a byte budget next to the item limit; the API reconciles the rest from later reports.
 const (
-	MaxOutput   = 64 << 10
-	MaxAffected = 20000
+	MaxOutput        = 64 << 10
+	MaxAffected      = 20000
+	MaxAffectedBytes = 160 << 10
 )
 
 // Affected item statuses (protocol §6.4).
@@ -162,9 +164,15 @@ func affectedResult(items []Affected) map[string]any {
 	if items == nil {
 		r["affected"] = []Affected{}
 	}
-	if len(items) > MaxAffected {
-		r["affected"] = items[:MaxAffected]
-		r["affected_truncated"] = true
+	size := 0
+	for i, it := range items {
+		b, _ := json.Marshal(it)
+		size += len(b) + 1
+		if i == MaxAffected || size > MaxAffectedBytes {
+			r["affected"] = items[:i]
+			r["affected_truncated"] = true
+			break
+		}
 	}
 	return r
 }
