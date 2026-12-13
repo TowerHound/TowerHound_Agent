@@ -155,8 +155,8 @@ func removeDropIn(log *slog.Logger) {
 	daemonReload(log)
 }
 
-// daemonReload reloads systemd if it is running (best effort).
-func daemonReload(log *slog.Logger) {
+// daemonReload reloads systemd if it is running (best effort). A variable so tests can stub it.
+var daemonReload = func(log *slog.Logger) {
 	if _, err := os.Stat(systemdRunning); err != nil {
 		return
 	}

@@ -62,6 +62,8 @@ type Server struct {
 	Enrolls   []api.EnrollRequest
 	// Deregisters holds the received deregister bodies (read under the lock or after the agent stopped).
 	Deregisters []api.DeregisterRequest
+	// Update, if set, returns the heartbeat `update` value (a release envelope, protocol §8.2); called under the lock.
+	Update func() json.RawMessage
 	// SkewOnce, when true, makes the next request return clock_skew (to exercise the client's §3.4 behavior).
 	SkewOnce bool
 	OnEvent  func(Event)
@@ -319,11 +321,23 @@ func (s *Server) heartbeat(w http.ResponseWriter, raw []byte) (int, string) {
 		return 422, "validation_failed"
 	}
 	s.Heartbeat = append(s.Heartbeat, hb)
+	var update json.RawMessage
+	if s.Update != nil {
+		update = s.Update()
+	}
+	if len(update) == 0 {
+		update = json.RawMessage("null")
+	}
 	writeJSON(w, 200, map[string]any{
 		"server_time": s.now().Unix(), "status": "online", "intervals": s.Intervals, "long_poll": map[string]any{"max_wait": 0},
-		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": nil,
+		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": update,
 	})
-	return 200, fmt.Sprintf("policy=%s targets=%d items=%v pending=%d", hb.Policy.Mode, hb.ScanTargets.Count, hb.ScanTargets.Items != nil, len(s.queue))
+	last := "null"
+	if hb.Agent.Update != nil && hb.Agent.Update.LastAttempt != nil {
+		last = hb.Agent.Update.LastAttempt.Version + ":" + hb.Agent.Update.LastAttempt.Result
+	}
+	return 200, fmt.Sprintf("version=%s last_update=%s offered=%v policy=%s targets=%d items=%v pending=%d", hb.Agent.Version, last,
+		string(update) != "null", hb.Policy.Mode, hb.ScanTargets.Count, hb.ScanTargets.Items != nil, len(s.queue))
 }
 
 func (s *Server) ingest(w http.ResponseWriter, r *http.Request, raw []byte, sum string) (int, string) {

@@ -1,4 +1,5 @@
-// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, scanner ensure, uninstall, version.
+// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, scanner ensure, service install,
+// update guard, uninstall, version.
 //
 // The agent only makes outbound HTTPS connections; it never listens on any port.
 package main
@@ -24,6 +25,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
+	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
@@ -36,8 +38,12 @@ Commands:
   status [--json]           Local status (does not contact the API)
   scanner ensure            Install, upgrade (below the supported minimum) and configure the scanner engine
          [--no-upgrade] [--bundle FILE]
-  uninstall --yes           Remove from the panel (deregister), delete agent files and the scanner engine if the
-         [--keep-scanner]   agent installed it (a non-empty quarantine is copied to /var/backups/towerhound first)
+  service install           Write the systemd unit (/etc/systemd/system/towerhound-agent.service) and reload systemd
+  update guard --version V  Internal: run by a systemd timer after a self-update; rolls back to the previous binary
+                            if version V has not completed a heartbeat
+  uninstall --yes           Remove from the panel (deregister), delete agent files, the systemd unit, the installed
+         [--keep-scanner]   binary and the scanner engine if the agent installed it (a non-empty quarantine is
+                            copied to /var/backups/towerhound first)
   version                   Print version
 
 Global flags:
@@ -99,6 +105,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdStatus(paths, cargs, stdout, stderr)
 	case "scanner":
 		return cmdScanner(ctx, paths, cargs, stdout, stderr, log)
+	case "service":
+		return cmdService(cargs, stdout, stderr, log)
+	case "update":
+		return cmdUpdate(ctx, paths, cargs, stderr, log)
 	case "uninstall":
 		return cmdUninstall(ctx, paths, cargs, stdout, stderr, log)
 	case "help", "-h", "--help":
@@ -167,14 +177,27 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 		log.Error("cannot create directories", "err", err)
 		return 1
 	}
+	httpc, err := update.NewHTTPClient(cfg.Proxy)
+	if err != nil {
+		log.Error("failed to start", "err", err)
+		return 1
+	}
 	a := &agent.Agent{
 		Paths: paths, Config: cfg, Client: client,
 		Engine:      scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin},
 		Probe:       hostinfo.Probe{MachineIDFile: paths.MachineIDFile()},
 		CommandKeys: trust.CommandKeys, Log: log,
+		Updater: &update.Updater{
+			StateDir: paths.StateDir, Keys: trust.ReleaseKeys, Current: version.Version, AutoUpdate: cfg.AutoUpdate,
+			HTTP: httpc, Service: update.Systemd{}, Log: log,
+			GuardArgs: []string{"--config-dir", paths.ConfigDir, "--state-dir", paths.StateDir},
+		},
 	}
 	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
 		return agent.ExitRevoked
+	} else if errors.Is(err, agent.ErrRestartForUpdate) {
+		log.Info("exiting so that systemd starts the updated binary")
+		return 0
 	} else if err != nil {
 		log.Error("agent stopped with error", "err", err)
 		return 1
@@ -244,6 +267,15 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	fmt.Fprintf(stdout, "  Heartbeat:    %s\n", ts(si.LastHeartbeatAt))
 	if si.LastHeartbeatErr != "" {
 		fmt.Fprintf(stdout, "  Last error:   %s\n", si.LastHeartbeatErr)
+	}
+	if si.UpdatePending != nil {
+		fmt.Fprintf(stdout, "  Update:       %s installed at %s, waiting for its first heartbeat\n", si.UpdatePending.Version, ts(si.UpdatePending.InstalledAt))
+	} else if la := si.UpdateLastAttempt; la != nil {
+		msg := ""
+		if la.Error != nil {
+			msg = " — " + *la.Error
+		}
+		fmt.Fprintf(stdout, "  Last update:  %s %s at %s%s\n", la.Version, la.Result, ts(la.At), msg)
 	}
 	fmt.Fprintf(stdout, "  Last ingest:  %s\n  Reports:      %d delivered\n  Spool:        %d pending (%d bytes), %d rejected\n",
 		ts(si.LastIngestAt), si.ReportsSent, si.Spool.PendingBatches, si.Spool.Bytes, si.Spool.RejectedBatches)
@@ -328,6 +360,48 @@ func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout
 		fmt.Fprintf(stderr, "uninstall failed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintln(stdout, "TowerHound agent uninstalled. The installer (planned) removes the binary and systemd unit.")
+	agent.RemoveProgram(log)
+	fmt.Fprintln(stdout, "TowerHound agent uninstalled.")
+	return 0
+}
+
+func cmdService(args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	if len(args) != 1 || args[0] != "install" {
+		fmt.Fprintln(stderr, "usage: towerhound-agent service install")
+		return 2
+	}
+	changed, err := agent.InstallService(log)
+	if err != nil {
+		fmt.Fprintf(stderr, "service install failed: %v\n", err)
+		return 1
+	}
+	state := "unchanged"
+	if changed {
+		state = "written"
+	}
+	fmt.Fprintf(stdout, "systemd unit %s: %s\n", agent.SystemdUnitFile, state)
+	return 0
+}
+
+func cmdUpdate(ctx context.Context, paths config.Paths, args []string, stderr io.Writer, log *slog.Logger) int {
+	const use = "usage: towerhound-agent update guard --version V [--bin PATH]"
+	if len(args) == 0 || args[0] != "guard" {
+		fmt.Fprintln(stderr, use)
+		return 2
+	}
+	fs := flag.NewFlagSet("update guard", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ver := fs.String("version", "", "version that must have confirmed itself")
+	bin := fs.String("bin", update.DefaultBinPath, "installed binary")
+	if err := fs.Parse(args[1:]); err != nil || *ver == "" || fs.NArg() > 0 {
+		fmt.Fprintln(stderr, use)
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := update.Guard(ctx, paths.StateDir, *bin, *ver, update.Systemd{}, log, time.Now()); err != nil {
+		log.Error("update guard failed", "err", err)
+		return 1
+	}
 	return 0
 }

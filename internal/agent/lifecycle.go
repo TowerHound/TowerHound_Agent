@@ -21,6 +21,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
+	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
@@ -174,6 +175,9 @@ type StatusInfo struct {
 	LastIngestAt     int64          `json:"last_ingest_at,omitempty"`
 	ReportsSent      int            `json:"reports_sent"`
 	Spool            api.SpoolInfo  `json:"spool"`
+	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
+	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
+	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
 }
 
 // Status builds a status summary from local files.
@@ -204,6 +208,8 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 		}
 	}
 	si.Spool = (&spool.Spool{Dir: paths.SpoolDir()}).Stats()
+	us := update.ReadState(paths.StateDir)
+	si.UpdatePending, si.UpdateLastAttempt = us.Pending, us.LastAttempt
 	return si, nil
 }
 
@@ -217,8 +223,8 @@ type UninstallOptions struct {
 
 // Uninstall sends deregister to the API (continues even if it fails), stops the service, removes the scanner engine
 // if the agent installed it (scanner.json installed_by_towerhound; a non-empty quarantine is copied aside first) and
-// removes the agent's own files. An engine that was already on the server is left in place. Removing the unit file
-// and the binary is the installer's job (planned: installer, systemd unit and self-update).
+// removes the agent's own files. An engine that was already on the server is left in place. The unit file and the
+// installed binary are removed by RemoveProgram (the `uninstall` command runs it afterwards).
 func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log *slog.Logger) error {
 	cfg, err := config.LoadAgent(paths.AgentFile())
 	if err != nil {
