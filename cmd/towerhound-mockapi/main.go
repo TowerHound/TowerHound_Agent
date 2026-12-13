@@ -36,6 +36,8 @@ func main() {
 	dump := flag.String("dump", "", "directory to write received request bodies (decompressed JSON) to")
 	demo := flag.Bool("demo-commands", false, "after the first heartbeat, queue sample commands signed with the test key")
 	fast := flag.Bool("fast", true, "short intervals (heartbeat 30 s, poll 5 s, ingest 10/60 s)")
+	updateFile := flag.String("update", "", "file holding a release envelope (release.json) returned as heartbeat `update`; re-read on every heartbeat, missing or empty = null")
+	static := flag.String("static", "", "directory served for paths outside /agent/v1 (a local copy of the download host: install.sh, agent/...)")
 	flag.Parse()
 
 	cert, err := selfSigned(*certOut)
@@ -45,6 +47,15 @@ func main() {
 	s := mockapi.New(strings.Split(*tokens, ",")...)
 	if *fast {
 		s.Intervals = api.Intervals{Heartbeat: 30, CommandPoll: 5, IngestActive: 10, IngestIdle: 60}
+	}
+	if *updateFile != "" {
+		s.Update = func() json.RawMessage {
+			b, err := os.ReadFile(*updateFile)
+			if err != nil || len(strings.TrimSpace(string(b))) == 0 {
+				return nil
+			}
+			return json.RawMessage(b)
+		}
 	}
 	queued := false
 	s.OnEvent = func(e mockapi.Event) {
@@ -59,7 +70,22 @@ func main() {
 			}
 		}
 	}
-	srv := &http.Server{Addr: *addr, Handler: s, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 10 * time.Second}
+	var handler http.Handler = s
+	if *static != "" {
+		files := http.FileServer(http.Dir(*static))
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, s.Prefix+"/") {
+				s.ServeHTTP(w, r)
+				return
+			}
+			if r.URL.Path == "/" {
+				r.URL.Path = "/install.sh" // like the download host: the root serves the installer
+			}
+			fmt.Printf("%s %-4s %s (static)\n", time.Now().UTC().Format("15:04:05"), r.Method, r.URL.Path)
+			files.ServeHTTP(w, r)
+		})
+	}
+	srv := &http.Server{Addr: *addr, Handler: handler, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 10 * time.Second}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)

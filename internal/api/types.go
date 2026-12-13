@@ -44,7 +44,7 @@ type UpdateInfo struct {
 	LastAttempt *UpdateAttempt `json:"last_attempt"`
 }
 
-// UpdateAttempt follows protocol §8.4 (updates are not implemented in this version; the field layout is in place).
+// UpdateAttempt follows protocol §8.4.
 type UpdateAttempt struct {
 	Version string  `json:"version"`
 	At      int64   `json:"at"`

@@ -24,6 +24,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
@@ -32,6 +33,9 @@ const ExitRevoked = 78
 
 // ErrRevoked means the agent credentials were revoked.
 var ErrRevoked = errors.New("agent identity revoked (server was removed from the panel)")
+
+// ErrRestartForUpdate means a verified update was installed; the process exits so systemd starts the new binary.
+var ErrRestartForUpdate = errors.New("restarting into the updated binary")
 
 // ExecutorMissing: commands are not executed in this version (planned: command executor).
 const ExecutorMissing = "this agent version has no command executor; the command was verified but not executed"
@@ -45,7 +49,9 @@ type Agent struct {
 	Runner      scanner.Runner // Engine if nil
 	Probe       hostinfo.Probe
 	CommandKeys trust.KeySet
-	Log         *slog.Logger
+	// Updater handles release offers in heartbeat responses; nil disables self-update (they are only logged).
+	Updater *update.Updater
+	Log     *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -110,6 +116,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.revokeOnce = sync.Once{}
 	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 	_ = a.state.Update(func(s *state.State) { s.StartedAt = a.startedAt.Unix() })
+	if a.Updater != nil {
+		a.Updater.Startup(ctx)
+	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	a.cancel = cancel
@@ -122,8 +131,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		go func() { defer wg.Done(); loop(ctx) }()
 	}
 	wg.Wait()
-	if errors.Is(context.Cause(ctx), ErrRevoked) {
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, ErrRevoked):
 		return ErrRevoked
+	case errors.Is(cause, ErrRestartForUpdate):
+		return ErrRestartForUpdate
 	}
 	return nil
 }
@@ -254,13 +266,21 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	a.sendTargets = resp.SendScanTargets
 	a.suspendedUntil = time.Time{}
 	a.unknownSince = time.Time{}
-	logUpdate := len(resp.Update) > 0 && string(resp.Update) != "null" && !a.updateLogged
+	offered := len(resp.Update) > 0 && string(resp.Update) != "null"
+	logUpdate := offered && a.Updater == nil && !a.updateLogged
 	if logUpdate {
 		a.updateLogged = true
 	}
 	a.mu.Unlock()
 	if logUpdate {
-		a.Log.Info("API offered a new version; self-update is not available in this version (planned: installer, systemd unit and self-update)")
+		a.Log.Info("API offered a new version; self-update is disabled in this process")
+	}
+	if a.Updater != nil {
+		a.Updater.Confirm()
+		if offered && a.Updater.Offer(ctx, resp.Update) {
+			a.cancel(ErrRestartForUpdate)
+			return nil
+		}
 	}
 	var resend []string
 	for _, id := range resp.ResendReports {
@@ -290,9 +310,13 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 }
 
 func (a *Agent) agentInfo() api.AgentInfo {
+	var last *api.UpdateAttempt
+	if a.Updater != nil {
+		last = a.Updater.Report()
+	}
 	return api.AgentInfo{
 		Version: version.Version, Channel: a.Config.Channel, StartedAt: a.startedAt.Unix(),
-		AutoUpdate: a.Config.AutoUpdate, Update: &api.UpdateInfo{LastAttempt: nil},
+		AutoUpdate: a.Config.AutoUpdate, Update: &api.UpdateInfo{LastAttempt: last},
 	}
 }
 

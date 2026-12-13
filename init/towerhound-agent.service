@@ -1,6 +1,7 @@
-# TowerHound agent systemd unit. The installer copies it to /etc/systemd/system/.
+# TowerHound agent systemd unit, written by `towerhound-agent service install` (the installer runs it).
 # Write access to the scanner engine directory is added by `towerhound-agent scanner ensure` in
 # /etc/systemd/system/towerhound-agent.service.d/10-scanner-engine.conf (the directory is only known after ensure).
+# /usr/local/bin is writable for self-update: the verified binary is swapped in there (towerhound-agent.new/.prev).
 [Unit]
 Description=TowerHound agent
 Documentation=https://github.com/TowerHound/TowerHound_Agent
@@ -17,7 +18,7 @@ User=root
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
-ReadWritePaths=/var/lib/towerhound /etc/towerhound
+ReadWritePaths=/var/lib/towerhound /etc/towerhound /usr/local/bin
 
 [Install]
 WantedBy=multi-user.target
