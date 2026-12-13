@@ -44,6 +44,6 @@ tamper "$out/www/agent/0.9.0/release.json" "$out/releases/tampered-0.9.0.json"
 tamper "$out/www/agent/0.9.2/release.json" "$out/releases/tampered-0.9.2.json"
 ! "$rel" verify -key "rel-test-1=$pub" "$out/releases/tampered-0.9.2.json" 2>/dev/null || { echo "tampered copy still verifies"; exit 1; }
 
-sed "s|^RELEASE_KEYS=\"\"|RELEASE_KEYS=\"rel-test-1=$pub\"|" scripts/install.sh >"$out/www/install.sh"
+sed "s|^RELEASE_KEYS=\"[^\"]*\"|RELEASE_KEYS=\"rel-test-1=$pub\"|" scripts/install.sh >"$out/www/install.sh"
 grep -q '^RELEASE_KEYS="rel-test-1=' "$out/www/install.sh"
 echo "lab ready in $out"

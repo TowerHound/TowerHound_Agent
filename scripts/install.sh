@@ -14,7 +14,7 @@
 # Everything is inside main(), called on the last line, so a truncated download runs nothing.
 
 # Release public keys: "key_id=base64" pairs separated by spaces. Keep in sync with internal/trust/keys_prod.go.
-RELEASE_KEYS=""
+RELEASE_KEYS="rel-2026-a=9HwbaqNcGdNzUrAl3hZceuYTV1m00UGcvWuX7HvG4VY= rel-2026-b=Bu6fHno9AxEFhUKxDww3Xz5zSLscf0cwGUGCAYApGVI="
 
 BASE_URL="https://get.towerhound.com"
 BIN="/usr/local/bin/towerhound-agent"
