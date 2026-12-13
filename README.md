@@ -5,8 +5,8 @@ sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and ver
 from the panel.
 
 > **Status: developer skeleton (0.1.x).** Enrollment, heartbeat, command polling/verification and scan collection
-> work; **command execution, the bundled scanner engine, the install script/systemd unit and self-update are not
-> there yet** (see "Out of scope" below). Do not install it on production servers.
+> work, and `scanner ensure` installs the bundled scanner engine; **command execution, the install script/systemd unit
+> and self-update are not there yet** (see "Out of scope" below). Do not install it on production servers.
 
 ## Product principles
 
@@ -51,6 +51,32 @@ ldd dist/towerhound-agent-linux-amd64   # "not a dynamic executable"
 CI (`.github/workflows/ci.yml`): `gofmt`, `go vet` (normal + `dev`), `go test -race`, static linux amd64/arm64
 builds + an `ldd` check. CI produces **unsigned** artifacts; release signatures are applied manually with an offline key.
 
+### The `engine` build tag (bundled scanner engine)
+
+Release builds embed the scanner engine bundle pinned in `internal/engine/engine.lock` (file name, engine version,
+SHA-256). The bundle itself is not in this repository; `scripts/fetch-engine.sh` downloads it and checks the hash:
+
+```bash
+scripts/fetch-engine.sh                       # or ENGINE_BUNDLE_FILE=/path/to/bundle scripts/fetch-engine.sh
+CGO_ENABLED=0 go build -tags engine -trimpath -o dist/towerhound-agent ./cmd/towerhound-agent
+```
+
+Builds without the tag (development, CI) carry no bundle; `scanner ensure --bundle FILE` still works there, and the
+file must match the pinned hash as well.
+
+The bundle is a gzip tar archive with an executable `setup` at its root, and the engine's own license and source
+notice next to it. The agent extracts it into a private directory under `/var/lib/towerhound` (no symlink or path may
+leave that directory) and only relies on this contract:
+
+| Call | Meaning |
+|---|---|
+| `setup ensure [--no-upgrade] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place, then write the settings into the engine configuration |
+| `setup remove --quarantine-backup DIR` | Uninstall the engine; a non-empty quarantine is copied to `DIR` first |
+
+`setup` prints progress on stderr and one JSON object as the last stdout line (`action`, `version`,
+`previous_version`, `installed_by_bundle`, `engine_dir`, `engine_bin`, `settings_changed`, or `error`). Exit code 3
+means "upgrade required but `--no-upgrade` was given".
+
 ### The `dev` build tag
 
 A binary built with `-tags dev` embeds the **public** command/release keys from the agent protocol test vectors
@@ -92,7 +118,8 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `enroll --token th_enr_… [--reinstall] [--api-url URL] [--proxy URL]` | Generates an Ed25519 key pair, calls `POST /enroll`, writes `agent_id` to `agent.toml`. A failed enrollment does not break the existing key. |
 | `run` | Heartbeat (60 s), command polling (10 s), collection/ingest (30 s during an active scan, otherwise 5 min) loops. The API sets the intervals. |
 | `status [--json]` | Local status: identity, key fingerprint, policy, scanner engine, last heartbeat/ingest, spool. Does not contact the API. |
-| `uninstall --yes` | Calls `POST /deregister`, stops the service if present, removes the agent files. **The scanner engine and the quarantine are left in place.** |
+| `scanner ensure [--no-upgrade] [--bundle FILE]` | Installs the bundled scanner engine if it is missing, upgrades an engine older than the bundled minimum (its configuration, custom signatures and ignore lists are kept; `--no-upgrade` fails instead), leaves a newer or equal one in place. Then applies the engine settings below, records the result in `scanner.json`, writes the engine location to `agent.toml` and checks that the engine's report list can be read. Safe to run repeatedly. |
+| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files. An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
 
 Global flags: `--config-dir` (`/etc/towerhound`), `--state-dir` (`/var/lib/towerhound`), `--log-level`; environment
@@ -108,6 +135,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/etc/towerhound/agent.key` (0600) | Base64 of the 32-byte Ed25519 seed |
 | `/etc/towerhound/agent.toml` (0600) | `api_url`, `agent_id`, `proxy`, `channel`, `auto_update`, `scanner_dir`, `scanner_bin` (engine entry point; default `<scanner_dir>/scanner`) |
 | `/etc/towerhound/policy.toml` | Optional local restriction (see below); never written by the agent |
+| `/var/lib/towerhound/scanner.json` (0600) | Written by `scanner ensure`: `installed_by_towerhound` (the engine was absent and the agent installed it; never reset by later runs), `version`, `bundle_sha256`, `ensured_at` |
 | `/var/lib/towerhound/state.json` | Delivered reports, last list digest, seen command IDs (at-most-once execution) |
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
@@ -131,6 +159,25 @@ extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
 - File present but invalid (unknown key/action, invalid root) → fail safe: `monitor`, with the error reported in the heartbeat.
 
+## Scanner engine settings
+
+`scanner ensure` writes these into the engine configuration on every run, also on an engine that was already
+installed (decision: destructive actions only happen as an explicit user action from the panel):
+
+| Setting | Value | Why |
+|---|---|---|
+| `quarantine_hits` | `0` | No automatic quarantine of scan hits |
+| `quarantine_clean` | `0` | No automatic cleaning |
+| `autoupdate_signatures` | `1` | Signature updates stay on (the engine's own update mechanism) |
+| `autoupdate_version` | `0` | The engine must not replace itself: engine versions ship with signed agent releases |
+
+The engine's own daily job stays in place: it updates signatures and scans recently changed files, detecting the
+control panel's site directories itself; the agent collects those reports as well. Scan targets for commands come from
+`internal/hostinfo` (cPanel `/home/<user>/`, Plesk `/var/www/vhosts/<domain>/`, DirectAdmin, plus `extra_scan_roots`).
+
+Tested in clean Ubuntu 22.04, Ubuntu 24.04, Debian 12 and AlmaLinux 9 containers: fresh install and upgrade from an
+older engine release, settings, a repeated run, a sample scan without automatic quarantine, and uninstall.
+
 ## Package layout
 
 | Package | Responsibility |
@@ -138,6 +185,7 @@ extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 | `cmd/towerhound-agent` | CLI |
 | `internal/api` | Signed HTTPS client (§3), error model (§4), backoff |
 | `internal/identity` | Ed25519 key file, fingerprint |
+| `internal/engine` | Bundled scanner engine: pinned lock, embedded bundle (`engine` tag), safe extraction, `setup` contract |
 | `internal/scanner` | Scanner engine invocation + `--json-report list/<SCANID>` parser → ingest documents, report chunking. Fixtures in `testdata/` (real engine output) |
 | `internal/collector` | Collection, batch building (100 documents / 5 MiB / 64 MiB), spool, delivery, 413 splitting |
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder |
@@ -154,7 +202,8 @@ Section references (§) point to the TowerHound agent protocol.
 
 - **Command execution** (planned: command executor): a verified command is not executed in this version; the result
   is reported as `failed` / `exec_error` ("no executor"). The argv builder and all checks are ready.
-- **Bundled scanner engine** and its installer (planned).
+- **Publishing the scanner engine bundle** at the download location used by `scripts/fetch-engine.sh` and building
+  releases with `-tags engine` (part of the release pipeline).
 - **Install script, systemd unit, self-update** (planned: installer, systemd unit and self-update). The `update`
   suggestion in the heartbeat is only logged.
 - Production command/release keys (added to `internal/trust/keys_prod.go` once the signing service and release key
