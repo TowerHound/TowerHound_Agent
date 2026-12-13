@@ -193,7 +193,8 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 			GuardArgs: []string{"--config-dir", paths.ConfigDir, "--state-dir", paths.StateDir},
 		},
 	}
-	if (update.Systemd{}).Managed() {
+	// Transient scopes need root (systemd refuses them to other users without interactive authentication).
+	if os.Geteuid() == 0 && (update.Systemd{}).Managed() {
 		a.CommandScope = func(id string, argv []string) []string {
 			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), argv)
 		}
