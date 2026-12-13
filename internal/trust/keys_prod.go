@@ -2,10 +2,11 @@
 
 package trust
 
-// There are no production command keys yet: they are added here (current + next) once the command signing key is
-// generated on the signing host. With an empty set the agent rejects every command with unknown_key; this is the
-// safe default.
-var commandKeys = map[string]string{}
+// Command signing keys (Ed25519 public keys, base64). cmd-2026-a is the key the signing service uses; the private
+// key never leaves the signing host. A command signed with any other key id is rejected with unknown_key.
+var commandKeys = map[string]string{
+	"cmd-2026-a": "gQg+Z2MPsHRkLTItjbwy8H9hdi94PSmdRbkyssutY1w=",
+}
 
 // Release signing keys (Ed25519 public keys, base64): a primary and an offline backup. Keep in sync with
 // scripts/install.sh RELEASE_KEYS.
