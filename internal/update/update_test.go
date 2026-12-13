@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -238,7 +239,11 @@ func TestUpdateRejected(t *testing.T) {
 		"tampered": {func() json.RawMessage {
 			var e release.Envelope
 			json.Unmarshal(good, &e)
-			e.ManifestSig = e.ManifestSig[:10] + "A" + e.ManifestSig[11:]
+			// Flip a bit instead of overwriting a character: the signature changes on every run (fresh keys), and
+			// writing a fixed character left it intact whenever that character was already there.
+			sig, _ := base64.StdEncoding.DecodeString(e.ManifestSig)
+			sig[7] ^= 0x01
+			e.ManifestSig = base64.StdEncoding.EncodeToString(sig)
 			b, _ := json.Marshal(e)
 			return b
 		}, "signature"},
