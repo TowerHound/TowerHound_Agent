@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
@@ -15,6 +17,13 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 )
+
+// SystemdDropIn gives the agent's systemd unit (ProtectSystem=full) write access to the engine directory, which
+// is only known after `scanner ensure`. It is written on systemd hosts (when /etc/systemd/system exists).
+var SystemdDropIn = "/etc/systemd/system/towerhound-agent.service.d/10-scanner-engine.conf"
+
+// systemdRunning is present while systemd is the init system (tests point it elsewhere).
+var systemdRunning = "/run/systemd/system"
 
 // DefaultQuarantineBackupDir receives a copy of a non-empty quarantine when uninstall removes the scanner engine.
 const DefaultQuarantineBackupDir = "/var/backups/towerhound"
@@ -75,6 +84,10 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		log.Info("agent.toml updated", "scanner_dir", res.EngineDir, "scanner_bin", res.EngineBin)
 	}
 
+	if err := writeDropIn(res.EngineDir, log); err != nil {
+		return res, err
+	}
+
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
 	if !m.Available() {
 		return res, fmt.Errorf("scanner engine entry point is not executable: %s", m.Bin())
@@ -106,4 +119,53 @@ func removeScanner(ctx context.Context, paths config.Paths, o engine.Options, ba
 	}
 	log.Info("scanner engine removed", "result", res.Action)
 	return nil
+}
+
+func writeDropIn(engineDir string, log *slog.Logger) error {
+	dir := filepath.Dir(SystemdDropIn)
+	if _, err := os.Stat(filepath.Dir(dir)); err != nil {
+		return nil // not a systemd host
+	}
+	if strings.ContainsAny(engineDir, " \t\r\n\"'\\%$") {
+		return fmt.Errorf("scanner engine directory %q cannot be written into a systemd unit", engineDir)
+	}
+	body := "# Written by `towerhound-agent scanner ensure`: the scanner engine writes inside its own directory\n" +
+		"# (sessions, reports, quarantine) while the unit runs with ProtectSystem=full.\n" +
+		"[Service]\nReadWritePaths=-" + engineDir + "\n"
+	if b, err := os.ReadFile(SystemdDropIn); err == nil && string(b) == body {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := fsutil.WriteFileAtomic(SystemdDropIn, []byte(body), 0o644); err != nil {
+		return err
+	}
+	log.Info("systemd drop-in written", "path", SystemdDropIn, "read_write_path", engineDir)
+	daemonReload(log)
+	return nil
+}
+
+// removeDropIn deletes the drop-in (and its directory if empty).
+func removeDropIn(log *slog.Logger) {
+	if err := os.Remove(SystemdDropIn); err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Dir(SystemdDropIn))
+	daemonReload(log)
+}
+
+// daemonReload reloads systemd if it is running (best effort).
+func daemonReload(log *slog.Logger) {
+	if _, err := os.Stat(systemdRunning); err != nil {
+		return
+	}
+	for _, bin := range []string{"/usr/bin/systemctl", "/bin/systemctl"} {
+		if _, err := os.Stat(bin); err == nil {
+			if out, err := exec.Command(bin, "daemon-reload").CombinedOutput(); err != nil {
+				log.Warn("systemctl daemon-reload failed", "err", err, "output", strings.TrimSpace(string(out)))
+			}
+			return
+		}
+	}
 }

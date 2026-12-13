@@ -5,8 +5,8 @@ sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and ver
 from the panel.
 
 > **Status: developer skeleton (0.1.x).** Enrollment, heartbeat, command polling/verification and scan collection
-> work, and `scanner ensure` installs the bundled scanner engine; **command execution, the install script/systemd unit
-> and self-update are not there yet** (see "Out of scope" below). Do not install it on production servers.
+> work, `scanner ensure` installs the bundled scanner engine and `init/` has the systemd unit; **command execution,
+> the install script and self-update are not there yet** (see "Out of scope" below). Do not install it on production servers.
 
 ## Product principles
 
@@ -135,6 +135,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/etc/towerhound/agent.key` (0600) | Base64 of the 32-byte Ed25519 seed |
 | `/etc/towerhound/agent.toml` (0600) | `api_url`, `agent_id`, `proxy`, `channel`, `auto_update`, `scanner_dir`, `scanner_bin` (engine entry point; default `<scanner_dir>/scanner`) |
 | `/etc/towerhound/policy.toml` | Optional local restriction (see below); never written by the agent |
+| `/etc/systemd/system/towerhound-agent.service.d/10-scanner-engine.conf` | Written by `scanner ensure` on systemd hosts: `ReadWritePaths=` for the engine directory (the unit runs with `ProtectSystem=full`); removed by `uninstall` |
 | `/var/lib/towerhound/scanner.json` (0600) | Written by `scanner ensure`: `installed_by_towerhound` (the engine was absent and the agent installed it; never reset by later runs), `version`, `bundle_sha256`, `ensured_at` |
 | `/var/lib/towerhound/state.json` | Delivered reports, last list digest, seen command IDs (at-most-once execution) |
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
@@ -178,6 +179,15 @@ control panel's site directories itself; the agent collects those reports as wel
 Tested in clean Ubuntu 22.04, Ubuntu 24.04, Debian 12 and AlmaLinux 9 containers: fresh install and upgrade from an
 older engine release, settings, a repeated run, a sample scan without automatic quarantine, and uninstall.
 
+## systemd unit
+
+`init/towerhound-agent.service` is the unit the installer puts in `/etc/systemd/system/`: `Restart=always`,
+`RestartPreventExitStatus=78`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full` (`/usr` and `/etc` read-only) and
+write access only to `/var/lib/towerhound` and `/etc/towerhound`. The scanner engine writes inside its own directory
+(sessions, reports, quarantine); `scanner ensure` adds that directory with the drop-in above, so the base unit does not
+hard-code it. The engine's own monitor service is switched off after the agent installs the engine (an engine that
+already had it enabled keeps it).
+
 ## Package layout
 
 | Package | Responsibility |
@@ -204,7 +214,8 @@ Section references (§) point to the TowerHound agent protocol.
   is reported as `failed` / `exec_error` ("no executor"). The argv builder and all checks are ready.
 - **Publishing the scanner engine bundle** at the download location used by `scripts/fetch-engine.sh` and building
   releases with `-tags engine` (part of the release pipeline).
-- **Install script, systemd unit, self-update** (planned: installer, systemd unit and self-update). The `update`
+- **Install script, self-update** (planned: installer and self-update). Self-update will need write access to
+  `/usr/local/bin` in the unit. The `update`
   suggestion in the heartbeat is only logged.
 - Production command/release keys (added to `internal/trust/keys_prod.go` once the signing service and release key
   are in place).

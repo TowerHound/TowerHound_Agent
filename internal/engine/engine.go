@@ -102,6 +102,7 @@ type EnsureResult struct {
 	InstalledByBundle bool                     `json:"installed_by_bundle"`
 	EngineDir         string                   `json:"engine_dir"`
 	EngineBin         string                   `json:"engine_bin"`
+	MonitorService    string                   `json:"monitor_service"` // disabled | kept_enabled | unchanged
 	SettingsChanged   map[string]SettingChange `json:"settings_changed"`
 	Error             string                   `json:"error,omitempty"`
 }

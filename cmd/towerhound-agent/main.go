@@ -295,6 +295,9 @@ func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, 
 	for k, c := range res.SettingsChanged {
 		fmt.Fprintf(stdout, "  setting %s: %q -> %q\n", k, c.From, c.To)
 	}
+	if res.MonitorService != "" && res.MonitorService != "unchanged" {
+		fmt.Fprintf(stdout, "  engine monitor service: %s\n", strings.ReplaceAll(res.MonitorService, "_", " "))
+	}
 	fmt.Fprintf(stdout, "  entry point: %s\n  config:      %s\n", res.EngineBin, paths.AgentFile())
 	return 0
 }

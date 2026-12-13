@@ -25,6 +25,16 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 )
 
+// fakeSystemd points the drop-in at a temporary /etc/systemd/system and disables daemon-reload.
+func fakeSystemd(t *testing.T, dir string) {
+	t.Helper()
+	oldDropIn, oldRunning := SystemdDropIn, systemdRunning
+	t.Cleanup(func() { SystemdDropIn, systemdRunning = oldDropIn, oldRunning })
+	os.MkdirAll(filepath.Join(dir, "systemd", "system"), 0o755)
+	SystemdDropIn = filepath.Join(dir, "systemd", "system", "towerhound-agent.service.d", "10-scanner-engine.conf")
+	systemdRunning = filepath.Join(dir, "no-systemd")
+}
+
 // testBundle builds a bundle whose setup "installs" the fake engine in engineDir and removes it again.
 func testBundle(t *testing.T, engineDir string) engine.Options {
 	t.Helper()
@@ -64,6 +74,7 @@ func TestEnsureScannerAndUninstallPurge(t *testing.T) {
 	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
 	engineDir := filepath.Join(dir, "engine")
 	fakeEngine(t, engineDir)
+	fakeSystemd(t, dir)
 	o := testBundle(t, engineDir)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx := context.Background()
@@ -78,6 +89,9 @@ func TestEnsureScannerAndUninstallPurge(t *testing.T) {
 	}
 	if m := readScannerMeta(paths); !m.InstalledByTowerHound || m.Version != "2.0.1" || m.BundleSHA256 != o.ExpectedSHA256 {
 		t.Fatalf("scanner.json %+v", m)
+	}
+	if b, _ := os.ReadFile(SystemdDropIn); !strings.Contains(string(b), "[Service]\nReadWritePaths=-"+engineDir+"\n") {
+		t.Fatalf("systemd drop-in %q", b)
 	}
 	// A later ensure reports "unchanged" but must not forget that the agent installed the engine.
 	if res, err = EnsureScanner(ctx, paths, o, false, log); err != nil || res.Action != "unchanged" || !readScannerMeta(paths).InstalledByTowerHound {
@@ -111,6 +125,9 @@ func TestEnsureScannerAndUninstallPurge(t *testing.T) {
 	if _, err := os.Stat(engineDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("engine installed by the agent was not removed")
 	}
+	if _, err := os.Stat(filepath.Dir(SystemdDropIn)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("systemd drop-in was not removed")
+	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "removed")); !strings.HasPrefix(string(b), backup+"/quarantine-") {
 		t.Fatalf("quarantine backup path %q", b)
 	}
@@ -129,6 +146,7 @@ func TestUninstallKeepsPreexistingEngine(t *testing.T) {
 	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
 	engineDir := filepath.Join(dir, "engine")
 	fakeEngine(t, engineDir)
+	fakeSystemd(t, dir)
 	os.WriteFile(filepath.Join(engineDir, ".installed"), nil, 0o644) // already on the server
 	o := testBundle(t, engineDir)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -140,5 +158,16 @@ func TestUninstallKeepsPreexistingEngine(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(engineDir, "scanner")); err != nil {
 		t.Fatal("a pre-existing engine must be left in place")
+	}
+}
+
+func TestDropInRejectsUnsafeEngineDir(t *testing.T) {
+	fakeSystemd(t, t.TempDir())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := writeDropIn("/opt/engine\nExecStartPre=/bin/evil", log); err == nil {
+		t.Fatal("newline in the engine directory was accepted")
+	}
+	if err := writeDropIn("/opt/engine", log); err != nil {
+		t.Fatal(err)
 	}
 }

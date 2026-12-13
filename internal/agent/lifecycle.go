@@ -245,6 +245,7 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 			return fmt.Errorf("scanner engine removal failed, agent files kept: %w", err)
 		}
 	}
+	removeDropIn(log)
 	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.PolicyFile()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
