@@ -60,6 +60,8 @@ type Server struct {
 	Heartbeat []api.HeartbeatRequest
 	Results   map[string][]json.RawMessage
 	Enrolls   []api.EnrollRequest
+	// Deregisters holds the received deregister bodies (read under the lock or after the agent stopped).
+	Deregisters []api.DeregisterRequest
 	// SkewOnce, when true, makes the next request return clock_skew (to exercise the client's §3.4 behavior).
 	SkewOnce bool
 	OnEvent  func(Event)
@@ -269,6 +271,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) (int, string) {
 	case path == "/ingest" && r.Method == http.MethodPost:
 		return s.ingest(w, r, raw, sum)
 	case path == "/deregister" && r.Method == http.MethodPost:
+		var d api.DeregisterRequest
+		_ = json.Unmarshal(raw, &d)
+		s.Deregisters = append(s.Deregisters, d)
 		s.revoked[agentID] = true
 		writeJSON(w, 200, map[string]any{"status": "revoked", "revoked_at": now})
 		return 200, "revoked"

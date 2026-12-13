@@ -14,6 +14,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
@@ -206,20 +207,30 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 	return si, nil
 }
 
-// Uninstall sends deregister to the API (continues even if it fails), stops the service and removes the
-// agent's own files. the scanner engine and quarantine are left in place (the customer's files live there). Removing the
-// unit file and the binary is the installer's job (planned: installer, systemd unit and self-update).
-func Uninstall(ctx context.Context, paths config.Paths, rootCAs *x509.CertPool, log *slog.Logger) error {
+// UninstallOptions are the `uninstall` flags.
+type UninstallOptions struct {
+	RootCAs             *x509.CertPool // tests
+	KeepScanner         bool           // keep the scanner engine even if the agent installed it
+	Engine              engine.Options // bundle used to remove the engine
+	QuarantineBackupDir string         // DefaultQuarantineBackupDir if empty
+}
+
+// Uninstall sends deregister to the API (continues even if it fails), stops the service, removes the scanner engine
+// if the agent installed it (scanner.json installed_by_towerhound; a non-empty quarantine is copied aside first) and
+// removes the agent's own files. An engine that was already on the server is left in place. Removing the unit file
+// and the binary is the installer's job (planned: installer, systemd unit and self-update).
+func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log *slog.Logger) error {
 	cfg, err := config.LoadAgent(paths.AgentFile())
 	if err != nil {
 		return err
 	}
+	purge := readScannerMeta(paths).InstalledByTowerHound && !o.KeepScanner
 	if cfg.Enrolled() {
 		if key, err := identity.Load(paths.KeyFile()); err != nil {
 			log.Warn("failed to read key; skipping deregister", "err", err)
-		} else if client, err := NewClient(cfg, key, rootCAs, log); err != nil {
+		} else if client, err := NewClient(cfg, key, o.RootCAs, log); err != nil {
 			log.Warn("failed to build client; skipping deregister", "err", err)
-		} else if err := client.Deregister(ctx, "uninstall", false); api.IsCode(err, api.CodeAgentRevoked) {
+		} else if err := client.Deregister(ctx, "uninstall", purge); api.IsCode(err, api.CodeAgentRevoked) {
 			log.Info("server was already removed from the panel")
 		} else if err != nil {
 			log.Warn("deregister failed; the server will appear offline in the panel, remove it manually", "err", err)
@@ -228,6 +239,13 @@ func Uninstall(ctx context.Context, paths config.Paths, rootCAs *x509.CertPool, 
 		}
 	}
 	stopService(log)
+	if purge {
+		// Before the agent files go: a failure leaves scanner.json in place so uninstall can be retried.
+		if err := removeScanner(ctx, paths, o.Engine, o.QuarantineBackupDir, log); err != nil {
+			return fmt.Errorf("scanner engine removal failed, agent files kept: %w", err)
+		}
+	}
+	removeDropIn(log)
 	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.PolicyFile()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -237,7 +255,11 @@ func Uninstall(ctx context.Context, paths config.Paths, rootCAs *x509.CertPool, 
 		return err
 	}
 	_ = os.Remove(paths.ConfigDir) // if empty
-	log.Info("agent files removed; scanner engine and quarantine left in place", "config_dir", paths.ConfigDir, "state_dir", paths.StateDir)
+	if purge {
+		log.Info("agent files and scanner engine removed", "config_dir", paths.ConfigDir, "state_dir", paths.StateDir)
+	} else {
+		log.Info("agent files removed; scanner engine left in place", "config_dir", paths.ConfigDir, "state_dir", paths.StateDir)
+	}
 	return nil
 }
 

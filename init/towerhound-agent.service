@@ -1,0 +1,23 @@
+# TowerHound agent systemd unit. The installer copies it to /etc/systemd/system/.
+# Write access to the scanner engine directory is added by `towerhound-agent scanner ensure` in
+# /etc/systemd/system/towerhound-agent.service.d/10-scanner-engine.conf (the directory is only known after ensure).
+[Unit]
+Description=TowerHound agent
+Documentation=https://github.com/TowerHound/TowerHound_Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/towerhound-agent run
+Restart=always
+RestartSec=10
+# 78: the server was removed from the panel (agent_revoked); reconnecting needs `enroll --reinstall`.
+RestartPreventExitStatus=78
+User=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ReadWritePaths=/var/lib/towerhound /etc/towerhound
+
+[Install]
+WantedBy=multi-user.target

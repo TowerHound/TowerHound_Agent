@@ -1,4 +1,4 @@
-// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, uninstall, version.
+// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, scanner ensure, uninstall, version.
 //
 // The agent only makes outbound HTTPS connections; it never listens on any port.
 package main
@@ -19,6 +19,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/agent"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
@@ -33,7 +34,10 @@ Commands:
          [--reinstall] [--api-url URL] [--proxy URL]
   run                       Heartbeat, command polling and scan collection loops (systemd)
   status [--json]           Local status (does not contact the API)
-  uninstall --yes           Remove from the panel (deregister) and delete agent files; the scanner engine and quarantine are kept
+  scanner ensure            Install, upgrade (below the supported minimum) and configure the scanner engine
+         [--no-upgrade] [--bundle FILE]
+  uninstall --yes           Remove from the panel (deregister), delete agent files and the scanner engine if the
+         [--keep-scanner]   agent installed it (a non-empty quarantine is copied to /var/backups/towerhound first)
   version                   Print version
 
 Global flags:
@@ -93,6 +97,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdRun(ctx, paths, cargs, stderr, log)
 	case "status":
 		return cmdStatus(paths, cargs, stdout, stderr)
+	case "scanner":
+		return cmdScanner(ctx, paths, cargs, stdout, stderr, log)
 	case "uninstall":
 		return cmdUninstall(ctx, paths, cargs, stdout, stderr, log)
 	case "help", "-h", "--help":
@@ -244,20 +250,81 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	return 0
 }
 
+// bundleOptions reads --bundle FILE (the hash is still checked against engine.lock); nil means the embedded bundle.
+func bundleOptions(file string, stderr io.Writer) (engine.Options, error) {
+	o := engine.Options{Stderr: stderr}
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return o, err
+		}
+		o.Bundle = b
+	}
+	return o, nil
+}
+
+func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	const use = "usage: towerhound-agent scanner ensure [--no-upgrade] [--bundle FILE]"
+	if len(args) == 0 || args[0] != "ensure" {
+		fmt.Fprintln(stderr, use)
+		return 2
+	}
+	fs := flag.NewFlagSet("scanner ensure", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	noUpgrade := fs.Bool("no-upgrade", false, "fail instead of upgrading an engine older than the supported minimum")
+	bundle := fs.String("bundle", "", "bundle file instead of the embedded one (must match the pinned hash)")
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 {
+		fmt.Fprintln(stderr, use)
+		return 2
+	}
+	o, err := bundleOptions(*bundle, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot read bundle: %v\n", err)
+		return 1
+	}
+	res, err := agent.EnsureScanner(ctx, paths, o, *noUpgrade, log)
+	if err != nil {
+		fmt.Fprintf(stderr, "scanner ensure failed: %v\n", err)
+		return 1
+	}
+	prev := "none"
+	if res.PreviousVersion != nil {
+		prev = *res.PreviousVersion
+	}
+	fmt.Fprintf(stdout, "Scanner engine %s: %s (previous: %s, minimum: %s)\n", res.Version, res.Action, prev, engine.Pinned().Version)
+	for k, c := range res.SettingsChanged {
+		fmt.Fprintf(stdout, "  setting %s: %q -> %q\n", k, c.From, c.To)
+	}
+	if res.MonitorService != "" && res.MonitorService != "unchanged" {
+		fmt.Fprintf(stdout, "  engine monitor service: %s\n", strings.ReplaceAll(res.MonitorService, "_", " "))
+	}
+	fmt.Fprintf(stdout, "  entry point: %s\n  config:      %s\n", res.EngineBin, paths.AgentFile())
+	return 0
+}
+
 func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	yes := fs.Bool("yes", false, "confirm")
+	keep := fs.Bool("keep-scanner", false, "keep the scanner engine even if the agent installed it")
+	bundle := fs.String("bundle", "", "bundle file used to remove the engine (builds without the embedded bundle)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if !*yes {
-		fmt.Fprintf(stderr, "This removes the server from the panel and deletes the agent files under %s and %s.\nThe scanner engine and quarantine are left in place. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir)
+		fmt.Fprintf(stderr, "This removes the server from the panel and deletes the agent files under %s and %s.\n"+
+			"The scanner engine is removed too if the agent installed it (--keep-scanner keeps it); a non-empty quarantine\n"+
+			"is copied to %s first. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir, agent.DefaultQuarantineBackupDir)
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	o, err := bundleOptions(*bundle, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot read bundle: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := agent.Uninstall(ctx, paths, nil, log); err != nil {
+	if err := agent.Uninstall(ctx, paths, agent.UninstallOptions{KeepScanner: *keep, Engine: o}, log); err != nil {
 		fmt.Fprintf(stderr, "uninstall failed: %v\n", err)
 		return 1
 	}
