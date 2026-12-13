@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Installer + self-update + uninstall test. Runs as root inside a clean distribution container booted with systemd
-# (see .github/workflows/install-test.yml). /work holds:
+# (docker run --privileged ... /usr/lib/systemd/systemd; then docker exec ... bash /test/run.sh). /work holds
+# the output of test/install/build-lab.sh:
 #   bin/towerhound-mockapi   mock API that also serves www/ as the download host
 #   www/                     install.sh (test release key), agent/<version>/..., agent/stable.json
 #   releases/                release.json envelopes offered as heartbeat updates
@@ -60,8 +61,10 @@ grep -q "signature does not verify" /tmp/out || fail "unexpected refusal message
 cp /lab/stable.good /lab/www/agent/stable.json
 
 step "one-line install with the panel token"
-installer --token "$TOKEN" --api-url "$BASE/agent/v1" | tee /tmp/out
+installer --token "$TOKEN" --api-url "$BASE/agent/v1" 2>&1 | tee /tmp/out
 grep -q "connected" /tmp/out || fail "installer did not report the connection"
+# Only the installer's own lines and the indented engine summary reach the terminal (engine progress goes to a log).
+if grep -v -E '^(towerhound: |  )' /tmp/out; then fail "unexpected installer output (lines above)"; fi
 systemctl is-active --quiet towerhound-agent || fail "service not active"
 "$BIN" version | grep -q "^towerhound-agent/0.9.0 " || fail "installed version is not 0.9.0"
 "$BIN" status
@@ -96,7 +99,8 @@ journalctl -u 'towerhound-agent-update-guard-*' -o cat --no-pager | tail -5
 : >/lab/update.json
 
 step "uninstall"
-installer --uninstall | tee /tmp/out
+installer --uninstall 2>&1 | tee /tmp/out
+if grep -v -E '^(towerhound: |  |TowerHound agent uninstalled)' /tmp/out; then fail "unexpected uninstall output (lines above)"; fi
 wait_mock 10 "deregister .* 200 revoked"
 for p in "$BIN" "$BIN.prev" "$BIN.new" /etc/systemd/system/towerhound-agent.service \
 	/etc/systemd/system/towerhound-agent.service.d /etc/towerhound /var/lib/towerhound "$scanner_dir"; do

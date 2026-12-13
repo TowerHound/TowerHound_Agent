@@ -4,9 +4,9 @@ The TowerHound agent (Go) runs on the customer's server. It collects malware sca
 sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and verifies **signed** commands coming
 from the panel.
 
-> **Status: developer skeleton (0.1.x).** Enrollment, heartbeat, command polling/verification and scan collection
-> work, `scanner ensure` installs the bundled scanner engine and `init/` has the systemd unit; **command execution,
-> the install script and self-update are not there yet** (see "Out of scope" below). Do not install it on production servers.
+> **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, command polling/verification and
+> scan collection work; `scanner ensure` installs the bundled scanner engine. **Command execution is not there yet**
+> (see "Out of scope" below), and the production release key is not embedded yet.
 
 ## Product principles
 
@@ -49,7 +49,7 @@ ldd dist/towerhound-agent-linux-amd64   # "not a dynamic executable"
 ```
 
 CI (`.github/workflows/ci.yml`): `gofmt`, `go vet` (normal + `dev`), `go test -race`, static linux amd64/arm64
-builds + an `ldd` check. CI produces **unsigned** artifacts; release signatures are applied manually with an offline key.
+builds + an `ldd` check. CI produces **unsigned** artifacts; releases are built and signed with `scripts/release/` (see below).
 
 ### The `engine` build tag (bundled scanner engine)
 
@@ -83,6 +83,70 @@ A binary built with `-tags dev` embeds the **public** command/release keys from 
 (`cmd-test-1`, `rel-test-1`); `towerhound-agent version` says so explicitly. The production binary has no embedded
 command key yet (it will be added once the signing service is in place), so it rejects every command with
 `unknown_key`, which is the safe default.
+
+## Install
+
+```bash
+curl -fsSL https://get.towerhound.com | sudo sh -s -- --token th_enr_...
+```
+
+The token comes from the panel (Servers > Add server; single use, valid for one hour). `scripts/install.sh` is what the
+download host serves at its root. It:
+
+1. downloads `agent/<channel>.json` (or `agent/<version>/release.json` with `--version`), the signed release envelope;
+2. verifies the Ed25519 signature with the release keys embedded in the script (`RELEASE_KEYS`, the same keys as the
+   binary), using OpenSSL 3, or python3 with the `cryptography` module where OpenSSL is 1.1 (EL8, Ubuntu 20.04);
+3. downloads the binary for this machine and checks its size, SHA-256 and reported version against the signed manifest;
+4. installs `/usr/local/bin/towerhound-agent`, writes the systemd unit (`towerhound-agent service install`), sets up the
+   scanner engine (`scanner ensure`), enrolls with the token and starts the service, then waits for the first heartbeat.
+
+Nothing is installed when a check fails. Running it again upgrades the binary in place and leaves an existing
+enrollment alone (`--reinstall` enrolls again). Options: `--channel stable|beta`, `--version X.Y.Z`, `--proxy URL`,
+`--check` (download and verify only, no root needed), `--uninstall [--keep-scanner]`. Requirements: Linux amd64/arm64
+with systemd, curl or wget.
+
+Uninstall: `curl -fsSL https://get.towerhound.com | sudo sh -s -- --uninstall` (or `towerhound-agent uninstall --yes`):
+the server is removed from the panel, then the service, unit, binary, agent files and (if the agent installed it) the
+scanner engine are removed.
+
+## Releases and self-update
+
+A release is a manifest (`internal/release`) listing the binaries with their URL, size and SHA-256, signed with an
+offline release key: Ed25519 over `"towerhound-release-v1\n" || manifest bytes`. The envelope `release.json`
+(`version`, `key_id`, `manifest`, `manifest_sig`) is what the installer downloads and what the API relays unchanged in
+the heartbeat `update` field. Neither the download host nor the API can alter a release without the private key.
+
+```bash
+scripts/release/keygen.sh rel-2026-a /offline/rel-2026-a.pem        # once per key (primary + backup); prints the public key
+# put the public keys into internal/trust/keys_prod.go and scripts/install.sh (a test checks they match), commit
+scripts/release/build.sh 0.2.0 stable 0.1.0                          # dist/release/0.2.0: binaries (-tags engine) + manifest.json
+scripts/release/sign.sh dist/release/0.2.0 /offline/rel-2026-a.pem rel-2026-a   # OpenSSL asks for the passphrase
+```
+
+Publishing (download host `https://get.towerhound.com`):
+
+| Path | Content |
+|---|---|
+| `/` and `/install.sh` | `scripts/install.sh` |
+| `/agent/<version>/` | `towerhound-agent-linux-amd64`, `towerhound-agent-linux-arm64`, `manifest.json`, `manifest.sig`, `release.json`, `SHA256SUMS` (never overwritten; a new build is a new version) |
+| `/agent/stable.json`, `/agent/beta.json` | copy of the channel's current `release.json` (what new installs get) |
+
+Existing servers update when the release is published in the admin panel (Releases: paste `release.json`, pick the
+rollout share). Self-update on the server (protocol §8.3–8.4, `internal/update`):
+
+1. The agent verifies the envelope (embedded release key, local revocation list, product, version newer than its own,
+   `min_from_version`), downloads its platform's binary to `towerhound-agent.new` and checks size, SHA-256 and that
+   `towerhound-agent.new version` reports the signed version. `auto_update = false` in `agent.toml` reports `skipped`.
+2. It records the pending update, keeps the running binary as `towerhound-agent.prev` (hard link), schedules a guard
+   (a transient systemd timer, outside the agent's unit) and renames `.new` over the binary; then it exits and systemd
+   starts the new version.
+3. The new version confirms the update after its first successful heartbeat. If it has not done so 2.5 minutes after
+   the swap, the guard (run by the previous binary) moves `.prev` back, restarts the service and reports `rolled_back`;
+   that version is retried after a day, at most three times.
+
+Every outcome is reported in the heartbeat as `agent.update.last_attempt` (`installed`, `rolled_back`, `failed` with
+the reason, `skipped`) and shown by `towerhound-agent status`. A failed signature check is never installed.
+`revoke_key_ids` in a manifest signed by another key adds those key IDs to `/var/lib/towerhound/revoked-keys`.
 
 ## Local trial (mock API)
 
@@ -119,7 +183,9 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `run` | Heartbeat (60 s), command polling (10 s), collection/ingest (30 s during an active scan, otherwise 5 min) loops. The API sets the intervals. |
 | `status [--json]` | Local status: identity, key fingerprint, policy, scanner engine, last heartbeat/ingest, spool. Does not contact the API. |
 | `scanner ensure [--no-upgrade] [--bundle FILE]` | Installs the bundled scanner engine if it is missing, upgrades an engine older than the bundled minimum (its configuration, custom signatures and ignore lists are kept; `--no-upgrade` fails instead), leaves a newer or equal one in place. Then applies the engine settings below, records the result in `scanner.json`, writes the engine location to `agent.toml` and checks that the engine's report list can be read. Safe to run repeatedly. |
-| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files. An engine that was already on the server, and its quarantine, are left in place. |
+| `service install` | Writes the embedded systemd unit to `/etc/systemd/system/towerhound-agent.service` and reloads systemd (the installer runs it). |
+| `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
+| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
 
 Global flags: `--config-dir` (`/etc/towerhound`), `--state-dir` (`/var/lib/towerhound`), `--log-level`; environment
@@ -140,6 +206,10 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/state.json` | Delivered reports, last list digest, seen command IDs (at-most-once execution) |
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
+| `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
+| `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
+| `/usr/local/bin/towerhound-agent` (`.prev`, `.new`) | Installed binary; `.prev` is the version before the last self-update |
+| `/etc/systemd/system/towerhound-agent.service` | Written by `service install` |
 
 ## Command mode and `policy.toml`
 
@@ -181,10 +251,11 @@ older engine release, settings, a repeated run, a sample scan without automatic 
 
 ## systemd unit
 
-`init/towerhound-agent.service` is the unit the installer puts in `/etc/systemd/system/`: `Restart=always`,
+`init/towerhound-agent.service` is the unit that ends up in `/etc/systemd/system/`: `Restart=always`,
 `RestartPreventExitStatus=78`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full` (`/usr` and `/etc` read-only) and
-write access only to `/var/lib/towerhound` and `/etc/towerhound`. The scanner engine writes inside its own directory
-(sessions, reports, quarantine); `scanner ensure` adds that directory with the drop-in above, so the base unit does not
+write access only to `/var/lib/towerhound`, `/etc/towerhound` and `/usr/local/bin` (self-update swaps the binary there).
+The unit is embedded in the binary (`assets.go`) and written by `towerhound-agent service install`. The scanner
+engine writes inside its own directory (sessions, reports, quarantine); `scanner ensure` adds that directory with the drop-in above, so the base unit does not
 hard-code it. The engine's own monitor service is switched off after the agent installs the engine (an engine that
 already had it enabled keeps it).
 
@@ -201,6 +272,10 @@ already had it enabled keeps it).
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder |
 | `internal/policy` | `policy.toml` |
 | `internal/trust` | Embedded public keys (production / `dev`) |
+| `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
+| `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |
+| `cmd/towerhound-release`, `scripts/release/` | Release tooling: manifest, seal, verify; key generation, build and OpenSSL signing |
+| `scripts/install.sh`, `test/install/` | Installer; systemd container test (install, update, rollback, uninstall) |
 | `internal/hostinfo` | Server inventory, control panel type, scan roots |
 | `internal/state`, `internal/spool`, `internal/config` | Local state and files |
 | `internal/agent` | `run` loops, enroll/status/uninstall; end-to-end test |
@@ -212,13 +287,10 @@ Section references (§) point to the TowerHound agent protocol.
 
 - **Command execution** (planned: command executor): a verified command is not executed in this version; the result
   is reported as `failed` / `exec_error` ("no executor"). The argv builder and all checks are ready.
-- **Publishing the scanner engine bundle** at the download location used by `scripts/fetch-engine.sh` and building
-  releases with `-tags engine` (part of the release pipeline).
-- **Install script, self-update** (planned: installer and self-update). Self-update will need write access to
-  `/usr/local/bin` in the unit. The `update`
-  suggestion in the heartbeat is only logged.
-- Production command/release keys (added to `internal/trust/keys_prod.go` once the signing service and release key
-  are in place).
+- Production command keys (added to `internal/trust/keys_prod.go` once the command signing service is in place) and the
+  production release key (generated offline, then added to `keys_prod.go` and `scripts/install.sh`). Until then a
+  production build rejects every command and every update offer with "not embedded", and the installer refuses to
+  run without `RELEASE_KEYS`.
 
 ## License
 

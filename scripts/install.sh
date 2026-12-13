@@ -211,11 +211,15 @@ wait_for_heartbeat() {
 
 do_uninstall() {
 	if [ -x "$BIN" ]; then
-		if [ -n "$KEEP_SCANNER" ]; then
-			"$BIN" uninstall --yes --keep-scanner </dev/null || die "uninstall failed (see the messages above)"
-		else
-			"$BIN" uninstall --yes </dev/null || die "uninstall failed (see the messages above)"
+		log=$(mktemp)
+		set -- uninstall --yes
+		[ -z "$KEEP_SCANNER" ] || set -- "$@" --keep-scanner
+		if ! "$BIN" "$@" </dev/null 2>"$log"; then
+			tail -n 40 "$log" >&2
+			rm -f "$log"
+			die "uninstall failed (see the messages above)"
 		fi
+		rm -f "$log"
 	else
 		warn "$BIN not found; removing leftovers only"
 		systemctl disable --now towerhound-agent.service </dev/null >/dev/null 2>&1 || true
@@ -294,7 +298,12 @@ main() {
 	install_binary
 	"$BIN" service install </dev/null || die "cannot write the systemd unit"
 	say "setting up the scanner engine (this can take a minute)"
-	"$BIN" scanner ensure </dev/null || die "scanner engine setup failed (see the messages above); fix it and run this command again"
+	# The engine's own progress output goes to a log; it is shown only if the setup fails.
+	if ! "$BIN" scanner ensure </dev/null >"$WORK/scanner.out" 2>"$WORK/scanner.log"; then
+		tail -n 40 "$WORK/scanner.log" >&2
+		die "scanner engine setup failed (see the messages above); fix it and run this command again"
+	fi
+	sed 's/^/  /' "$WORK/scanner.out"
 
 	if [ -n "$TOKEN" ]; then
 		if enrolled && [ -z "$REINSTALL" ]; then
