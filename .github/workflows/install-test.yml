@@ -1,0 +1,74 @@
+# Installer, self-update and uninstall in clean distributions booted with systemd (test/install/run.sh).
+# Releases are dev builds signed with the public test release key; the mock API doubles as the download host.
+name: install-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Installer syntax (sh, dash)
+        run: |
+          sudo apt-get install -y -qq dash >/dev/null
+          sh -n scripts/install.sh
+          dash -n scripts/install.sh
+      - name: Scanner engine bundle
+        run: scripts/fetch-engine.sh
+      - name: Build releases 0.9.0, 0.9.1, broken 0.9.2 and tampered copies
+        run: test/install/build-lab.sh "$PWD/lab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: install-lab
+          path: lab/
+          retention-days: 7
+
+  systemd:
+    needs: lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: "ubuntu:24.04"
+            setup: "apt-get update -qq && apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates curl openssl wget perl procps psmisc && rm -rf /var/lib/apt/lists/*"
+          - image: "debian:12"
+            setup: "apt-get update -qq && apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates curl openssl wget perl procps psmisc && rm -rf /var/lib/apt/lists/*"
+          - image: "almalinux:9"
+            setup: "dnf install -y -q systemd openssl wget perl procps-ng psmisc tar gzip findutils which && dnf clean all"
+          # OpenSSL 1.1: the installer checks the signature with python3-cryptography instead.
+          - image: "almalinux:8"
+            setup: "dnf install -y -q systemd openssl wget perl procps-ng psmisc tar gzip findutils which python3-cryptography && dnf clean all"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: install-lab
+          path: lab
+      - name: Boot ${{ matrix.image }} with systemd
+        run: |
+          chmod +x lab/bin/* lab/tools/* lab/www/agent/*/towerhound-agent-linux-amd64
+          printf 'FROM %s\nRUN %s\n' "${{ matrix.image }}" "${{ matrix.setup }}" | docker build -q -t th-systemd -
+          docker run -d --name sd --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            --tmpfs /run --tmpfs /run/lock -v "$PWD/lab:/work:ro" -v "$PWD/test/install:/test:ro" \
+            th-systemd /usr/lib/systemd/systemd
+          for i in $(seq 1 30); do
+            s=$(docker exec sd systemctl is-system-running 2>/dev/null || true)
+            case "$s" in running|degraded) break ;; esac
+            sleep 2
+          done
+          echo "system state: $s"
+      - name: Install, update, rollback, uninstall (${{ matrix.image }})
+        run: docker exec sd bash /test/run.sh
