@@ -54,6 +54,17 @@ func (Systemd) ScheduleGuard(ctx context.Context, unit string, delay time.Durati
 	return nil
 }
 
+// ScopeArgv wraps argv so it runs in its own transient scope unit. The process keeps the agent's sandbox (it is
+// started from the agent), but its cgroup no longer belongs to the agent's unit: a background scan it starts is
+// not killed when the agent restarts (e.g. after a self-update).
+func (Systemd) ScopeArgv(unit string, argv []string) []string {
+	run := findBin("/usr/bin/systemd-run", "/bin/systemd-run")
+	if run == "" {
+		return argv
+	}
+	return append([]string{run, "--scope", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound command", "--"}, argv...)
+}
+
 // Restart restarts the agent service (clearing a start-limit failure first).
 func (Systemd) Restart(ctx context.Context) error {
 	ctl := findBin("/usr/bin/systemctl", "/bin/systemctl")

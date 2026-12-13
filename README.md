@@ -4,9 +4,9 @@ The TowerHound agent (Go) runs on the customer's server. It collects malware sca
 sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and verifies **signed** commands coming
 from the panel.
 
-> **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, command polling/verification and
-> scan collection work; `scanner ensure` installs the bundled scanner engine. **Command execution is not there yet**
-> (see "Out of scope" below), and the production release key is not embedded yet.
+> **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, signed command verification and
+> execution, and scan collection work; `scanner ensure` installs the bundled scanner engine. The production command
+> key is not embedded yet (see "Out of scope" below), so a production build still rejects every command.
 
 ## Product principles
 
@@ -212,6 +212,23 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/usr/local/bin/towerhound-agent` (`.prev`, `.new`) | Installed binary; `.prev` is the version before the last self-update |
 | `/etc/systemd/system/towerhound-agent.service` | Written by `service install` |
 
+## Command execution
+
+A command that passes every check (§6.2 steps 1–10) is recorded as `started` in `state.json` (fsync) before anything
+runs, reported as `running`, executed, and its terminal result is stored before it is sent, so a redelivered command is
+never run twice.
+
+- The engine is started by absolute path, without a shell, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C`,
+  `LC_ALL=C`, in its own process group. Per-action timeouts: scans 60 s (they start in the background), `kill` 2 min,
+  `quarantine` 30 min, `clean` 2 h, `restore` 10 min; on timeout the group gets SIGTERM, then SIGKILL after 10 s.
+- Under systemd the command runs in its own transient scope (`towerhound-command-<id>`): it keeps the agent's sandbox,
+  but a background scan or a long quarantine is not killed when the agent restarts (e.g. after a self-update). If the
+  agent restarts while a command runs, the result is reported as `failed` / `agent_restarted`.
+- The result carries the last 64 KiB of combined output and an action-specific `result`: the started scan's ID for
+  scans (looked up in the list output for up to 15 s), and the per-file outcome (`quarantined`, `cleaned`,
+  `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;
+  it is not written to the agent log.
+
 ## Command mode and `policy.toml`
 
 Command mode is a per-server setting in the panel: **monitor + scan** (default: `scan_all`, `scan_recent`, `kill`)
@@ -270,7 +287,7 @@ already had it enabled keeps it).
 | `internal/engine` | Bundled scanner engine: pinned lock, embedded bundle (`engine` tag), safe extraction, `setup` contract |
 | `internal/scanner` | Scanner engine invocation + `--json-report list/<SCANID>` parser → ingest documents, report chunking. Fixtures in `testdata/` (real engine output) |
 | `internal/collector` | Collection, batch building (100 documents / 5 MiB / 64 MiB), spool, delivery, 413 splitting |
-| `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder |
+| `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder, executor (§6.2 step 11, §6.4 results) |
 | `internal/policy` | `policy.toml` |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
@@ -286,12 +303,8 @@ Section references (§) point to the TowerHound agent protocol.
 
 ## Out of scope (next steps)
 
-- **Command execution** (planned: command executor): a verified command is not executed in this version; the result
-  is reported as `failed` / `exec_error` ("no executor"). The argv builder and all checks are ready.
-- Production command keys (added to `internal/trust/keys_prod.go` once the command signing service is in place) and the
-  production release key (generated offline, then added to `keys_prod.go` and `scripts/install.sh`). Until then a
-  production build rejects every command and every update offer with "not embedded", and the installer refuses to
-  run without `RELEASE_KEYS`.
+- Production command keys: added to `internal/trust/keys_prod.go` (current + next) once the command signing key is
+  generated on the signing host. Until then a production build rejects every command with `unknown_key`.
 
 ## License
 

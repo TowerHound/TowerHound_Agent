@@ -193,6 +193,11 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 			GuardArgs: []string{"--config-dir", paths.ConfigDir, "--state-dir", paths.StateDir},
 		},
 	}
+	if (update.Systemd{}).Managed() {
+		a.CommandScope = func(id string, argv []string) []string {
+			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), argv)
+		}
+	}
 	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
 		return agent.ExitRevoked
 	} else if errors.Is(err, agent.ErrRestartForUpdate) {

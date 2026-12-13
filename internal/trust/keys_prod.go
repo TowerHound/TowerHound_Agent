@@ -2,9 +2,9 @@
 
 package trust
 
-// There are no production command keys yet: they will be added here once the command signing service (planned
-// together with the command executor) is in place. With an empty set the agent rejects every command with
-// unknown_key; this is the safe default.
+// There are no production command keys yet: they are added here (current + next) once the command signing key is
+// generated on the signing host. With an empty set the agent rejects every command with unknown_key; this is the
+// safe default.
 var commandKeys = map[string]string{}
 
 // Release signing keys (Ed25519 public keys, base64): a primary and an offline backup. Keep in sync with

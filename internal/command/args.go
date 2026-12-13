@@ -27,6 +27,10 @@ type Validated struct {
 	Argv []string
 	// Path is the resolved path passed to the scanner engine for scan actions (trailing /).
 	Path string
+	// ScanID is the scan the action applies to (kill, quarantine, clean).
+	ScanID string
+	// File is the original location of the file being restored (restore).
+	File string
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -98,7 +102,7 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			policy.Quarantine: {"scanner", "-q", *a.ScanID},
 			policy.Clean:      {"scanner", "-co", "quarantine_clean=1", "-n", *a.ScanID},
 		}[p.Action]
-		return &Validated{Action: p.Action, Argv: argv}, nil
+		return &Validated{Action: p.Action, Argv: argv, ScanID: *a.ScanID}, nil
 
 	case policy.Restore:
 		var a struct {
@@ -113,7 +117,7 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 		if rj != nil {
 			return nil, rj
 		}
-		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}}, nil
+		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}, File: *a.File}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }

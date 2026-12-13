@@ -1,7 +1,5 @@
-// Package command verifies the signed command envelope received from the API and maps it to an
-// allow-listed action (protocol §6). This version does NOT execute commands: the verification
-// order, allow list, argument and path checks and the argv builder are in place; the executor
-// (internal/executor) is not implemented yet (planned: command executor).
+// Package command verifies the signed command envelope received from the API, maps it to an
+// allow-listed action (protocol §6) and executes it with the scanner engine.
 package command
 
 import (
