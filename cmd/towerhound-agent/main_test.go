@@ -69,3 +69,39 @@ func TestCLIUsageAndStatus(t *testing.T) {
 		t.Fatalf("uninstall exit code without --yes: %d", c)
 	}
 }
+
+// status shows the scanner engine's state and version, never its install path (text or JSON).
+func TestStatusHidesScannerPath(t *testing.T) {
+	dir := t.TempDir()
+	etc, state, engineDir := filepath.Join(dir, "etc"), filepath.Join(dir, "var"), filepath.Join(dir, "engine-install-dir")
+	for _, d := range []string{etc, state, engineDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(engineDir, "entry")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "agent.toml"), []byte("scanner_dir = \""+engineDir+"\"\nscanner_bin = \""+bin+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "scanner.json"), []byte(`{"installed_by_towerhound":true,"version":"2.0.1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--config-dir", etc, "--state-dir", state, "status"}
+	var o, e bytes.Buffer
+	if c := run(base, &o, &e); c != 0 || !strings.Contains(o.String(), "Scanner:      installed (2.0.1)\n") {
+		t.Fatalf("status %d %q %q", c, o.String(), e.String())
+	}
+	if strings.Contains(o.String(), "engine-install-dir") {
+		t.Fatalf("status shows the engine path: %q", o.String())
+	}
+	o.Reset()
+	if c := run(append(base, "--json"), &o, &e); c != 0 || !strings.Contains(o.String(), `"scanner_version": "2.0.1"`) {
+		t.Fatalf("status --json %d %q %q", c, o.String(), e.String())
+	}
+	if strings.Contains(o.String(), "engine-install-dir") {
+		t.Fatalf("status --json shows the engine path: %q", o.String())
+	}
+}

@@ -169,7 +169,7 @@ type StatusInfo struct {
 	Policy           api.PolicyInfo `json:"policy"`
 	LocalPolicy      bool           `json:"local_policy"`
 	ScannerAvailable bool           `json:"scanner_available"`
-	ScannerBinary    string         `json:"scanner_binary"`
+	ScannerVersion   string         `json:"scanner_version,omitempty"`
 	LastHeartbeatAt  int64          `json:"last_heartbeat_at,omitempty"`
 	LastHeartbeatErr string         `json:"last_heartbeat_error,omitempty"`
 	LastIngestAt     int64          `json:"last_ingest_at,omitempty"`
@@ -189,7 +189,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
 	si := &StatusInfo{Version: version.Version, DevBuild: devBuild, Enrolled: cfg.Enrolled(), AgentID: cfg.AgentID, APIURL: cfg.APIURL,
 		ServerName: cfg.ServerName, Organization: cfg.OrganizationName,
-		ScannerAvailable: m.Available(), ScannerBinary: m.Bin()}
+		ScannerAvailable: m.Available(), ScannerVersion: readScannerMeta(paths).Version}
 	pol := policy.Load(paths.PolicyFile())
 	si.Policy, si.LocalPolicy = pol.Info(), pol.Local()
 	if k, err := identity.Load(paths.KeyFile()); err == nil {
