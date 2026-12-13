@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,9 +38,6 @@ var ErrRevoked = errors.New("agent identity revoked (server was removed from the
 // ErrRestartForUpdate means a verified update was installed; the process exits so systemd starts the new binary.
 var ErrRestartForUpdate = errors.New("restarting into the updated binary")
 
-// ExecutorMissing: commands are not executed in this version (planned: command executor).
-const ExecutorMissing = "this agent version has no command executor; the command was verified but not executed"
-
 // Agent is the running agent.
 type Agent struct {
 	Paths       config.Paths
@@ -51,7 +49,11 @@ type Agent struct {
 	CommandKeys trust.KeySet
 	// Updater handles release offers in heartbeat responses; nil disables self-update (they are only logged).
 	Updater *update.Updater
-	Log     *slog.Logger
+	// CommandScope optionally wraps the engine argv of a command (systemd scope); nil runs it directly.
+	CommandScope func(id string, argv []string) []string
+	// CommandTimeouts overrides the per-action timeouts (tests).
+	CommandTimeouts map[string]time.Duration
+	Log             *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -463,16 +465,57 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 			Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeScannerUnavailable, Message: "scanner engine not found"}})
 		return
 	}
-	// 11. execution: not available in this version. Even a verified command is not run; the result is explicitly failed/exec_error.
-	a.Log.Warn("command verified but no executor available", "id", p.ID, "argv", v.Argv)
-	a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: now.Unix(), FinishedAt: now.Unix(),
-		Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeExecError, Message: ExecutorMissing}})
+	// 11. record the command as started (fsync) before anything runs, report running, execute, report the outcome.
+	startedAt := now.Unix()
+	_ = a.state.Update(func(s *state.State) {
+		s.Commands[p.ID] = &state.Command{Status: "started", At: startedAt}
+		if v.Action == policy.ScanAll || v.Action == policy.ScanRecent {
+			s.LastScanCommandAt = time.Now().Unix()
+		}
+	})
+	running, _ := json.Marshal(api.CommandResult{V: 1, Status: "running", StartedAt: startedAt})
+	if err := a.Client.SendResultRaw(ctx, p.ID, running); api.IsCode(err, api.CodeAgentRevoked) {
+		e, _ := api.AsError(err)
+		a.revoke(e)
+		return
+	}
+	a.Log.Info("command started", "id", p.ID, "action", p.Action)
+	x := &command.Executor{Engine: a.Engine, Runner: a.Runner, Wrap: a.CommandScope, Timeouts: a.CommandTimeouts}
+	// A command in its own scope is not tied to the agent's lifetime: stopping the agent must not kill a
+	// half-finished quarantine. Without a scope the process belongs to the agent and stops with it.
+	execCtx := ctx
+	if a.CommandScope != nil {
+		execCtx = context.WithoutCancel(ctx)
+	}
+	out := x.Execute(execCtx, p.ID, v)
+	res := api.CommandResult{Status: "succeeded", StartedAt: startedAt, FinishedAt: a.Client.Now().Unix(), Result: out.Result,
+		Execution: &api.Execution{ExitCode: out.ExitCode, Argv: v.Argv, Output: out.Output, OutputTruncated: out.OutputTruncated}}
+	if out.Failure != nil {
+		res.Status, res.Error = "failed", out.Failure.APIError()
+		a.Log.Warn("command failed", "id", p.ID, "action", p.Action, "code", out.Failure.Code, "reason", out.Failure.Message)
+	} else {
+		a.Log.Info("command finished", "id", p.ID, "action", p.Action)
+	}
+	a.finish(ctx, p.ID, res)
+	if v.Action == policy.ScanAll || v.Action == policy.ScanRecent || v.Action == policy.Kill {
+		signal(a.wakeCollect)
+	}
 }
+
+// MaxResultBody is the API's limit for a command result body (protocol §1).
+const MaxResultBody = 256 << 10
 
 // finish writes the result to disk first (so redelivery sends the identical result), then sends it.
 func (a *Agent) finish(ctx context.Context, id string, res api.CommandResult) {
 	res.V = 1
 	body, err := json.Marshal(res)
+	// Escaped output can grow past the limit (control characters); keep its tail.
+	for err == nil && len(body) > MaxResultBody && res.Execution != nil && res.Execution.Output != "" {
+		out := res.Execution.Output
+		res.Execution.Output = strings.ToValidUTF8(out[len(out)/2:], "")
+		res.Execution.OutputTruncated = true
+		body, err = json.Marshal(res)
+	}
 	if err != nil {
 		a.Log.Error("failed to encode result", "id", id, "err", err)
 		return

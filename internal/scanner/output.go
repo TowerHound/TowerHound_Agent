@@ -6,6 +6,7 @@ package scanner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -176,4 +177,29 @@ func ParseReport(out []byte, wantScanID string) (*Report, error) {
 func isJSONArray(r json.RawMessage) bool {
 	t := bytes.TrimSpace(r)
 	return len(t) > 0 && t[0] == '['
+}
+
+// Hit is the part of a report hit the command executor needs to describe what an action changed.
+type Hit struct {
+	File           string `json:"file"`
+	Signature      string `json:"signature"`
+	Quarantined    bool   `json:"quarantined"`
+	QuarantinePath string `json:"quarantine_path"`
+}
+
+// ReadHits returns the hits of a finished scan (`scanner --json-report <SCANID>`).
+func ReadHits(ctx context.Context, r Runner, scanID string) ([]Hit, error) {
+	rep, err := ReadReport(ctx, r, scanID)
+	if err != nil {
+		return nil, err
+	}
+	var v struct {
+		Reports []struct {
+			Hits []Hit `json:"hits"`
+		} `json:"reports"`
+	}
+	if err := json.Unmarshal(rep.Raw, &v); err != nil || len(v.Reports) != 1 {
+		return nil, fmt.Errorf("scanner: could not decode hits of %s", scanID)
+	}
+	return v.Reports[0].Hits, nil
 }

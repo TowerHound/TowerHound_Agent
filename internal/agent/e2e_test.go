@@ -37,6 +37,7 @@ func fakeEngine(t *testing.T, dir string) scanner.Engine {
 	os.MkdirAll(filepath.Join(dir, "sigs"), 0o755)
 	os.WriteFile(filepath.Join(dir, "sigs", "signatures.ver"), []byte("2026120390478\n"), 0o644)
 	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--kill" ]; then echo "scan $2 stopped"; exit 0; fi
 [ "$1" = "--json-report" ] || { echo "unexpected argv: $*" >&2; exit 2; }
 if [ "$2" = "list" ]; then exec cat %q/list.json; fi
 f=%q/report-"$2".json
@@ -118,7 +119,7 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 	}
 	agentID := cfg.AgentID
 
-	// --- commands: policy denial, no executor, forged signature, other agent, redelivery ---
+	// --- commands: policy denial, execution, forged signature, other agent, redelivery ---
 	payload := func(id, action string, args map[string]any) map[string]any {
 		n := time.Now().Unix()
 		return map[string]any{"v": 1, "id": id, "agent_id": agentID, "action": action, "args": args,
@@ -145,13 +146,13 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- a.Run(runCtx) }()
-	waitFor(t, "heartbeat + ingest + 5 command results", func() bool {
+	waitFor(t, "heartbeat + ingest + 6 command results", func() bool {
 		_, ing, hb, res := mock.Snapshot()
 		n := 0
 		for _, r := range res {
 			n += len(r)
 		}
-		return len(ing) >= 1 && len(hb) >= 1 && n >= 5
+		return len(ing) >= 1 && len(hb) >= 1 && n >= 6
 	})
 	cancel()
 	if err := <-done; err != nil {
@@ -204,7 +205,7 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 	}
 	want := map[string]string{
 		"01JF9A2C4E6G8J0K2M4P6R8T0A": "rejected/policy_denied",
-		"01JF9A2C4E6G8J0K2M4P6R8T0B": "failed/exec_error,failed/exec_error",
+		"01JF9A2C4E6G8J0K2M4P6R8T0B": "running/,succeeded/,succeeded/",
 		"01JF9A2C4E6G8J0K2M4P6R8T0C": "rejected/bad_signature",
 		"01JF9A2C4E6G8J0K2M4P6R8T0D": "rejected/wrong_agent",
 	}
@@ -213,7 +214,7 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 			t.Errorf("%s: %s, want %s", id, got, w)
 		}
 	}
-	if r := results["01JF9A2C4E6G8J0K2M4P6R8T0B"]; len(r) == 2 && string(r[0]) != string(r[1]) {
+	if r := results["01JF9A2C4E6G8J0K2M4P6R8T0B"]; len(r) == 3 && string(r[1]) != string(r[2]) {
 		t.Error("stored result was not resent verbatim on redelivery")
 	}
 

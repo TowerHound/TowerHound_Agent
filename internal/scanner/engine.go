@@ -46,6 +46,9 @@ func (m Engine) dir() string {
 	return m.Dir
 }
 
+// QuarantineDir is the engine's quarantine directory.
+func (m Engine) QuarantineDir() string { return filepath.Join(m.dir(), "quarantine") }
+
 // Available reports whether the binary exists and is executable.
 func (m Engine) Available() bool {
 	st, err := os.Stat(m.Bin())
