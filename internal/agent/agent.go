@@ -460,7 +460,7 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	// 10. scanner engine.
 	if !a.Engine.Available() {
 		a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: now.Unix(), FinishedAt: now.Unix(),
-			Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeScannerUnavailable, Message: "scanner engine not found: " + a.Engine.Bin()}})
+			Execution: &api.Execution{Argv: v.Argv}, Error: &api.CommandError{Code: command.CodeScannerUnavailable, Message: "scanner engine not found"}})
 		return
 	}
 	// 11. execution: not available in this version. Even a verified command is not run; the result is explicitly failed/exec_error.

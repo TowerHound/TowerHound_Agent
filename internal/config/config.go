@@ -39,6 +39,9 @@ func (p Paths) MachineIDFile() string {
 }
 func (p Paths) ScannerMetaFile() string { return filepath.Join(p.StateDir, "scanner.json") }
 
+// ScannerSetupLog receives the raw output of the scanner engine setup (overwritten on each run).
+func (p Paths) ScannerSetupLog() string { return filepath.Join(p.StateDir, "scanner-setup.log") }
+
 // EnsureDirs creates the directories with root-only permissions.
 func (p Paths) EnsureDirs() error {
 	for _, d := range []string{p.ConfigDir, p.StateDir, p.SpoolDir(), filepath.Join(p.SpoolDir(), "rejected")} {
