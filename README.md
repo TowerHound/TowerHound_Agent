@@ -5,7 +5,7 @@ sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and ver
 from the panel.
 
 > **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, signed command verification and
-> execution, and scan collection work; `scanner ensure` installs the bundled scanner engine. The production command
+> execution, scan collection and server health metrics work; `scanner ensure` installs the bundled scanner engine. The production command
 > key is not embedded yet (see "Out of scope" below), so a production build still rejects every command.
 
 ## Product principles
@@ -180,8 +180,8 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | Command | What it does |
 |---|---|
 | `enroll --token th_enr_… [--reinstall] [--api-url URL] [--proxy URL]` | Generates an Ed25519 key pair, calls `POST /enroll`, writes `agent_id` to `agent.toml`. A failed enrollment does not break the existing key. |
-| `run` | Heartbeat (60 s), command polling (10 s), collection/ingest (30 s during an active scan, otherwise 5 min) loops. The API sets the intervals. |
-| `status [--json]` | Local status: identity, key fingerprint, policy, scanner engine, last heartbeat/ingest, spool. Does not contact the API. |
+| `run` | Heartbeat (60 s), command polling (10 s), collection/ingest (30 s during an active scan, otherwise 5 min) and server health metrics (see below) loops. The API sets the intervals. |
+| `status [--json]` | Local status: identity, key fingerprint, policy, scanner engine, last heartbeat/ingest, spool, monitoring plan and pending metric batches. Does not contact the API. |
 | `scanner ensure [--no-upgrade] [--bundle FILE]` | Installs the bundled scanner engine if it is missing, upgrades an engine older than the bundled minimum (its configuration, custom signatures and ignore lists are kept; `--no-upgrade` fails instead), leaves a newer or equal one in place. Then applies the engine settings below, records the result in `scanner.json`, writes the engine location to `agent.toml` and checks that the engine's report list can be read. The raw setup output goes to `/var/lib/towerhound/scanner-setup.log`, not to the terminal. Safe to run repeatedly. |
 | `service install` | Writes the embedded systemd unit to `/etc/systemd/system/towerhound-agent.service` and reloads systemd (the installer runs it). |
 | `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
@@ -206,11 +206,41 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/scanner-setup.log` (0600) | Raw output of the last `scanner ensure` / `uninstall` engine setup run; the error message points to it when setup fails |
 | `/var/lib/towerhound/state.json` | Delivered reports, last list digest, seen command IDs (at-most-once execution) |
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
+| `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
+| `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
 | `/usr/local/bin/towerhound-agent` (`.prev`, `.new`) | Installed binary; `.prev` is the version before the last self-update |
 | `/etc/systemd/system/towerhound-agent.service` | Written by `service install` |
+
+## Server health metrics
+
+The agent samples the server's health and sends it to `POST /agent/v1/metrics` (protocol §5.7, §14):
+
+| Item | Contents | Source |
+|---|---|---|
+| `system` | CPU usage / iowait / steal % (deltas between two readings), core count, load 1/5/15, memory total/available, swap total/used, uptime | `/proc/stat`, `/sys/devices/system/cpu/online`, `/proc/loadavg`, `/proc/meminfo`, `/proc/uptime` |
+| `filesystem` | Per mount point: total / used / available bytes, inodes total / used (null on btrfs) | `/proc/self/mountinfo` + `statfs` (5 s timeout). Disk file systems only (ext2/3/4, xfs, btrfs, zfs, f2fs, jfs, reiserfs); no tmpfs/overlay/squashfs/network file systems, nothing under `/proc`, `/sys`, `/dev`, `/run`, `/snap`, `/var/lib/docker`, `/var/lib/containers`, no second mount (bind mount) of a device |
+| `interface` | Per interface: rx/tx bytes, packets, errors, drops (deltas; null on the first reading or when a counter went backwards) | `/proc/net/dev`; interfaces backed by a device and bond interfaces, without bond members, loopback and container/bridge plumbing (`veth*`, `docker*`, `br-*`, `virbr*`, `cni*`, `flannel*`, `cali*`). If nothing qualifies (OpenVZ, LXC): everything except loopback and that plumbing |
+| `service` | Per systemd unit: `ActiveState`, `SubState` | Installed units from a built-in candidate list (web, database, PHP-FPM, mail, DNS, FTP, cron, firewall, control panel and the agent itself) plus the units the plan adds, listed every 10 minutes; states read with one `systemctl show` call. Without systemd the section is `null` |
+
+**Monitoring plan.** The API sends the plan in the heartbeat response (`metrics_plan`) whenever its sha256 differs
+from the agent's copy; the agent stores it in `metrics-plan.json` and sends its sha256 in every heartbeat. The plan
+sets an interval per kind and per item (15, 30, 60, 120, 300, 600, 900, 1800 or 3600 s; lower bound 60 s for
+filesystems, 15 s for the rest) or switches an item off. Values outside the list are rounded up to the next allowed
+one. Without a plan: system 60 s, filesystem 300 s, interface 60 s, service 60 s, a batch every 300 s.
+
+**Timing.** The sampler wakes on a 15-second UTC grid; an item with interval `n` is read when `observed_at % n == 0`,
+so items with different intervals share a sample. A new plan applies from the next grid instant; samples taken
+under the old plan are spooled at once. Every `send_interval` the samples become a gzipped batch (with the inventory
+of all mount points, interfaces and units found) in `spool/metrics/`; a separate sender delivers it. The metrics
+loops run independently of the heartbeat, command and ingest loops. A batch is resent with the same bytes; `413`
+splits it in two with new batch IDs, `422` drops it and logs the field errors. On shutdown the samples not yet in a
+batch are spooled.
+
+**Privacy.** Only counters, sizes and names are collected: no process list, command line, environment, user name or
+UID, file content, connection list, MAC address or device path.
 
 ## Command execution
 
@@ -295,6 +325,7 @@ already had it enabled keeps it).
 | `cmd/towerhound-release`, `scripts/release/` | Release tooling: manifest, seal, verify; key generation, build and OpenSSL signing |
 | `scripts/install.sh`, `test/install/` | Installer; systemd container test (install, update, rollback, uninstall) |
 | `internal/hostinfo` | Server inventory, control panel type, scan roots |
+| `internal/metrics` | Server health metrics: `/proc`/`statfs`/`systemctl` readers, monitoring plan, grid sampler, metrics spool and delivery |
 | `internal/state`, `internal/spool`, `internal/config` | Local state and files |
 | `internal/agent` | `run` loops, enroll/status/uninstall; end-to-end test |
 | `internal/mockapi`, `cmd/towerhound-mockapi` | Development only: mock API |
