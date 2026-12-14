@@ -228,8 +228,8 @@ func TestSamplerPlanItems(t *testing.T) {
 	if x == nil || x.CPU != nil || len(x.Filesystems) != 0 || x.Services == nil || len(x.Services.Units) != 1 || x.Services.Units[0].Unit != "custom-app.service" {
 		t.Fatalf("sample %+v", x)
 	}
-	if x.Services.Units[0].ActiveState != "inactive" {
-		t.Fatalf("a user-added unit that is not installed is reported as systemd sees it: %+v", x.Services.Units[0])
+	if u := x.Services.Units[0]; u.ActiveState != UnknownState || u.SubState != "not-found" {
+		t.Fatalf("a user-added unit that is not installed must be reported as unknown, not as an error or inactive: %+v", u)
 	}
 	x = s.Sample(context.Background(), 1796502900, plan)
 	if len(x.Filesystems) != 1 || x.Filesystems[0].Mount != "/" {
@@ -260,5 +260,89 @@ func TestSamplerWithoutSystemd(t *testing.T) {
 	}
 	if inv, _ := json.Marshal(s.Inventory()); !strings.Contains(string(inv), `"services":null`) {
 		t.Fatalf("inventory %s", inv)
+	}
+}
+
+func TestSamplerMissingMountIsNotAnError(t *testing.T) {
+	h := fakeHost(t)
+	var calls []string
+	stat := func(p string) (syscall.Statfs_t, error) {
+		if strings.HasSuffix(p, "/var/www/vhosts") {
+			return syscall.Statfs_t{}, syscall.ENOENT // unmounted between the mountinfo read and statfs
+		}
+		return fakeStat(p)
+	}
+	s := &Sampler{Host: h, Stat: stat, Systemd: Systemd{Root: h.Root, Run: fakeSystemctl(map[string]string{}, &calls)}}
+	// The plan watches a mount point this server does not have.
+	p, _ := ParsePlan([]byte(`{"sha256":"` + strings.Repeat("c", 64) + `","send_interval":300,
+		"defaults":{"system":60,"filesystem":300,"interface":60,"service":60},
+		"items":[{"kind":"filesystem","target":"/data","interval":60,"enabled":true}]}`))
+	x := s.Sample(context.Background(), 1796502900, p.Schedule())
+	if x == nil || x.CPU == nil || len(x.Filesystems) != 1 || x.Filesystems[0].Mount != "/" {
+		t.Fatalf("missing mounts must be skipped, the rest sampled: %+v", x)
+	}
+	if inv := s.Inventory(); strings.Join(inv.Filesystems, ",") != "/,/var/www/vhosts" {
+		t.Fatalf("inventory lists what is mounted, not what the plan names: %+v", inv)
+	}
+}
+
+func TestSamplerLocalRestriction(t *testing.T) {
+	h := fakeHost(t)
+	var calls []string
+	units := map[string]string{
+		"nginx.service":           "loaded active running",
+		"plesk-php83-fpm.service": "loaded active running",
+		"plesk-php82-fpm.service": "loaded failed failed",
+	}
+	s := &Sampler{Host: h, Stat: fakeStat, Systemd: Systemd{Root: h.Root, Run: fakeSystemctl(units, &calls)}}
+	p, _ := ParsePlan([]byte(`{"sha256":"` + strings.Repeat("d", 64) + `","send_interval":300,
+		"defaults":{"system":60,"filesystem":300,"interface":60,"service":60},
+		"items":[{"kind":"service","target":"custom-app.service","interval":60,"enabled":true}]}`))
+	plan := p.Schedule()
+	units4 := func(x *Sample) string {
+		var n []string
+		if x != nil && x.Services != nil {
+			for _, u := range x.Services.Units {
+				n = append(n, u.Unit)
+			}
+		}
+		return strings.Join(n, ",")
+	}
+
+	x := s.Sample(context.Background(), 1796502900, plan)
+	if got := units4(x); got != "custom-app.service,nginx.service,plesk-php82-fpm.service,plesk-php83-fpm.service" {
+		t.Fatalf("without restriction: %s", got)
+	}
+
+	// Patterns exclude candidates and units the plan adds, from the samples and from the inventory, at once.
+	s.ExcludeServices = []string{"plesk-php*-fpm.service", "custom-app.service"}
+	x = s.Sample(context.Background(), 1796502960, plan)
+	if got := units4(x); got != "nginx.service" {
+		t.Fatalf("excluded units sampled: %s", got)
+	}
+	if inv := s.Inventory(); strings.Join(inv.Services, ",") != "nginx.service" {
+		t.Fatalf("excluded units in the inventory: %+v", inv)
+	}
+
+	// Services switched off: no section, an empty (not null) inventory so the API drops the stored states.
+	s.NoServices = true
+	calls = nil
+	x = s.Sample(context.Background(), 1796503020, plan)
+	if x == nil || x.CPU == nil || x.Services != nil || len(calls) != 0 {
+		t.Fatalf("services read although switched off: %+v, systemctl calls %v", x, calls)
+	}
+	b, _ := json.Marshal(x)
+	if strings.Contains(string(b), "services") {
+		t.Fatalf("sample must not carry a services section: %s", b)
+	}
+	if inv, _ := json.Marshal(s.Inventory()); !strings.Contains(string(inv), `"services":[]`) {
+		t.Fatalf("inventory %s", inv)
+	}
+
+	// Back on: the unit list is rebuilt.
+	s.NoServices, s.ExcludeServices = false, nil
+	x = s.Sample(context.Background(), 1796503080, plan)
+	if got := units4(x); !strings.Contains(got, "plesk-php83-fpm.service") {
+		t.Fatalf("after re-enabling: %s", got)
 	}
 }

@@ -239,6 +239,12 @@ loops run independently of the heartbeat, command and ingest loops. A batch is r
 splits it in two with new batch IDs, `422` drops it and logs the field errors. On shutdown the samples not yet in a
 batch are spooled.
 
+**Missing items.** A unit added on the watch list that systemd does not know is reported with `active_state`
+`unknown` (`sub_state` `not-found`), not as an error or as `inactive`. A mount point the plan names but the server
+does not have (or one that disappears, or whose `statfs` times out) is skipped without an error; the inventory lists
+only what is mounted, so the panel shows no data for it. Without systemd the services section is `null` (unknown).
+Local switches in `policy.toml` are described under [Command mode and `policy.toml`](#command-mode-and-policytoml).
+
 **Privacy.** Only counters, sizes and names are collected: no process list, command line, environment, user name or
 UID, file content, connection list, MAC address or device path.
 
@@ -272,11 +278,22 @@ server's root user can disable actions here:
 mode = "monitor"   # "monitor": monitor + scan only, whatever the panel says | "managed": no additional local restriction
 allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore"]
 extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
+
+[metrics]
+enabled = true          # false: no server health metrics are collected or sent
+services = true         # false: no service states are read
+exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 ```
 
-- No file → no local restriction; heartbeat `policy` = `managed`, all six actions, `sha256: null`.
+- No file → no local restriction; heartbeat `policy` = `managed`, all six actions, `sha256: null`; metrics as the panel's watch list says.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
-- File present but invalid (unknown key/action, invalid root) → fail safe: `monitor`, with the error reported in the heartbeat.
+- `[metrics]` can only switch things off; the watch list in the panel still decides what is sampled and how often. The
+  agent reads it at every heartbeat (within a minute). With `enabled = false` nothing is sampled and nothing is sent,
+  not even batches spooled earlier (they expire after 24 hours). With `services = false` or a matching
+  `exclude_services` pattern the units are left out of the samples and of the inventory, so the panel drops their
+  stored states.
+- File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor` and no health metrics,
+  with the error reported in the heartbeat.
 
 ## Scanner engine settings
 

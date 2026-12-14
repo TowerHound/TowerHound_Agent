@@ -121,3 +121,64 @@ func (a *Agent) metricsInfoSHA() string {
 	}
 	return ""
 }
+
+// TestMetricsSwitchedOffInPolicy: with [metrics] enabled = false in policy.toml nothing leaves the server, not even a
+// batch spooled before the switch; the heartbeat goes on.
+func TestMetricsSwitchedOffInPolicy(t *testing.T) {
+	mock := mockapi.New(token)
+	srv := httptest.NewTLSServer(mock)
+	defer srv.Close()
+	rootCAs := x509.NewCertPool()
+	rootCAs.AddCert(srv.Certificate())
+
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	engine := fakeEngine(t, filepath.Join(dir, "scanner"))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+	os.MkdirAll(paths.ConfigDir, 0o700)
+	pre := &config.Agent{ScannerDir: engine.Dir}
+	pre.Defaults()
+	pre.Save(paths.AgentFile())
+	_, cfg, err := Enroll(ctx, paths, EnrollOptions{Token: token, APIURL: srv.URL + "/agent/v1", RootCAs: rootCAs}, hostinfo.Probe{}, engine, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := identity.Load(paths.KeyFile())
+	if err := os.WriteFile(paths.PolicyFile(), []byte("[metrics]\nenabled = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := metrics.NewSpool(paths.MetricsSpoolDir(), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := int64(1)
+	old := []metrics.Sample{{ObservedAt: time.Now().Unix() / 60 * 60, UptimeSeconds: &up, CPU: &metrics.CPU{Cores: 1}, Memory: &metrics.Memory{TotalBytes: 1}}}
+	if _, err := sp.Write(old, &metrics.Inventory{Filesystems: []string{}, Interfaces: []string{}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &Agent{Paths: paths, Config: cfg, Engine: engine, Probe: hostinfo.Probe{}, CommandKeys: testKeys(), Log: log,
+		Systemd: metrics.Systemd{Root: dir}}
+	if a.Client, err = NewClient(cfg, key, rootCAs, log); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- a.Run(runCtx) }()
+	waitFor(t, "heartbeat", func() bool {
+		_, _, hb, _ := mock.Snapshot()
+		return len(hb) >= 1
+	})
+	time.Sleep(500 * time.Millisecond) // the sender would have flushed by now
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if n := len(mock.MetricsSnapshot()); n != 0 {
+		t.Fatalf("%d metrics batches sent although policy.toml switched metrics off", n)
+	}
+	if n, _ := (&metrics.Spool{Dir: paths.MetricsSpoolDir()}).Stats(); n != 1 {
+		t.Fatalf("spooled batch: %d", n)
+	}
+}

@@ -67,6 +67,7 @@ type Agent struct {
 
 	mspool      *metrics.Spool
 	metricsPlan atomic.Pointer[metrics.Schedule]
+	metricsPol  atomic.Pointer[policy.Metrics] // local restriction from policy.toml, refreshed every heartbeat
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -127,6 +128,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.loadMetricsPlan()
+	a.setMetricsPolicy(policy.Load(a.Paths.PolicyFile()).Metrics)
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.revokeOnce = sync.Once{}
@@ -255,6 +257,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 
 func (a *Agent) heartbeat(ctx context.Context) error {
 	pol := policy.Load(a.Paths.PolicyFile())
+	a.setMetricsPolicy(pol.Metrics)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
 	var lastSHA string
