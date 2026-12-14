@@ -39,9 +39,12 @@ func TestHostAndTargets(t *testing.T) {
 	}
 	got := p.ScanTargets([]string{"/srv/sites/", "/srv/missing/"})
 	want := []api.ScanTarget{
+		{Path: "/home/", Kind: "custom", Owner: "examplecom"}, // all homes in one scan
 		{Path: "/home/exampleuser/", Kind: "home", Owner: "examplecom"},
+		{Path: "/home2/", Kind: "custom", Owner: "examplecom"},
 		{Path: "/home2/second/", Kind: "home", Owner: "examplecom"},
 		{Path: "/srv/sites/", Kind: "custom", Owner: "examplecom"},
+		{Path: "/var/www/", Kind: "custom", Owner: "examplecom"}, // all sites in one scan
 		{Path: "/var/www/vhosts/example.com/", Kind: "vhost", Owner: "examplecom"},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
@@ -56,7 +59,7 @@ func TestHostAndTargets(t *testing.T) {
 	if TargetsSHA256(got) != hex.EncodeToString(s[:]) {
 		t.Fatal("scan_targets hash differs")
 	}
-	if b := BuildScanTargets(got, false); b.Items != nil || b.Count != 4 {
+	if b := BuildScanTargets(got, false); b.Items != nil || b.Count != 7 {
 		t.Fatalf("items must not be sent while the hash is unchanged: %+v", b)
 	}
 }

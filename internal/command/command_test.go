@@ -180,7 +180,7 @@ func TestCheckActionsPolicyAndArgv(t *testing.T) {
 func TestScanPathRules(t *testing.T) {
 	root := t.TempDir()
 	mkdirs(t, root, "home/alice/public_html", "home/bob", "home2/carol", "var/www/vhosts/example.com/httpdocs",
-		"var/www/vhosts/xn--maaza-zua.com.tr", "var/www/vhosts/default", "srv/sites/a", "etc")
+		"var/www/vhosts/xn--maaza-zua.com.tr", "var/www/vhosts/default", "srv/sites/a", "etc", "var/lib")
 	os.WriteFile(filepath.Join(root, "home/alice/file.php"), []byte("x"), 0o644)
 	os.Symlink(filepath.Join(root, "home/bob"), filepath.Join(root, "home/alice/to-bob"))
 	os.Symlink(filepath.Join(root, "etc"), filepath.Join(root, "home/alice/to-etc"))
@@ -197,6 +197,13 @@ func TestScanPathRules(t *testing.T) {
 		"/var/www/vhosts/example.com/httpdocs/": "/var/www/vhosts/example.com/httpdocs/",
 		"/var/www/vhosts/xn--maaza-zua.com.tr/": "/var/www/vhosts/xn--maaza-zua.com.tr/",
 		"/srv/sites/a/":                         "/srv/sites/a/",
+		// every site or home on the server in one scan
+		"/home/":                   "/home/",
+		"/home2/":                  "/home2/",
+		"/var/www/":                "/var/www/",
+		"/var/www/vhosts/":         "/var/www/vhosts/",
+		"/home/alice/to-bob/":      "/home/bob/",               // a link to another home stays inside /home/
+		"/var/www/vhosts/default/": "/var/www/vhosts/default/", // not a domain name, but inside /var/www/
 	}
 	for in, want := range ok {
 		got, rj := c.ScanPath(in)
@@ -205,13 +212,11 @@ func TestScanPathRules(t *testing.T) {
 		}
 	}
 	notAllowed := []string{
-		"/home/", "/var/www/vhosts/", "/", "/etc/", "/srv/",
-		"/home/alice/to-bob/",      // symlink to another user
-		"/home/alice/to-etc/",      // symlink to a system directory
-		"/var/www/vhosts/default/", // not a domain name
-		"/home/Alice/",             // does not match the user pattern (and does not exist)
-		"/home/alice/missing/",     // does not exist
-		"/home/alice/file.php/",    // not a directory
+		"/", "/etc/", "/srv/", "/var/", "/var/lib/",
+		"/home/alice/to-etc/",   // symlink to a system directory
+		"/home/Alice/",          // does not match the user pattern (and does not exist)
+		"/home/alice/missing/",  // does not exist
+		"/home/alice/file.php/", // not a directory
 	}
 	for _, in := range notAllowed {
 		if _, rj := c.ScanPath(in); rj == nil || (rj.Code != CodePathNotAllowed && rj.Code != CodeInvalidArgs) {
