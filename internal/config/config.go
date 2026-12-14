@@ -39,12 +39,18 @@ func (p Paths) MachineIDFile() string {
 }
 func (p Paths) ScannerMetaFile() string { return filepath.Join(p.StateDir, "scanner.json") }
 
+// MetricsPlanFile is the monitoring plan received from the API (protocol §14.7).
+func (p Paths) MetricsPlanFile() string { return filepath.Join(p.StateDir, "metrics-plan.json") }
+
+// MetricsSpoolDir holds metric batches awaiting delivery (protocol §14.3).
+func (p Paths) MetricsSpoolDir() string { return filepath.Join(p.SpoolDir(), "metrics") }
+
 // ScannerSetupLog receives the raw output of the scanner engine setup (overwritten on each run).
 func (p Paths) ScannerSetupLog() string { return filepath.Join(p.StateDir, "scanner-setup.log") }
 
 // EnsureDirs creates the directories with root-only permissions.
 func (p Paths) EnsureDirs() error {
-	for _, d := range []string{p.ConfigDir, p.StateDir, p.SpoolDir(), filepath.Join(p.SpoolDir(), "rejected")} {
+	for _, d := range []string{p.ConfigDir, p.StateDir, p.SpoolDir(), filepath.Join(p.SpoolDir(), "rejected"), p.MetricsSpoolDir()} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}

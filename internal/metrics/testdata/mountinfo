@@ -1,0 +1,16 @@
+22 1 253:0 / / rw,relatime shared:1 - xfs /dev/mapper/almalinux-root rw,attr2,inode64,noquota
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc rw
+24 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw
+25 22 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=8099752k,nr_inodes=2024938,mode=755
+26 22 0:23 / /run rw,nosuid,nodev shared:13 - tmpfs tmpfs rw,size=3247000k,nr_inodes=819200,mode=755
+27 22 253:2 / /var/www/vhosts rw,relatime shared:2 - ext4 /dev/mapper/data-vhosts rw
+28 22 8:1 / /boot rw,relatime shared:3 - xfs /dev/sda1 rw,attr2,inode64,noquota
+29 22 253:3 / /backup\040disk rw,relatime shared:4 - ext4 /dev/sdb1 rw
+30 22 253:2 /chroot /var/www/vhosts/example.com/chroot rw,relatime shared:2 - ext4 /dev/mapper/data-vhosts rw
+31 22 0:45 / /var/lib/docker/overlay2/abc/merged rw,relatime - overlay overlay rw,lowerdir=/x
+32 22 253:4 / /var/lib/docker rw,relatime - xfs /dev/mapper/docker rw
+33 22 7:0 / /snap/core/123 ro,nodev,relatime shared:7 - squashfs /dev/loop0 ro
+34 22 0:50 / /mnt/nfs rw,relatime shared:8 - nfs4 10.0.0.5:/export rw,vers=4.2
+35 22 0:51 / /tmp rw,nosuid,nodev shared:9 - tmpfs tmpfs rw
+36 26 0:52 / /run/user/0 rw,nosuid,nodev,relatime shared:10 - tmpfs tmpfs rw
+37 22 0:53 / /data rw,relatime shared:11 - btrfs /dev/sdc rw,space_cache=v2

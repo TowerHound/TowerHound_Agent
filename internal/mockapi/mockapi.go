@@ -64,6 +64,13 @@ type Server struct {
 	Deregisters []api.DeregisterRequest
 	// Update, if set, returns the heartbeat `update` value (a release envelope, protocol §8.2); called under the lock.
 	Update func() json.RawMessage
+	// MetricsPlan, if set, is returned as heartbeat metrics_plan while the agent's plan_sha256 differs from its sha256.
+	MetricsPlan json.RawMessage
+	// Metrics holds the received metric batches (decompressed bodies, in arrival order).
+	Metrics [][]byte
+	// MetricsStatus, if set, decides the status of a metrics request before it is accepted (0 = accept); tests use it
+	// to answer 413/422/503.
+	MetricsStatus func(body []byte) int
 	// SkewOnce, when true, makes the next request return clock_skew (to exercise the client's §3.4 behavior).
 	SkewOnce bool
 	OnEvent  func(Event)
@@ -272,6 +279,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) (int, string) {
 		return 200, note
 	case path == "/ingest" && r.Method == http.MethodPost:
 		return s.ingest(w, r, raw, sum)
+	case path == "/metrics" && r.Method == http.MethodPost:
+		return s.metrics(w, r, raw, sum)
 	case path == "/deregister" && r.Method == http.MethodPost:
 		var d api.DeregisterRequest
 		_ = json.Unmarshal(raw, &d)
@@ -328,9 +337,20 @@ func (s *Server) heartbeat(w http.ResponseWriter, raw []byte) (int, string) {
 	if len(update) == 0 {
 		update = json.RawMessage("null")
 	}
+	plan := json.RawMessage("null")
+	if len(s.MetricsPlan) > 0 {
+		var p struct {
+			SHA256 string `json:"sha256"`
+		}
+		_ = json.Unmarshal(s.MetricsPlan, &p)
+		if hb.Metrics.PlanSHA256 == nil || *hb.Metrics.PlanSHA256 != p.SHA256 {
+			plan = s.MetricsPlan
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"server_time": s.now().Unix(), "status": "online", "intervals": s.Intervals, "long_poll": map[string]any{"max_wait": 0},
 		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": update,
+		"metrics_plan": plan,
 	})
 	last := "null"
 	if hb.Agent.Update != nil && hb.Agent.Update.LastAttempt != nil {
@@ -388,6 +408,55 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, raw []byte, sum 
 		kinds = append(kinds, k)
 	}
 	return 202, fmt.Sprintf("batch %s %s", b.BatchID, strings.Join(kinds, ","))
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request, raw []byte, sum string) (int, string) {
+	body := raw
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			writeErr(w, 400, "invalid_json", "cannot decompress gzip", nil)
+			return 400, "invalid_json"
+		}
+		if body, err = io.ReadAll(io.LimitReader(zr, 8<<20+1)); err != nil || len(body) > 8<<20 {
+			writeErr(w, 413, "payload_too_large", "8 MiB", nil)
+			return 413, "payload_too_large"
+		}
+	}
+	var b struct {
+		V         int               `json:"v"`
+		BatchID   string            `json:"batch_id"`
+		CreatedAt int64             `json:"created_at"`
+		Samples   []json.RawMessage `json:"samples"`
+	}
+	if err := json.Unmarshal(body, &b); err != nil {
+		writeErr(w, 400, "invalid_json", err.Error(), nil)
+		return 400, "invalid_json"
+	}
+	if b.V != 1 || !ulid.Valid(b.BatchID) || b.CreatedAt <= 0 || len(b.Samples) < 1 || len(b.Samples) > 360 {
+		writeErr(w, 422, "validation_failed", "metrics batch", map[string]any{"fields": map[string][]string{"samples": {"The samples field is required."}}})
+		return 422, "validation_failed"
+	}
+	if s.MetricsStatus != nil {
+		if st := s.MetricsStatus(body); st != 0 {
+			code := map[int]string{413: "payload_too_large", 422: "validation_failed", 503: "maintenance"}[st]
+			writeErr(w, st, code, "test answer", nil)
+			return st, code
+		}
+	}
+	key := "metrics:" + b.BatchID
+	if prev, ok := s.batches[key]; ok {
+		if prev != sum {
+			writeErr(w, 409, "batch_conflict", "different body", nil)
+			return 409, "batch_conflict"
+		}
+		writeJSON(w, 200, map[string]any{"batch_id": b.BatchID, "status": "duplicate", "samples": len(b.Samples), "received_at": s.now().Unix()})
+		return 200, "duplicate"
+	}
+	s.batches[key] = sum
+	s.Metrics = append(s.Metrics, body)
+	writeJSON(w, 202, map[string]any{"batch_id": b.BatchID, "status": "accepted", "samples": len(b.Samples), "received_at": s.now().Unix()})
+	return 202, fmt.Sprintf("metrics %s samples=%d", b.BatchID, len(b.Samples))
 }
 
 // validateBatch checks document shape per protocol §7.2 (same rules as the API's synchronous validation).
@@ -457,6 +526,13 @@ func (s *Server) AgentIDsLocked() []string {
 
 // QueueCommandLocked queues a command envelope.
 func (s *Server) QueueCommandLocked(env api.CommandEnvelope) { s.queue = append(s.queue, env) }
+
+// MetricsSnapshot returns a copy of the received metric batches (decompressed bodies).
+func (s *Server) MetricsSnapshot() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([][]byte(nil), s.Metrics...)
+}
 
 // IngestsLocked returns the received batches.
 func (s *Server) IngestsLocked() []Ingest { return s.Ingests }

@@ -34,7 +34,7 @@ const usage = `Usage: towerhound-agent [global flags] <command> [flags]
 Commands:
   enroll --token th_enr_…   Generate a key pair and enroll this server in the panel
          [--reinstall] [--api-url URL] [--proxy URL]
-  run                       Heartbeat, command polling and scan collection loops (systemd)
+  run                       Heartbeat, command polling, scan collection and server health metrics loops (systemd)
   status [--json]           Local status (does not contact the API)
   scanner ensure            Install, upgrade (below the supported minimum) and configure the scanner engine
          [--no-upgrade] [--bundle FILE]
@@ -289,6 +289,11 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	}
 	fmt.Fprintf(stdout, "  Last ingest:  %s\n  Reports:      %d delivered\n  Spool:        %d pending (%d bytes), %d rejected\n",
 		ts(si.LastIngestAt), si.ReportsSent, si.Spool.PendingBatches, si.Spool.Bytes, si.Spool.RejectedBatches)
+	plan := "defaults"
+	if si.MetricsPlanSHA256 != "" {
+		plan = "plan " + si.MetricsPlanSHA256[:12]
+	}
+	fmt.Fprintf(stdout, "  Metrics:      %s, %d batches pending (%d bytes)\n", plan, si.MetricsPending, si.MetricsPendingSize)
 	return 0
 }
 

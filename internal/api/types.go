@@ -155,6 +155,7 @@ type HeartbeatRequest struct {
 	Disk        []DiskInfo  `json:"disk"`
 	Spool       SpoolInfo   `json:"spool"`
 	Clock       ClockInfo   `json:"clock"`
+	Metrics     MetricsInfo `json:"metrics"`
 }
 
 // HeartbeatResponse is the 200 response.
@@ -170,6 +171,8 @@ type HeartbeatResponse struct {
 	SendScanTargets bool            `json:"send_scan_targets"`
 	ResendReports   []string        `json:"resend_reports"`
 	Update          json.RawMessage `json:"update"` // signed manifest; verification is handled by the updater
+	// MetricsPlan is the monitoring plan (protocol §14.7), present only when it differs from the agent's copy.
+	MetricsPlan json.RawMessage `json:"metrics_plan"`
 }
 
 // CommandEnvelope is the envelope in the GET /commands/next 200 response.
@@ -227,6 +230,19 @@ type IngestResponse struct {
 	Status     string `json:"status"`
 	Documents  int    `json:"documents"`
 	ReceivedAt int64  `json:"received_at"`
+}
+
+// MetricsResponse is the POST /metrics 200/202 response (protocol §5.7).
+type MetricsResponse struct {
+	BatchID    string `json:"batch_id"`
+	Status     string `json:"status"`
+	Samples    int    `json:"samples"`
+	ReceivedAt int64  `json:"received_at"`
+}
+
+// MetricsInfo is the heartbeat metrics block: the sha256 of the monitoring plan the agent holds (null without one).
+type MetricsInfo struct {
+	PlanSHA256 *string `json:"plan_sha256"`
 }
 
 // DeregisterRequest is the POST /deregister body.

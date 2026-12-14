@@ -17,6 +17,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
+	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
@@ -175,6 +176,10 @@ type StatusInfo struct {
 	LastIngestAt     int64          `json:"last_ingest_at,omitempty"`
 	ReportsSent      int            `json:"reports_sent"`
 	Spool            api.SpoolInfo  `json:"spool"`
+	// Server health metrics: the monitoring plan in use (empty = built-in defaults) and the batches awaiting delivery.
+	MetricsPlanSHA256  string `json:"metrics_plan_sha256,omitempty"`
+	MetricsPending     int    `json:"metrics_pending_batches"`
+	MetricsPendingSize int64  `json:"metrics_pending_bytes"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
 	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
@@ -208,6 +213,10 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 		}
 	}
 	si.Spool = (&spool.Spool{Dir: paths.SpoolDir()}).Stats()
+	if p, err := metrics.LoadPlan(paths.MetricsPlanFile()); err == nil && p != nil {
+		si.MetricsPlanSHA256 = p.SHA256
+	}
+	si.MetricsPending, si.MetricsPendingSize = (&metrics.Spool{Dir: paths.MetricsSpoolDir()}).Stats()
 	us := update.ReadState(paths.StateDir)
 	si.UpdatePending, si.UpdateLastAttempt = us.Pending, us.LastAttempt
 	return si, nil
