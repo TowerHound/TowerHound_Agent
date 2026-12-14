@@ -47,6 +47,8 @@ var (
 	domainPattern = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$`)
 	homePattern   = regexp.MustCompile(`^/home[0-9]*/([^/]+)/`)
 	vhostPattern  = regexp.MustCompile(`^/var/www/vhosts/([^/]+)/`)
+	// The directories that hold every site or home on the server: all sites in one scan.
+	sitesPattern = regexp.MustCompile(`^/(?:var/www|home[0-9]*)/`)
 )
 
 // ValidDomain reports whether a Plesk vhost directory name matches the protocol pattern.
@@ -183,6 +185,9 @@ func (c Checker) ScanPath(p string) (string, *Rejection) {
 	}
 	if m := vhostPattern.FindStringSubmatch(p); m != nil && ValidDomain(m[1]) {
 		roots = append(roots, m[0])
+	}
+	if m := sitesPattern.FindString(p); m != "" {
+		roots = append(roots, m)
 	}
 	for _, root := range roots {
 		rr, err := c.realpath(root)

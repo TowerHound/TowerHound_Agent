@@ -159,14 +159,22 @@ func (p Probe) ScanTargets(extraRoots []string) []api.ScanTarget {
 			}
 			base := "/" + de.Name() + "/"
 			homes, _ := os.ReadDir(p.path(base))
+			found := false
 			for _, h := range homes {
 				if !h.IsDir() || skipHome[h.Name()] || !command.ValidUser(h.Name()) {
 					continue
 				}
 				dir := base + h.Name() + "/"
 				out = append(out, api.ScanTarget{Path: dir, Kind: "home", Owner: p.owner(dir, users)})
+				found = true
+			}
+			if found {
+				out = append(out, api.ScanTarget{Path: base, Kind: "custom", Owner: p.owner(base, users)}) // all homes in one scan
 			}
 		}
+	}
+	if st, err := os.Stat(p.path("/var/www")); err == nil && st.IsDir() {
+		out = append(out, api.ScanTarget{Path: "/var/www/", Kind: "custom", Owner: p.owner("/var/www/", users)}) // all sites in one scan
 	}
 	if vh, err := os.ReadDir(p.path("/var/www/vhosts")); err == nil {
 		for _, d := range vh {

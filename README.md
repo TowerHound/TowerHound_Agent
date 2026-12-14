@@ -293,6 +293,8 @@ installed (decision: destructive actions only happen as an explicit user action 
 The engine's own daily job stays in place: it updates signatures and scans recently changed files, detecting the
 control panel's site directories itself; the agent collects those reports as well. Scan targets for commands come from
 `internal/hostinfo` (cPanel `/home/<user>/`, Plesk `/var/www/vhosts/<domain>/`, DirectAdmin, plus `extra_scan_roots`).
+`/var/www/` and each `/home*/` that holds user homes are reported too, so every site can be scanned in one command;
+a scan path must resolve inside one of these roots (never `/` or a system directory).
 
 Tested in clean Ubuntu 22.04, Ubuntu 24.04, Debian 12 and AlmaLinux 9 containers: fresh install and upgrade from an
 older engine release, settings, a repeated run, a sample scan without automatic quarantine, and uninstall.
