@@ -1,0 +1,294 @@
+package metrics
+
+import (
+	"context"
+	"log/slog"
+	"math"
+	"sort"
+	"time"
+)
+
+// DiscoverEvery is how often the installed service units are listed again.
+const DiscoverEvery = 10 * time.Minute
+
+// Sampler reads the host at grid instants. It keeps the previous counters (CPU, interfaces) between calls, so the
+// deltas of an item cover exactly its own sampling interval. Not safe for concurrent use.
+type Sampler struct {
+	Host    Host
+	Systemd Systemd
+	Stat    StatFS // nil = statfs(2)
+	Log     *slog.Logger
+	// Mono returns a monotonic reading; replaceable in tests. Nil = time.Now (monotonic clock).
+	Mono func() time.Time
+
+	prevCPU   *cpuReading
+	prevNet   map[string]netReading
+	unitsAt   time.Time
+	unitsPlan string // plan sha the unit list was built for
+	unitIDs   []string
+	inventory Inventory
+}
+
+type cpuReading struct {
+	times CPUTimes
+	at    int64     // observed_at
+	mono  time.Time // monotonic
+}
+
+type netReading struct {
+	counters NetCounters
+	at       int64
+	mono     time.Time
+}
+
+func (s *Sampler) mono() time.Time {
+	if s.Mono != nil {
+		return s.Mono()
+	}
+	return time.Now()
+}
+
+func (s *Sampler) stat() StatFS {
+	if s.Stat != nil {
+		return s.Stat
+	}
+	return realStatfs
+}
+
+// period is the window between two readings: the grid distance when the monotonic clock agrees with it (±2 s),
+// otherwise the monotonic distance (wall clock jumped). nil outside 1–3600 s.
+func period(prevAt, at int64, prevMono, mono time.Time) *int64 {
+	grid := at - prevAt
+	m := int64(math.Round(mono.Sub(prevMono).Seconds()))
+	p := grid
+	if d := m - grid; d > 2 || d < -2 {
+		p = m
+	}
+	if p < 1 || p > 3600 {
+		return nil
+	}
+	return &p
+}
+
+// Inventory returns what the last Sample call found on the host.
+func (s *Sampler) Inventory() Inventory {
+	inv := s.inventory
+	inv.Filesystems = append([]string{}, inv.Filesystems...)
+	inv.Interfaces = append([]string{}, inv.Interfaces...)
+	if inv.Services != nil {
+		inv.Services = append([]string{}, inv.Services...)
+	}
+	return inv
+}
+
+// Sample takes the readings that are due at the grid instant t under the plan. It returns nil when nothing is due.
+// Filesystems, interfaces and service units are enumerated on every call (cheap) so the inventory stays current.
+func (s *Sampler) Sample(ctx context.Context, t int64, plan *Schedule) *Sample {
+	out := &Sample{ObservedAt: t}
+	mono := s.mono()
+	has := false
+
+	// system: cpu + memory + load + uptime, together.
+	if plan.Due(KindSystem, "", t) {
+		if cpu, mem, up, ok := s.system(t, mono); ok {
+			out.CPU, out.Memory, out.UptimeSeconds = cpu, mem, up
+			has = true
+		}
+	}
+
+	// filesystems
+	mounts := s.Host.Mounts()
+	s.inventory.Filesystems = make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		s.inventory.Filesystems = append(s.inventory.Filesystems, m.Path)
+		if !plan.Due(KindFilesystem, m.Path, t) {
+			continue
+		}
+		if st, ok := statWithTimeout(s.stat(), s.Host.path(m.Path)); ok {
+			out.Filesystems = append(out.Filesystems, FilesystemUsage(m, st))
+		} else if s.Log != nil {
+			s.Log.Debug("statfs failed or timed out; mount skipped", "mount", m.Path)
+		}
+	}
+
+	// network
+	counters := s.Host.NetDev()
+	names := make([]string, 0, len(counters))
+	for n := range counters {
+		names = append(names, n)
+	}
+	ifaces := s.Host.SelectInterfaces(names)
+	s.inventory.Interfaces = ifaces
+	if s.prevNet == nil {
+		s.prevNet = map[string]netReading{}
+	}
+	present := map[string]bool{}
+	for _, n := range ifaces {
+		present[n] = true
+		if !plan.Due(KindInterface, n, t) {
+			continue
+		}
+		cur := counters[n]
+		var prev *NetCounters
+		var p *int64
+		if pr, ok := s.prevNet[n]; ok {
+			prev, p = &pr.counters, period(pr.at, t, pr.mono, mono)
+		}
+		out.Network = append(out.Network, InterfaceDelta(n, prev, cur, p))
+		s.prevNet[n] = netReading{counters: cur, at: t, mono: mono}
+	}
+	for n := range s.prevNet {
+		if !present[n] {
+			delete(s.prevNet, n) // interface gone: a later reappearance starts with null deltas
+		}
+	}
+
+	// services
+	if svc := s.services(ctx, t, plan, mono); svc != nil {
+		out.Services = svc
+	}
+
+	// services: null alone says nothing new; it rides along with the other sections.
+	if !has && len(out.Filesystems) == 0 && len(out.Network) == 0 && (out.Services == nil || out.Services.Units == nil) {
+		return nil
+	}
+	return out
+}
+
+func (s *Sampler) system(t int64, mono time.Time) (*CPU, *Memory, *int64, bool) {
+	mem, err := s.Host.Memory()
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("cannot read memory counters", "err", err)
+		}
+		return nil, nil, nil, false
+	}
+	l1, l5, l15, err := s.Host.Load()
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("cannot read load average", "err", err)
+		}
+		return nil, nil, nil, false
+	}
+	cpu := &CPU{Cores: s.Host.Cores(), Load1: round2(l1), Load5: round2(l5), Load15: round2(l15)}
+	if times, err := s.Host.CPUTimes(); err == nil {
+		if prev := s.prevCPU; prev != nil {
+			if p := period(prev.at, t, prev.mono, mono); p != nil {
+				if u, io, st, ok := CPUPercents(prev.times, times); ok {
+					cpu.PeriodSeconds, cpu.UsagePercent, cpu.IowaitPercent, cpu.StealPercent = p, &u, &io, &st
+				}
+			}
+		}
+		s.prevCPU = &cpuReading{times: times, at: t, mono: mono}
+	} else if s.Log != nil {
+		s.Log.Warn("cannot read CPU counters", "err", err)
+	}
+	var up *int64
+	if v, err := s.Host.Uptime(); err == nil {
+		up = &v
+	}
+	return cpu, &mem, up, true
+}
+
+// services refreshes the unit list when needed and reads the states of the units that are due. It returns
+// ServiceStates{nil} (JSON null) when systemd is not available and a service would have been due, and nil when no
+// unit is due.
+func (s *Sampler) services(ctx context.Context, t int64, plan *Schedule, mono time.Time) *ServiceStates {
+	if !s.Systemd.Available() {
+		s.inventory.Services = nil
+		s.unitIDs = nil
+		if plan.Interval(KindService, "") > 0 && plan.Due(KindService, "", t) {
+			return &ServiceStates{}
+		}
+		return nil
+	}
+	if s.unitsAt.IsZero() || mono.Sub(s.unitsAt) >= DiscoverEvery || s.unitsPlan != plan.SHA256 {
+		s.refreshUnits(ctx, plan, mono)
+	}
+	var due []string
+	for _, u := range s.unitIDs {
+		if plan.Due(KindService, u, t) {
+			due = append(due, u)
+		}
+	}
+	if len(due) == 0 {
+		return nil
+	}
+	states, err := s.Systemd.Show(ctx, due)
+	if err != nil || len(states) != len(due) {
+		if s.Log != nil {
+			s.Log.Warn("cannot read service states", "err", err)
+		}
+		return nil
+	}
+	list := make([]Service, 0, len(due))
+	for i, st := range states {
+		if st.ActiveState == "" || !stateRe.MatchString(st.ActiveState) {
+			continue
+		}
+		sv := Service{Unit: due[i], ActiveState: st.ActiveState}
+		if stateRe.MatchString(st.SubState) {
+			sv.SubState = st.SubState
+		}
+		list = append(list, sv)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	return &ServiceStates{Units: list}
+}
+
+// refreshUnits builds the watched unit list: installed candidates (LoadState=loaded) plus the units the plan adds,
+// named by their canonical Id (aliases such as sshd.service → ssh.service collapse into one unit).
+func (s *Sampler) refreshUnits(ctx context.Context, plan *Schedule, mono time.Time) {
+	found, err := s.Systemd.Discover(ctx)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("cannot list service units", "err", err)
+		}
+		if !s.unitsAt.IsZero() && s.unitsPlan == plan.SHA256 {
+			s.unitsAt = mono // keep the previous list; try again after DiscoverEvery
+			return
+		}
+	}
+	added := plan.AddedServices()
+	sort.Strings(added)
+	want := append([]string{}, found...)
+	isAdded := map[string]bool{}
+	for _, u := range added {
+		if ValidUnit(u) {
+			isAdded[u] = true
+			want = append(want, u)
+		}
+	}
+	states, err := s.Systemd.Show(ctx, want)
+	if err != nil || len(states) != len(want) {
+		if s.Log != nil {
+			s.Log.Warn("cannot read service units", "err", err)
+		}
+		s.unitsAt = mono
+		return
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for i, st := range states {
+		id := st.ID
+		if !ValidUnit(id) {
+			id = want[i]
+		}
+		if seen[id] || (st.LoadState != "loaded" && !isAdded[want[i]]) {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	// User-added units first so the limit never drops them, then the candidates.
+	sort.SliceStable(ids, func(i, j int) bool { return isAdded[ids[i]] && !isAdded[ids[j]] })
+	if len(ids) > MaxServices {
+		ids = ids[:MaxServices]
+	}
+	sort.Strings(ids)
+	s.unitIDs = ids
+	s.inventory.Services = append([]string{}, ids...)
+	s.unitsAt, s.unitsPlan = mono, plan.SHA256
+}

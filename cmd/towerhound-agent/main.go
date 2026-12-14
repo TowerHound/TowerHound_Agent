@@ -289,6 +289,11 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	}
 	fmt.Fprintf(stdout, "  Last ingest:  %s\n  Reports:      %d delivered\n  Spool:        %d pending (%d bytes), %d rejected\n",
 		ts(si.LastIngestAt), si.ReportsSent, si.Spool.PendingBatches, si.Spool.Bytes, si.Spool.RejectedBatches)
+	plan := "defaults"
+	if si.MetricsPlanSHA256 != "" {
+		plan = "plan " + si.MetricsPlanSHA256[:12]
+	}
+	fmt.Fprintf(stdout, "  Metrics:      %s, %d batches pending (%d bytes)\n", plan, si.MetricsPending, si.MetricsPendingSize)
 	return 0
 }
 

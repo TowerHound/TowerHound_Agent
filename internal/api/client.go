@@ -321,6 +321,19 @@ func (c *Client) Ingest(ctx context.Context, gz []byte) (*IngestResponse, error)
 	return &out, nil
 }
 
+// Metrics calls POST /metrics; the body is the already gzipped batch bytes (identical to the spooled copy).
+func (c *Client) Metrics(ctx context.Context, gz []byte) (*MetricsResponse, error) {
+	resp, err := c.do(ctx, request{method: http.MethodPost, path: "/metrics", body: gz, gzipped: true})
+	if err != nil {
+		return nil, err
+	}
+	var out MetricsResponse
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return nil, fmt.Errorf("api: cannot decode metrics response: %w", err)
+	}
+	return &out, nil
+}
+
 // Deregister calls POST /deregister.
 func (c *Client) Deregister(ctx context.Context, reason string, purgeScanner bool) error {
 	_, err := c.postJSON(ctx, "/deregister", DeregisterRequest{V: 1, Reason: reason, PurgeScanner: purgeScanner}, nil, DefaultTimeout)

@@ -1,4 +1,5 @@
-// Package agent runs the `towerhound-agent run` loops: heartbeat, command polling and collection/ingest.
+// Package agent runs the `towerhound-agent run` loops: heartbeat, command polling, collection/ingest and server
+// health metrics.
 // The agent listens on no port; all traffic is outbound through api.Client.
 package agent
 
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
@@ -19,6 +21,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
@@ -53,11 +56,17 @@ type Agent struct {
 	CommandScope func(id string, argv []string) []string
 	// CommandTimeouts overrides the per-action timeouts (tests).
 	CommandTimeouts map[string]time.Duration
-	Log             *slog.Logger
+	// MetricsHost and Systemd read the server health metrics; the zero values read the real host.
+	MetricsHost metrics.Host
+	Systemd     metrics.Systemd
+	Log         *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
 	coll  *collector.Collector
+
+	mspool      *metrics.Spool
+	metricsPlan atomic.Pointer[metrics.Schedule]
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -72,6 +81,7 @@ type Agent struct {
 	wakeHeartbeat chan struct{}
 	wakePoll      chan struct{}
 	wakeCollect   chan struct{}
+	wakeMetrics   chan struct{}
 	cancel        context.CancelCauseFunc
 	revokeOnce    sync.Once
 }
@@ -113,10 +123,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.coll = &collector.Collector{Runner: a.Runner, Spool: a.spool, State: a.state, Log: a.Log}
+	if a.mspool, err = metrics.NewSpool(a.Paths.MetricsSpoolDir(), a.Log); err != nil {
+		return err
+	}
+	a.loadMetricsPlan()
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.revokeOnce = sync.Once{}
 	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	a.wakeMetrics = make(chan struct{}, 1)
 	_ = a.state.Update(func(s *state.State) { s.StartedAt = a.startedAt.Unix() })
 	if a.Updater != nil {
 		a.Updater.Startup(ctx)
@@ -128,7 +143,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
 	var wg sync.WaitGroup
-	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop} {
+	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop} {
 		wg.Add(1)
 		go func() { defer wg.Done(); loop(ctx) }()
 	}
@@ -257,6 +272,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Disk:        a.Probe.Disk("/", a.Engine.Dir),
 		Spool:       a.spool.Stats(),
 		Clock:       api.ClockInfo{OffsetSeconds: a.Client.ClockOffset()},
+		Metrics:     a.metricsInfo(),
 	}
 	resp, err := a.Client.Heartbeat(ctx, req)
 	if err != nil {
@@ -284,6 +300,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 			return nil
 		}
 	}
+	a.applyMetricsPlan(resp.MetricsPlan)
 	var resend []string
 	for _, id := range resp.ResendReports {
 		if scanner.ValidScanID(id) {
