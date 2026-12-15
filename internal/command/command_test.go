@@ -230,6 +230,25 @@ func TestScanPathRules(t *testing.T) {
 	}
 }
 
+// User mode: the user's home replaces the built-in roots; extra_scan_roots still apply.
+func TestScanPathUserMode(t *testing.T) {
+	root := t.TempDir()
+	mkdirs(t, root, "home/alice/public_html", "home/bob", "var/www/vhosts/example.com", "srv/sites/a")
+	os.Symlink(filepath.Join(root, "home/bob"), filepath.Join(root, "home/alice/to-bob"))
+	pol, _ := policy.Parse([]byte(`extra_scan_roots = ["/srv/sites/"]`))
+	c := Checker{Policy: pol, Root: root, Home: "/home/alice"}
+	for _, in := range []string{"/home/alice/", "/home/alice/public_html/", "/srv/sites/a/"} {
+		if got, rj := c.ScanPath(in); rj != nil || got != in {
+			t.Errorf("%s -> %q %v", in, got, rj)
+		}
+	}
+	for _, in := range []string{"/home/", "/home/bob/", "/home/alice/to-bob/", "/var/www/", "/var/www/vhosts/example.com/"} {
+		if _, rj := c.ScanPath(in); rj == nil || rj.Code != CodePathNotAllowed {
+			t.Errorf("%s was accepted in user mode: %v", in, rj)
+		}
+	}
+}
+
 func TestRestoreTarget(t *testing.T) {
 	root := t.TempDir()
 	q := "usr/local/towerhound/scanner/quarantine"

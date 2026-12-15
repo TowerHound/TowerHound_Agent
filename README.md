@@ -109,6 +109,32 @@ Uninstall: `curl -fsSL https://get.towerhound.com | sudo sh -s -- --uninstall` (
 the server is removed from the panel, then the service, unit, binary, agent files and (if the agent installed it) the
 scanner engine are removed.
 
+### User mode (no root)
+
+On shared hosting there is no root, no sudo and often no systemd. Run the same command without `sudo` as the hosting
+account and the installer switches to user mode:
+
+```bash
+curl -fsSL https://get.towerhound.com | sh -s -- --token th_enr_...
+```
+
+| | System install (root) | User mode |
+|---|---|---|
+| Binary | `/usr/local/bin/towerhound-agent` | `~/.towerhound/bin/towerhound-agent` |
+| Configuration / state | `/etc/towerhound`, `/var/lib/towerhound` | `~/.towerhound/etc`, `~/.towerhound/var` |
+| Scanner engine | system-wide (setup without `--prefix`) | `~/.towerhound/scanner`, non-root engine mode; its daily job and signature update are entries in the account's crontab |
+| Service | systemd unit | crontab entry: `towerhound-agent supervise` every minute |
+| Scan roots | homes, Plesk vhosts, all sites, `extra_scan_roots` | the account's home directory and `extra_scan_roots` |
+| Server identity | machine ID | machine ID + UID (each account on a server is its own server in the panel) |
+
+`supervise` starts `run` in its own session when no agent holds `~/.towerhound/var/agent.lock`, so the agent is back
+within a minute after a crash or a reboot; output goes to `~/.towerhound/var/agent.log` (rotated at 10 MiB). Self-update
+works as on a system install: the new binary is swapped in and exec'd; if it has not completed a heartbeat after the
+guard delay, the next `supervise` run starts the previous binary's `update guard`, which rolls back. The crontab line
+falls back to the previous binary's `supervise` when the installed binary cannot run. Only files the account can read
+are scanned. Requirements: the `crontab` command (cron jobs enabled for the account) and a home directory path made of
+letters, digits and `. _ - /`. Uninstall works the same way without `sudo`.
+
 ## Releases and self-update
 
 A release is a manifest (`internal/release`) listing the binaries with their URL, size and SHA-256, signed with an
@@ -183,7 +209,9 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `run` | Heartbeat (60 s), command polling (10 s), collection/ingest (30 s during an active scan, otherwise 5 min) and server health metrics (see below) loops. The API sets the intervals. |
 | `status [--json]` | Local status: identity, key fingerprint, policy, scanner engine, last heartbeat/ingest, spool, monitoring plan and pending metric batches. Does not contact the API. |
 | `scanner ensure [--no-upgrade] [--bundle FILE]` | Installs the bundled scanner engine if it is missing, upgrades an engine older than the bundled minimum (its configuration, custom signatures and ignore lists are kept; `--no-upgrade` fails instead), leaves a newer or equal one in place. Then applies the engine settings below, records the result in `scanner.json`, writes the engine location to `agent.toml` and checks that the engine's report list can be read. The raw setup output goes to `/var/lib/towerhound/scanner-setup.log`, not to the terminal. Safe to run repeatedly. |
-| `service install` | Writes the embedded systemd unit to `/etc/systemd/system/towerhound-agent.service` and reloads systemd (the installer runs it). |
+| `service install` | Writes the embedded systemd unit to `/etc/systemd/system/towerhound-agent.service` and reloads systemd (the installer runs it). In user mode it writes the crontab entry instead. |
+| `service restart` | Restarts the agent: `systemctl restart`, or in user mode stops the running agent and starts it again. |
+| `supervise` | User mode only, run by the crontab entry every minute: rolls back an unconfirmed self-update when due and starts the agent if it is not running. |
 | `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
 | `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
@@ -341,6 +369,7 @@ already had it enabled keeps it).
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |
+| `internal/supervise` | User mode service: crontab entry, run lock, detached start/stop, update guard, log rotation |
 | `cmd/towerhound-release`, `scripts/release/` | Release tooling: manifest, seal, verify; key generation, build and OpenSSL signing |
 | `scripts/install.sh`, `test/install/` | Installer; systemd container test (install, update, rollback, uninstall) |
 | `internal/hostinfo` | Server inventory, control panel type, scan roots |

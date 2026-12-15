@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -20,6 +21,37 @@ const (
 	DefaultStateDir  = "/var/lib/towerhound"
 	DefaultAPIURL    = "https://api.towerhound.com/agent/v1"
 )
+
+// UserMode reports whether the agent runs without root (typically shared hosting): its files live under
+// ~/.towerhound, a crontab entry replaces the systemd unit and only the user's own home directory is scanned.
+// A variable so tests can pin it.
+var UserMode = func() bool { return os.Geteuid() != 0 }
+
+// UserBaseName is the directory under the user's home that holds everything in user mode.
+const UserBaseName = ".towerhound"
+
+// HomeDir returns the current user's home directory ($HOME, else the passwd entry).
+func HomeDir() string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return filepath.Clean(h)
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return filepath.Clean(u.HomeDir)
+	}
+	return ""
+}
+
+// UserBaseDir is ~/.towerhound.
+func UserBaseDir() string { return filepath.Join(HomeDir(), UserBaseName) }
+
+// DefaultPaths are /etc/towerhound and /var/lib/towerhound, or ~/.towerhound/etc and ~/.towerhound/var in user mode.
+func DefaultPaths() Paths {
+	if UserMode() {
+		base := UserBaseDir()
+		return Paths{ConfigDir: filepath.Join(base, "etc"), StateDir: filepath.Join(base, "var")}
+	}
+	return Paths{ConfigDir: DefaultConfigDir, StateDir: DefaultStateDir}
+}
 
 // Paths are the files the agent touches. For development, override them with --config-dir/--state-dir or
 // TOWERHOUND_CONFIG_DIR/TOWERHOUND_STATE_DIR.

@@ -6,6 +6,8 @@
 //	setup ensure [--no-upgrade] [--set key=value]...
 //	setup remove --quarantine-backup DIR
 //
+//	setup ensure|remove --prefix DIR ...    (non-root: install into DIR for the current user only)
+//
 // setup writes progress to stderr and a single JSON object as the last line of stdout. Exit code 3 from ensure means
 // the installed engine is older than the bundled minimum and --no-upgrade was given.
 package engine
@@ -86,6 +88,8 @@ type Options struct {
 	WorkDir        string        // the bundle is extracted into a private temporary directory under it; os.TempDir() if empty
 	Stderr         io.Writer     // setup progress output; discarded if nil
 	Timeout        time.Duration // upper bound for setup (signature download included); 20 minutes if zero
+	// Prefix installs the engine into this directory without root (agent user mode); empty for a system install.
+	Prefix string
 }
 
 // SettingChange is one configuration value that ensure changed.
@@ -118,6 +122,9 @@ type RemoveResult struct {
 // the given settings into its configuration.
 func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (*EnsureResult, error) {
 	args := []string{"ensure"}
+	if o.Prefix != "" {
+		args = append(args, "--prefix", o.Prefix)
+	}
 	if noUpgrade {
 		args = append(args, "--no-upgrade")
 	}
@@ -144,7 +151,11 @@ func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (
 // Remove uninstalls the engine; a non-empty quarantine is copied to quarantineBackup first.
 func Remove(ctx context.Context, o Options, quarantineBackup string) (*RemoveResult, error) {
 	var res RemoveResult
-	if _, err := runSetup(ctx, o, []string{"remove", "--quarantine-backup", quarantineBackup}, &res); err != nil {
+	args := []string{"remove", "--quarantine-backup", quarantineBackup}
+	if o.Prefix != "" {
+		args = append(args, "--prefix", o.Prefix)
+	}
+	if _, err := runSetup(ctx, o, args, &res); err != nil {
 		return nil, err
 	}
 	if res.Action != "removed" && res.Action != "absent" {
@@ -193,7 +204,14 @@ func runSetup(ctx context.Context, o Options, args []string, out any) (int, erro
 	defer cancel()
 	cmd := exec.CommandContext(ctx, filepath.Join(dir, "setup"), args...)
 	cmd.Dir = dir
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "HOME=/root"}
+	home := "/root"
+	if o.Prefix != "" {
+		// A user install writes the user's crontab; crontab(1) and the engine expect the user's own HOME.
+		if home = os.Getenv("HOME"); home == "" {
+			home = "/"
+		}
+	}
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "HOME=" + home}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = o.Stderr

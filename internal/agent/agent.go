@@ -472,7 +472,7 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 		return
 	}
 	// 7–9. allowlist, policy, arguments.
-	chk := command.Checker{Policy: policy.Load(a.Paths.PolicyFile()), ScannerDir: a.Engine.Dir}
+	chk := command.Checker{Policy: policy.Load(a.Paths.PolicyFile()), ScannerDir: a.Engine.Dir, Home: a.Probe.Home}
 	v, rj := chk.Check(p)
 	if rj != nil {
 		a.Log.Warn("command rejected", "id", p.ID, "action", p.Action, "code", rj.Code, "reason", rj.Message)

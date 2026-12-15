@@ -34,12 +34,14 @@ import (
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/release"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 )
 
 // Defaults and timings.
 const (
+	// DefaultBinPath is the installed binary of a system (root) install; see InstalledBinPath.
 	DefaultBinPath = "/usr/local/bin/towerhound-agent"
 	ServiceUnit    = "towerhound-agent.service"
 	// ConfirmWindow is how long the new version has to complete a heartbeat (§8.4: 2 minutes).
@@ -62,6 +64,15 @@ const (
 	ResultSkipped    = "skipped"
 )
 
+// InstalledBinPath is where the installer puts the agent: DefaultBinPath, or ~/.towerhound/bin/towerhound-agent in
+// user mode.
+func InstalledBinPath() string {
+	if config.UserMode() {
+		return filepath.Join(config.UserBaseDir(), "bin", "towerhound-agent")
+	}
+	return DefaultBinPath
+}
+
 // Service is the init system interface the updater needs.
 type Service interface {
 	// Managed reports whether this process runs as the systemd service, so that exiting restarts it.
@@ -75,7 +86,7 @@ type Service interface {
 // Updater handles release offers for the running agent.
 type Updater struct {
 	StateDir   string
-	BinPath    string // DefaultBinPath if empty
+	BinPath    string // InstalledBinPath() if empty
 	Keys       trust.KeySet
 	Current    string // running version
 	AutoUpdate bool
@@ -91,7 +102,7 @@ type Updater struct {
 
 func (u *Updater) bin() string {
 	if u.BinPath == "" {
-		return DefaultBinPath
+		return InstalledBinPath()
 	}
 	return u.BinPath
 }
@@ -303,7 +314,7 @@ func (u *Updater) offer(ctx context.Context, raw json.RawMessage, now time.Time,
 // preflight checks that a restart will pick up the new binary and that a guard can roll it back.
 func (u *Updater) preflight() error {
 	if u.Service == nil || !u.Service.Managed() {
-		return errors.New("self-update needs the agent to run as the towerhound-agent systemd service")
+		return errors.New("self-update needs the agent to run as its service (the towerhound-agent systemd unit, or the crontab entry in user mode)")
 	}
 	executable := u.Executable
 	if executable == nil {

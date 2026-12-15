@@ -72,3 +72,28 @@ func TestMachineIDFallbackIsStable(t *testing.T) {
 		t.Fatalf("%s %s", a, b)
 	}
 }
+
+// User mode: only the user's home is a built-in scan root, and the identity hash is per account.
+func TestUserModeTargetsAndIdentity(t *testing.T) {
+	root := t.TempDir()
+	uid := os.Getuid()
+	write(t, root, "etc/machine-id", "0123456789abcdef0123456789abcdef\n")
+	write(t, root, "etc/passwd", fmt.Sprintf("siteuser:x:%d:%d::/home/siteuser:/bin/bash\n", uid, uid))
+	for _, d := range []string{"home/siteuser/public_html", "home/other", "var/www/vhosts/example.com/httpdocs", "srv/sites"} {
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	p := Probe{Root: root, Home: "/home/siteuser", UID: uid}
+	got := p.ScanTargets([]string{"/srv/sites/"})
+	want := []api.ScanTarget{
+		{Path: "/home/siteuser/", Kind: "home", Owner: "siteuser"},
+		{Path: "/srv/sites/", Kind: "custom", Owner: "siteuser"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("\n got %v\nwant %v", got, want)
+	}
+	system := Probe{Root: root}
+	other := Probe{Root: root, Home: "/home/other", UID: uid + 1}
+	if p.MachineIDHash() == system.MachineIDHash() || p.MachineIDHash() == other.MachineIDHash() || p.MachineIDHash() != p.MachineIDHash() {
+		t.Fatal("user-mode identity must be stable and differ per account and from the system install")
+	}
+}

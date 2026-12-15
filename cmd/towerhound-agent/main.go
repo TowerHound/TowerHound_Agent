@@ -1,5 +1,5 @@
-// towerhound-agent: the TowerHound server agent. Commands: enroll, run, status, scanner ensure, service install,
-// update guard, uninstall, version.
+// towerhound-agent: the TowerHound server agent. Commands: enroll, run, supervise, status, scanner ensure,
+// service install|restart, update guard, uninstall, version.
 //
 // The agent only makes outbound HTTPS connections; it never listens on any port.
 package main
@@ -24,6 +24,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/supervise"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
@@ -34,13 +35,18 @@ const usage = `Usage: towerhound-agent [global flags] <command> [flags]
 Commands:
   enroll --token th_enr_…   Generate a key pair and enroll this server in the panel
          [--reinstall] [--api-url URL] [--proxy URL]
-  run                       Heartbeat, command polling, scan collection and server health metrics loops (systemd)
+  run                       Heartbeat, command polling, scan collection and server health metrics loops (started by
+                            systemd, or by supervise in user mode)
+  supervise                 User mode: run every minute from the crontab; starts the agent if it is not running and
+                            rolls back a self-update that did not complete a heartbeat
   status [--json]           Local status (does not contact the API)
   scanner ensure            Install, upgrade (below the supported minimum) and configure the scanner engine
          [--no-upgrade] [--bundle FILE]
-  service install           Write the systemd unit (/etc/systemd/system/towerhound-agent.service) and reload systemd
-  update guard --version V  Internal: run by a systemd timer after a self-update; rolls back to the previous binary
-                            if version V has not completed a heartbeat
+  service install           Write the systemd unit (/etc/systemd/system/towerhound-agent.service) and reload systemd;
+                            in user mode write the crontab entry instead
+  service restart           Restart the agent (systemctl restart, or stop and start the user-mode agent)
+  update guard --version V  Internal: run after a self-update (systemd timer, or supervise in user mode); rolls back
+                            to the previous binary if version V has not completed a heartbeat
   uninstall --yes           Remove from the panel (deregister), delete agent files, the systemd unit, the installed
          [--keep-scanner]   binary and the scanner engine if the agent installed it (a non-empty quarantine is
                             copied to /var/backups/towerhound first)
@@ -50,6 +56,10 @@ Global flags:
   --config-dir DIR   (default /etc/towerhound, env TOWERHOUND_CONFIG_DIR)
   --state-dir DIR    (default /var/lib/towerhound, env TOWERHOUND_STATE_DIR)
   --log-level LEVEL  debug|info|warn|error (env TOWERHOUND_LOG_LEVEL)
+
+User mode: run without root (shared hosting), the agent keeps everything under ~/.towerhound (config in etc/, state
+in var/, binary in bin/, scanner engine in scanner/), runs from the user's crontab instead of systemd and scans only
+the user's home directory.
 
 Exit codes: 0 success, 1 error, 2 usage error, 78 server removed from the panel (agent_revoked).
 `
@@ -67,9 +77,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	g := flag.NewFlagSet("towerhound-agent", flag.ContinueOnError)
 	g.SetOutput(stderr)
 	g.Usage = func() { fmt.Fprint(stderr, usage) }
-	paths := config.Paths{}
-	g.StringVar(&paths.ConfigDir, "config-dir", envOr("TOWERHOUND_CONFIG_DIR", config.DefaultConfigDir), "")
-	g.StringVar(&paths.StateDir, "state-dir", envOr("TOWERHOUND_STATE_DIR", config.DefaultStateDir), "")
+	paths, defaults := config.Paths{}, config.DefaultPaths()
+	g.StringVar(&paths.ConfigDir, "config-dir", envOr("TOWERHOUND_CONFIG_DIR", defaults.ConfigDir), "")
+	g.StringVar(&paths.StateDir, "state-dir", envOr("TOWERHOUND_STATE_DIR", defaults.StateDir), "")
 	level := g.String("log-level", envOr("TOWERHOUND_LOG_LEVEL", "info"), "")
 	if err := g.Parse(args); err != nil {
 		return 2
@@ -101,12 +111,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdEnroll(ctx, paths, cargs, stdout, stderr, log)
 	case "run":
 		return cmdRun(ctx, paths, cargs, stderr, log)
+	case "supervise":
+		return cmdSupervise(ctx, paths, cargs, stderr, *level)
 	case "status":
 		return cmdStatus(paths, cargs, stdout, stderr)
 	case "scanner":
 		return cmdScanner(ctx, paths, cargs, stdout, stderr, log)
 	case "service":
-		return cmdService(cargs, stdout, stderr, log)
+		return cmdService(ctx, paths, cargs, stdout, stderr, log)
 	case "update":
 		return cmdUpdate(ctx, paths, cargs, stderr, log)
 	case "uninstall":
@@ -133,7 +145,7 @@ func cmdEnroll(ctx context.Context, paths config.Paths, args []string, stdout, s
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	resp, _, err := agent.Enroll(ctx, paths, o, hostinfo.Probe{MachineIDFile: paths.MachineIDFile()}, scanner.Engine{}, log)
+	resp, _, err := agent.Enroll(ctx, paths, o, probe(paths), scanner.Engine{}, log)
 	if err != nil {
 		fmt.Fprintf(stderr, "enrollment failed: %v\n", err)
 		return 1
@@ -141,6 +153,23 @@ func cmdEnroll(ctx context.Context, paths config.Paths, args []string, stdout, s
 	fmt.Fprintf(stdout, "Server enrolled.\n  agent_id:     %s\n  server:       %s\n  organization: %s\n  key:          %s\n  config:       %s\n",
 		resp.AgentID, resp.Server.Name, resp.Server.Organization.Name, resp.KeyFingerprint, paths.AgentFile())
 	return 0
+}
+
+// probe reads the host; in user mode the user's home is the only built-in scan root and part of the identity.
+func probe(paths config.Paths) hostinfo.Probe {
+	p := hostinfo.Probe{MachineIDFile: paths.MachineIDFile()}
+	if config.UserMode() {
+		p.Home, p.UID = config.HomeDir(), os.Getuid()
+	}
+	return p
+}
+
+// service is the init system the agent runs under: systemd, or the crontab supervisor in user mode.
+func service(paths config.Paths, log *slog.Logger) update.Service {
+	if config.UserMode() {
+		return supervise.Service{Supervisor: agent.UserSupervisor(paths, log)}
+	}
+	return update.Systemd{}
 }
 
 func loadRuntime(paths config.Paths, log *slog.Logger) (*config.Agent, *identity.Key, error) {
@@ -162,6 +191,19 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 	if len(args) > 0 {
 		fmt.Fprintln(stderr, "usage: towerhound-agent run")
 		return 2
+	}
+	if config.UserMode() {
+		// One agent per user: the supervisor (and a manual `run`) find the lock taken while an agent is running.
+		lock, ok, err := supervise.AcquireRunLock(paths.StateDir)
+		if err != nil {
+			log.Error("failed to start", "err", err)
+			return 1
+		}
+		if !ok {
+			log.Info("another agent process is already running; exiting")
+			return 0
+		}
+		defer lock.Release()
 	}
 	cfg, key, err := loadRuntime(paths, log)
 	if err != nil {
@@ -185,11 +227,11 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 	a := &agent.Agent{
 		Paths: paths, Config: cfg, Client: client,
 		Engine:      scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin},
-		Probe:       hostinfo.Probe{MachineIDFile: paths.MachineIDFile()},
+		Probe:       probe(paths),
 		CommandKeys: trust.CommandKeys, Log: log,
 		Updater: &update.Updater{
 			StateDir: paths.StateDir, Keys: trust.ReleaseKeys, Current: version.Version, AutoUpdate: cfg.AutoUpdate,
-			HTTP: httpc, Service: update.Systemd{}, Log: log,
+			HTTP: httpc, Service: service(paths, log), Log: log,
 			GuardArgs: []string{"--config-dir", paths.ConfigDir, "--state-dir", paths.StateDir},
 		},
 	}
@@ -202,6 +244,16 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
 		return agent.ExitRevoked
 	} else if errors.Is(err, agent.ErrRestartForUpdate) {
+		if config.UserMode() {
+			// No systemd to restart us: replace this process with the updated binary (the run lock is close-on-exec
+			// and passes to it). If that fails, the next supervise run starts it.
+			bin := update.InstalledBinPath()
+			log.Info("starting the updated binary", "path", bin)
+			argv := []string{bin, "--config-dir", paths.ConfigDir, "--state-dir", paths.StateDir, "run"}
+			err := syscall.Exec(bin, argv, os.Environ())
+			log.Error("cannot start the updated binary; the supervisor starts it within a minute", "err", err)
+			return 0
+		}
 		log.Info("exiting so that systemd starts the updated binary")
 		return 0
 	} else if err != nil {
@@ -209,6 +261,43 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 		return 1
 	}
 	log.Info("agent stopped")
+	return 0
+}
+
+// cmdSupervise is the user-mode crontab job. It always exits 0 once started (errors go to the agent log): a non-zero
+// exit would make the crontab line run the previous binary's supervise as well.
+func cmdSupervise(ctx context.Context, paths config.Paths, args []string, stderr io.Writer, level string) int {
+	if len(args) > 0 {
+		fmt.Fprintln(stderr, "usage: towerhound-agent supervise")
+		return 2
+	}
+	if !config.UserMode() {
+		fmt.Fprintln(stderr, "supervise is for user mode (agent without root); as root the agent runs as the towerhound-agent systemd service")
+		return 2
+	}
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		fmt.Fprintf(stderr, "cannot create %s: %v\n", paths.StateDir, err)
+		return 0
+	}
+	sup := agent.UserSupervisor(paths, nil)
+	out, err := os.OpenFile(sup.LogFile(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		fmt.Fprintf(stderr, "cannot open %s: %v\n", sup.LogFile(), err)
+		return 0
+	}
+	defer out.Close()
+	var lv slog.Level
+	_ = lv.UnmarshalText([]byte(level))
+	sup.Log = slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: lv})).With("component", "supervise")
+	cfg, err := config.LoadAgent(paths.AgentFile())
+	if err != nil {
+		sup.Log.Error("cannot read the configuration", "err", err)
+		return 0
+	}
+	_, revErr := os.Stat(paths.RevokedFile())
+	if err := sup.Tick(ctx, cfg.Enrolled(), revErr == nil); err != nil {
+		sup.Log.Error("supervise", "err", err)
+	}
 	return 0
 }
 
@@ -246,6 +335,9 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	fmt.Fprintf(stdout, "TowerHound agent %s\n", si.Version)
 	if si.DevBuild {
 		fmt.Fprintln(stdout, "  WARNING: dev build (test keys embedded) — do not use in production")
+	}
+	if si.UserMode {
+		fmt.Fprintln(stdout, "  Mode:         user (no root): runs from the crontab, scans this user's home directory only")
 	}
 	if !si.Enrolled {
 		fmt.Fprintln(stdout, "  Enrollment:   none (run `towerhound-agent enroll --token ...`)")
@@ -384,7 +476,7 @@ func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout
 	if !*yes {
 		fmt.Fprintf(stderr, "This removes the server from the panel and deletes the agent files under %s and %s.\n"+
 			"The scanner engine is removed too if the agent installed it (--keep-scanner keeps it); a non-empty quarantine\n"+
-			"is copied to %s first. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir, agent.DefaultQuarantineBackupDir)
+			"is copied to %s first. To confirm: towerhound-agent uninstall --yes\n", paths.ConfigDir, paths.StateDir, agent.QuarantineBackupDir())
 		return 2
 	}
 	setupOut, err := openSetupLog(paths)
@@ -404,15 +496,36 @@ func cmdUninstall(ctx context.Context, paths config.Paths, args []string, stdout
 		fmt.Fprintf(stderr, "uninstall failed: %v\n  setup output: %s\n", err, paths.ScannerSetupLog())
 		return 1
 	}
-	agent.RemoveProgram(log)
+	agent.RemoveProgram(ctx, paths, log)
 	fmt.Fprintln(stdout, "TowerHound agent uninstalled.")
 	return 0
 }
 
-func cmdService(args []string, stdout, stderr io.Writer, log *slog.Logger) int {
-	if len(args) != 1 || args[0] != "install" {
-		fmt.Fprintln(stderr, "usage: towerhound-agent service install")
+func cmdService(ctx context.Context, paths config.Paths, args []string, stdout, stderr io.Writer, log *slog.Logger) int {
+	if len(args) != 1 || (args[0] != "install" && args[0] != "restart") {
+		fmt.Fprintln(stderr, "usage: towerhound-agent service install|restart")
 		return 2
+	}
+	if args[0] == "restart" {
+		if err := service(paths, log).Restart(ctx); err != nil {
+			fmt.Fprintf(stderr, "service restart failed: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "agent restarted")
+		return 0
+	}
+	if config.UserMode() {
+		changed, err := agent.InstallUserService(ctx, paths, log)
+		if err != nil {
+			fmt.Fprintf(stderr, "service install failed: %v\n", err)
+			return 1
+		}
+		state := "unchanged"
+		if changed {
+			state = "written"
+		}
+		fmt.Fprintf(stdout, "crontab entry (supervise every minute): %s\n", state)
+		return 0
 	}
 	changed, err := agent.InstallService(log)
 	if err != nil {
@@ -436,14 +549,14 @@ func cmdUpdate(ctx context.Context, paths config.Paths, args []string, stderr io
 	fs := flag.NewFlagSet("update guard", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ver := fs.String("version", "", "version that must have confirmed itself")
-	bin := fs.String("bin", update.DefaultBinPath, "installed binary")
+	bin := fs.String("bin", update.InstalledBinPath(), "installed binary")
 	if err := fs.Parse(args[1:]); err != nil || *ver == "" || fs.NArg() > 0 {
 		fmt.Fprintln(stderr, use)
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	if err := update.Guard(ctx, paths.StateDir, *bin, *ver, update.Systemd{}, log, time.Now()); err != nil {
+	if err := update.Guard(ctx, paths.StateDir, *bin, *ver, service(paths, log), log, time.Now()); err != nil {
 		log.Error("update guard failed", "err", err)
 		return 1
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
+	"github.com/TowerHound/TowerHound_Agent/internal/supervise"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
@@ -159,6 +160,7 @@ func enrollError(err error) error {
 type StatusInfo struct {
 	Version          string         `json:"version"`
 	DevBuild         bool           `json:"dev_build"`
+	UserMode         bool           `json:"user_mode"` // running without root (crontab supervisor, own home only)
 	Enrolled         bool           `json:"enrolled"`
 	AgentID          string         `json:"agent_id,omitempty"`
 	APIURL           string         `json:"api_url"`
@@ -193,7 +195,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 		return nil, err
 	}
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
-	si := &StatusInfo{Version: version.Version, DevBuild: devBuild, Enrolled: cfg.Enrolled(), AgentID: cfg.AgentID, APIURL: cfg.APIURL,
+	si := &StatusInfo{Version: version.Version, DevBuild: devBuild, UserMode: config.UserMode(), Enrolled: cfg.Enrolled(), AgentID: cfg.AgentID, APIURL: cfg.APIURL,
 		ServerName: cfg.ServerName, Organization: cfg.OrganizationName,
 		ScannerAvailable: m.Available(), ScannerVersion: readScannerMeta(paths).Version}
 	pol := policy.Load(paths.PolicyFile())
@@ -228,7 +230,7 @@ type UninstallOptions struct {
 	RootCAs             *x509.CertPool // tests
 	KeepScanner         bool           // keep the scanner engine even if the agent installed it
 	Engine              engine.Options // bundle used to remove the engine
-	QuarantineBackupDir string         // DefaultQuarantineBackupDir if empty
+	QuarantineBackupDir string         // QuarantineBackupDir() if empty
 }
 
 // Uninstall sends deregister to the API (continues even if it fails), stops the service, removes the scanner engine
@@ -254,14 +256,16 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 			log.Info("server removed from the panel (deregister)")
 		}
 	}
-	stopService(log)
+	stopService(ctx, paths, log)
 	if purge {
 		// Before the agent files go: a failure leaves scanner.json in place so uninstall can be retried.
 		if err := removeScanner(ctx, paths, o.Engine, o.QuarantineBackupDir, log); err != nil {
 			return fmt.Errorf("scanner engine removal failed, agent files kept: %w", err)
 		}
 	}
-	removeDropIn(log)
+	if !config.UserMode() {
+		removeDropIn(log)
+	}
 	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.PolicyFile()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -279,8 +283,21 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 	return nil
 }
 
-// stopService stops and disables the systemd unit if present (best effort).
-func stopService(log *slog.Logger) {
+// stopService stops and disables the systemd unit if present, or in user mode removes the crontab entry and stops
+// the running agent (best effort).
+func stopService(ctx context.Context, paths config.Paths, log *slog.Logger) {
+	if config.UserMode() {
+		sup := UserSupervisor(paths, log)
+		if removed, err := sup.RemoveCron(ctx, supervise.Crontab{}); err != nil {
+			log.Warn("cannot remove the crontab entry", "err", err)
+		} else if removed {
+			log.Info("crontab entry removed")
+		}
+		if err := sup.Stop(ctx); err != nil {
+			log.Warn("failed to stop the agent", "err", err)
+		}
+		return
+	}
 	const unit = "/etc/systemd/system/towerhound-agent.service"
 	if _, err := os.Stat(unit); err != nil {
 		return

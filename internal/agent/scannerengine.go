@@ -28,6 +28,29 @@ var systemdRunning = "/run/systemd/system"
 // DefaultQuarantineBackupDir receives a copy of a non-empty quarantine when uninstall removes the scanner engine.
 const DefaultQuarantineBackupDir = "/var/backups/towerhound"
 
+// QuarantineBackupDir is DefaultQuarantineBackupDir, or ~/.towerhound-backups in user mode (outside ~/.towerhound,
+// which uninstall removes).
+func QuarantineBackupDir() string {
+	if config.UserMode() {
+		return filepath.Join(config.HomeDir(), ".towerhound-backups")
+	}
+	return DefaultQuarantineBackupDir
+}
+
+// UserScannerDir is where user mode installs the scanner engine (~/.towerhound/scanner).
+func UserScannerDir() string { return filepath.Join(config.UserBaseDir(), "scanner") }
+
+// engineOptions fills in the defaults that depend on the install mode.
+func engineOptions(paths config.Paths, o engine.Options) engine.Options {
+	if o.WorkDir == "" {
+		o.WorkDir = paths.StateDir
+	}
+	if o.Prefix == "" && config.UserMode() {
+		o.Prefix = UserScannerDir()
+	}
+	return o
+}
+
 // ScannerMeta is /var/lib/towerhound/scanner.json: what the agent knows about the engine it manages.
 type ScannerMeta struct {
 	InstalledByTowerHound bool   `json:"installed_by_towerhound"` // the engine was absent and the agent installed it
@@ -51,9 +74,7 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	if err := paths.EnsureDirs(); err != nil {
 		return nil, err
 	}
-	if o.WorkDir == "" {
-		o.WorkDir = paths.StateDir
-	}
+	o = engineOptions(paths, o)
 	res, err := engine.Ensure(ctx, o, noUpgrade, engine.DefaultSettings)
 	if err != nil {
 		return res, err
@@ -84,8 +105,10 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		log.Info("agent.toml updated with the scanner engine location")
 	}
 
-	if err := writeDropIn(res.EngineDir, log); err != nil {
-		return res, err
+	if !config.UserMode() {
+		if err := writeDropIn(res.EngineDir, log); err != nil {
+			return res, err
+		}
 	}
 
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
@@ -100,11 +123,9 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 
 // removeScanner removes the engine if the agent installed it. A non-empty quarantine is copied under backupDir first.
 func removeScanner(ctx context.Context, paths config.Paths, o engine.Options, backupDir string, log *slog.Logger) error {
-	if o.WorkDir == "" {
-		o.WorkDir = paths.StateDir
-	}
+	o = engineOptions(paths, o)
 	if backupDir == "" {
-		backupDir = DefaultQuarantineBackupDir
+		backupDir = QuarantineBackupDir()
 	}
 	dest := filepath.Join(backupDir, "quarantine-"+time.Now().UTC().Format("20060102-150405"))
 	res, err := engine.Remove(ctx, o, dest)
