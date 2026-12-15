@@ -112,3 +112,38 @@ ports = false`))
 		t.Fatalf("ports switch: %+v %v", p.Metrics, err)
 	}
 }
+
+func TestTrafficSection(t *testing.T) {
+	p, err := Parse([]byte(ExampleFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := p.Metrics; !m.Traffic || !m.TrafficSources || len(m.ExcludeSites) != 0 || len(m.TrustedProxies) != 0 {
+		t.Fatalf("example file must not restrict traffic: %+v", m)
+	}
+	p, err = Parse([]byte(`[traffic]
+sources = false
+exclude_sites = ["Staging.Example.com", "*.test"]
+trusted_proxies = ["10.0.0.0/8", "192.0.2.10"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := p.Metrics
+	if !m.Traffic || m.TrafficSources || !slices.Equal(m.ExcludeSites, []string{"staging.example.com", "*.test"}) ||
+		!slices.Equal(m.TrustedProxies, []string{"10.0.0.0/8", "192.0.2.10"}) {
+		t.Fatalf("%+v", m)
+	}
+	for _, bad := range []string{
+		"[traffic]\ntrusted_proxies = [\"not-an-ip\"]",
+		"[traffic]\nexclude_sites = [\"a/b\"]",
+		"[traffic]\nexclude_sites = [\"[\"]",
+		"[traffic]\nunknown = 1",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if fb := Load(t.TempDir()); fb.Metrics.Traffic { // a directory cannot be read: fail safe
+		t.Fatal("traffic on after an unreadable policy file")
+	}
+}

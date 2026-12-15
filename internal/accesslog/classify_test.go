@@ -25,7 +25,7 @@ func TestMaskPath(t *testing.T) {
 			t.Errorf("MaskPath(%q) = %q, want %q", in, got, want)
 		}
 	}
-	long := MaskPath("/" + strings.Repeat("ş", 300))
+	long := MaskPath("/" + strings.Repeat("\u00e9", 300))
 	if len(long) > MaxPathLen || !strings.HasSuffix(long, "…") {
 		t.Fatalf("long path not cut: %d bytes", len(long))
 	}

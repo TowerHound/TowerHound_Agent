@@ -74,6 +74,9 @@ func (p Paths) ScannerMetaFile() string { return filepath.Join(p.StateDir, "scan
 // MetricsPlanFile is the monitoring plan received from the API (protocol §14.7).
 func (p Paths) MetricsPlanFile() string { return filepath.Join(p.StateDir, "metrics-plan.json") }
 
+// TrafficStateFile stores where each access log was read up to (protocol §16.5).
+func (p Paths) TrafficStateFile() string { return filepath.Join(p.StateDir, "access-logs.json") }
+
 // MetricsSpoolDir holds metric batches awaiting delivery (protocol §14.3).
 func (p Paths) MetricsSpoolDir() string { return filepath.Join(p.SpoolDir(), "metrics") }
 

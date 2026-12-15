@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/collector"
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
@@ -59,7 +60,9 @@ type Agent struct {
 	// MetricsHost and Systemd read the server health metrics; the zero values read the real host.
 	MetricsHost metrics.Host
 	Systemd     metrics.Systemd
-	Log         *slog.Logger
+	// AccessLogs finds the web server access logs; nil = the host's real layout.
+	AccessLogs *accesslog.Discoverer
+	Log        *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -68,6 +71,8 @@ type Agent struct {
 	mspool      *metrics.Spool
 	metricsPlan atomic.Pointer[metrics.Schedule]
 	metricsPol  atomic.Pointer[policy.Metrics] // local restriction from policy.toml, refreshed every heartbeat
+	trafficMu   sync.Mutex
+	traffic     *accesslog.Runner // nil while site traffic is not read
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -145,7 +150,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
 	var wg sync.WaitGroup
-	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop} {
+	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop} {
 		wg.Add(1)
 		go func() { defer wg.Done(); loop(ctx) }()
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -344,5 +345,50 @@ func TestSamplerLocalRestriction(t *testing.T) {
 	x = s.Sample(context.Background(), 1796503080, plan)
 	if got := units4(x); !strings.Contains(got, "plesk-php83-fpm.service") {
 		t.Fatalf("after re-enabling: %s", got)
+	}
+}
+
+func TestTrafficKind(t *testing.T) {
+	// An older API that does not know traffic: not sampled.
+	if n := (&Plan{Defaults: map[string]*int{}}).Schedule().Interval(KindTraffic, ""); n != 0 {
+		t.Fatalf("traffic sampled without the key: %d", n)
+	}
+	v := 30
+	if n := (&Plan{Defaults: map[string]*int{KindTraffic: &v}}).Schedule().Interval(KindTraffic, ""); n != 60 {
+		t.Fatalf("traffic interval below the 60 s lower bound: %d", n)
+	}
+	if n := (&Plan{Defaults: map[string]*int{KindTraffic: nil}}).Schedule().Interval(KindTraffic, ""); n != 0 {
+		t.Fatalf("traffic: null must switch it off: %d", n)
+	}
+}
+
+func TestSamplerTrafficSection(t *testing.T) {
+	h := fakeHost(t)
+	var calls []string
+	s := &Sampler{Host: h, Stat: fakeStat, Systemd: Systemd{Root: h.Root, Run: fakeSystemctl(map[string]string{}, &calls)}}
+	var periods []int64
+	s.Traffic = func(p int64) *accesslog.Traffic {
+		periods = append(periods, p)
+		return &accesslog.Traffic{PeriodSeconds: p, Sites: []accesslog.Site{{Domain: "site.example", Requests: 3}}}
+	}
+	s.TrafficLogs = func() []accesslog.LogInfo { return nil }
+	p, _ := ParsePlan([]byte(`{"sha256":"` + strings.Repeat("e", 64) + `","send_interval":300,
+		"defaults":{"system":60,"filesystem":null,"interface":null,"service":null,"traffic":300},"items":[]}`))
+	plan := p.Schedule()
+	if x := s.Sample(context.Background(), 1796502960, plan); x == nil || x.Traffic != nil {
+		t.Fatalf("traffic taken off its interval: %+v", x)
+	}
+	inv := s.Inventory()
+	if inv.AccessLogs == nil || len(*inv.AccessLogs) != 0 {
+		t.Fatal("inventory must say that no access log was found (an empty list, not a missing key)")
+	}
+	x := s.Sample(context.Background(), 1796502900, plan)
+	if x == nil || x.Traffic == nil || x.Traffic.Sites[0].Requests != 3 || len(periods) != 1 || periods[0] != 300 {
+		t.Fatalf("traffic sample %+v periods %v", x, periods)
+	}
+	s.Traffic = nil
+	s.Sample(context.Background(), 1796503200, plan)
+	if s.Inventory().AccessLogs != nil {
+		t.Fatal("inventory lists access logs while traffic is off")
 	}
 }
