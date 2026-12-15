@@ -202,6 +202,34 @@ install_binary() {
 	say "installed $BIN"
 }
 
+# can_exec DIR: true if a program written to DIR can be run (fails on noexec mounts).
+can_exec() {
+	printf '#!/bin/sh\nexit 0\n' >"$1/.exec-check" 2>/dev/null && chmod 0700 "$1/.exec-check" && "$1/.exec-check" 2>/dev/null
+}
+
+# make_work prints a new private temporary directory the downloaded binary can be run from. /tmp is often mounted
+# noexec (CageFS shared hosting, cPanel "secure /tmp"), so it falls back to the agent's own bin directory, then HOME.
+make_work() {
+	if d=$(mktemp -d 2>/dev/null || mktemp -d -t towerhound 2>/dev/null); then
+		if can_exec "$d"; then
+			echo "$d"
+			return 0
+		fi
+		rm -rf "$d"
+	fi
+	for base in "$(dirname "$BIN")" "${HOME:-}"; do
+		case "$base" in /*) ;; *) continue ;; esac
+		[ -d "$base" ] || mkdir -p "$base" 2>/dev/null || continue
+		d=$(mktemp -d "$base/.towerhound-install.XXXXXX" 2>/dev/null) || continue
+		if can_exec "$d"; then
+			echo "$d"
+			return 0
+		fi
+		rm -rf "$d"
+	done
+	return 1
+}
+
 enrolled() {
 	"$BIN" status --json </dev/null 2>/dev/null | grep -q '"enrolled": true'
 }
@@ -302,7 +330,7 @@ main() {
 	fi
 
 	plat=$(platform)
-	WORK=$(mktemp -d 2>/dev/null || mktemp -d -t towerhound)
+	WORK=$(make_work) || die "cannot create a temporary directory that can run programs (/tmp is mounted noexec and $(dirname "$BIN") is not writable); set TMPDIR to such a directory and run again"
 	trap 'rm -rf "$WORK"' EXIT
 	trap 'exit 1' INT TERM
 	has base64 || die "base64 is required"
