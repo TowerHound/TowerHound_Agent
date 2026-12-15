@@ -252,7 +252,7 @@ The agent samples the server's health and sends it to `POST /agent/v1/metrics` (
 | `filesystem` | Per mount point: total / used / available bytes, inodes total / used (null on btrfs) | `/proc/self/mountinfo` + `statfs` (5 s timeout). Disk file systems only (ext2/3/4, xfs, btrfs, zfs, f2fs, jfs, reiserfs); no tmpfs/overlay/squashfs/network file systems, nothing under `/proc`, `/sys`, `/dev`, `/run`, `/snap`, `/var/lib/docker`, `/var/lib/containers`, no second mount (bind mount) of a device |
 | `interface` | Per interface: rx/tx bytes, packets, errors, drops (deltas; null on the first reading or when a counter went backwards) | `/proc/net/dev`; interfaces backed by a device and bond interfaces, without bond members, loopback and container/bridge plumbing (`veth*`, `docker*`, `br-*`, `virbr*`, `cni*`, `flannel*`, `cali*`). If nothing qualifies (OpenVZ, LXC): everything except loopback and that plumbing |
 | `service` | Per systemd unit: `ActiveState`, `SubState` | Installed units from a built-in candidate list (web, database, PHP-FPM, mail, DNS, FTP, cron, firewall, control panel and the agent itself) plus the units the plan adds, listed every 10 minutes; states read with one `systemctl show` call. Without systemd the section is `null` |
-| `ports` | Listening sockets (protocol, bound address, port, process name if readable) and, per listening TCP port, the inbound connections: count per state, number of distinct sources, the top 5 source networks | `/proc/net/tcp`, `tcp6`, `udp`, `udp6`; process names from `/proc/<pid>/fd` → `/proc/<pid>/comm` (all processes as root, only the agent user's own without root; the walk stops when every listener is named or after 2 s, and names are cached per socket). Unconnected UDP sockets on ephemeral ports (`ip_local_port_range`) are client sockets and are not listed. At most 256 listeners (exposed ones first) and 256 ports with connections |
+| `ports` | Listening sockets (protocol, bound address, port, process name if readable) and, per listening TCP port, the inbound connections: count per state, number of distinct sources, the 5 remote addresses with the most connections | `/proc/net/tcp`, `tcp6`, `udp`, `udp6`; process names from `/proc/<pid>/fd` → `/proc/<pid>/comm` (all processes as root, only the agent user's own without root; the walk stops when every listener is named or after 2 s, and names are cached per socket). Unconnected UDP sockets on ephemeral ports (`ip_local_port_range`) are client sockets and are not listed. At most 256 listeners (exposed ones first) and 256 ports with connections |
 
 **Monitoring plan.** The API sends the plan in the heartbeat response (`metrics_plan`) whenever its sha256 differs
 from the agent's copy; the agent stores it in `metrics-plan.json` and sends its sha256 in every heartbeat. The plan
@@ -278,8 +278,8 @@ Local switches in `policy.toml` are described under [Command mode and `policy.to
 
 **Privacy.** Only counters, sizes and names are collected: no process list, command line, environment, user name or
 UID, file content, connection list, MAC address or device path. The ports section adds the server's own listening
-addresses and ports, the name of the listening process (no PID, command line or user), connection counts and source
-networks cut to /24 (IPv4) or /48 (IPv6) on the server; no single remote address or remote port leaves it. Set
+addresses and ports, the name of the listening process (no PID, command line or user), connection counts and, per
+listening port, the 5 remote addresses with the most connections (no remote ports, no full connection list). Set
 `ports = false` in `policy.toml` to switch the section off.
 
 ## Command execution
