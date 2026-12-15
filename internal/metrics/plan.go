@@ -16,7 +16,8 @@ const (
 	KindFilesystem = "filesystem"
 	KindInterface  = "interface"
 	KindService    = "service"
-	KindPorts      = "ports" // open ports and connections (§15); one switch, no targets
+	KindPorts      = "ports"   // open ports and connections (§15); one switch, no targets
+	KindTraffic    = "traffic" // site traffic from the access logs (§16); one switch, no targets
 )
 
 // AllowedIntervals are the sampling intervals a plan may use: all divide an hour and are multiples of the 15 s grid.
@@ -35,11 +36,12 @@ var kindLimits = map[string]struct{ Min, Default int }{
 	KindInterface:  {15, 60},
 	KindService:    {15, 60},
 	KindPorts:      {60, 300},
+	KindTraffic:    {60, 300},
 }
 
 // offUnlessListed are kinds an older API does not know: without their key in the plan defaults they are not sampled,
 // so the agent never sends a sample that API would reject (a ports-only sample, §15.1).
-var offUnlessListed = map[string]bool{KindPorts: true}
+var offUnlessListed = map[string]bool{KindPorts: true, KindTraffic: true}
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -145,7 +147,7 @@ func (p *Plan) Schedule() *Schedule {
 	}
 	for _, it := range p.Items {
 		m, ok := s.items[it.Kind]
-		if !ok || it.Target == "" || it.Kind == KindSystem || it.Kind == KindPorts {
+		if !ok || it.Target == "" || it.Kind == KindSystem || it.Kind == KindPorts || it.Kind == KindTraffic {
 			continue
 		}
 		switch {
@@ -162,9 +164,9 @@ func (p *Plan) Schedule() *Schedule {
 	return s
 }
 
-// Interval returns the sampling interval of an item (target "" for system and ports); 0 means the item is not sampled.
+// Interval returns the sampling interval of an item (target "" for system, ports and traffic); 0 means the item is not sampled.
 func (s *Schedule) Interval(kind, target string) int {
-	if kind == KindSystem || kind == KindPorts {
+	if kind == KindSystem || kind == KindPorts || kind == KindTraffic {
 		return s.defaults[kind]
 	}
 	if v, ok := s.items[kind][target]; ok {

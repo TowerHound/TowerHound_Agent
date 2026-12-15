@@ -236,6 +236,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
+| `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -282,6 +283,61 @@ addresses and ports, the name of the listening process (no PID, command line or 
 networks cut to /24 (IPv4) or /48 (IPv6) on the server; no single remote address or remote port leaves it. Set
 `ports = false` in `policy.toml` to switch the section off.
 
+## Site traffic
+
+When the plan lists the `traffic` kind (lower bound 60 s, default 300 s; switched on per server in the panel), the
+agent reads the web server access logs where they are and sends a per-site summary in the metrics batches
+(`samples[].traffic`, protocol §16). Raw log lines never leave the server.
+
+**Where the logs come from.** Plesk (`/var/www/vhosts/system/<site>/logs/`: nginx `proxy_access*_log` when nginx
+serves the site, otherwise Apache `access*_log`), cPanel (`domlogs`, ea-nginx `/var/log/nginx/domains/`), the nginx
+configuration (`nginx -T`: `log_format` and `access_log` per `server_name`) and the Apache configuration
+(`LogFormat`, `CustomLog` per `ServerName`, Debian and RHEL layouts). Without root only `~/access-logs/` (cPanel) is
+read. A site with an nginx log is read only from it: nginx in front of Apache writes every request to both. The
+format comes from the configuration; otherwise it is detected from the first lines (combined, common,
+vhost_combined). A log in another format is listed as `unsupported_format` in the inventory (`access_logs`), with the
+other states `ok`, `waiting` (no line yet) and `unreadable`. Logs are discovered again every 10 minutes.
+
+**Reading.** Logs are polled every 10 s. A log seen for the first time is read from its end: the past is not sent.
+The position (device, inode, offset) and the detected format are kept in `access-logs.json`, so a restart continues
+where it stopped. Rotation by rename is followed through the open file, then the new file is read from its start;
+copytruncate and Plesk's statistics run (which cut the live log) are detected by the file getting shorter. Lines
+longer than 16 KiB are skipped and counted. At most 8 MiB is read per poll over all logs (about 4000 lines a second);
+a log more than 256 MiB behind is skipped to its end and the gap is reported as `bytes_skipped`. Measured on one
+Haswell core: about 5.6 µs per line (parse, classify, attack rules, counting), so 1000 requests a second cost about
+0.6 % of a core; the read limit caps it at about 2.2 %. Memory is bounded per site (at most 512 tracked addresses,
+1024 paths, 256 referer hosts and 512 attacking addresses, 1 KiB for the distinct-address estimate).
+
+**What is sent per site and period.** Request, byte and query-string counts; per-minute requests, bytes and status
+codes; methods; the estimated number of distinct visitors; the 10 busiest visitor addresses (full address, with
+their 4xx/5xx, bytes and attack counts); the 20 most requested paths and the 10 paths with the most 404 and 5xx
+answers; the 10 most frequent User-Agent classes (`browser`, `search_bot`, `ai_bot`, `seo_bot`, `social_bot`,
+`monitor`, `scanner`, `scan_service`, `script`, `bot`, `empty`, `other`) with a family name (`Chrome`,
+`Googlebot`, `sqlmap`, …); the 10 most frequent external referer hosts; attack rule counts and up to 50 attacking
+addresses with their categories. Paths are masked before they are counted: UUIDs, long numbers, hex and random-looking
+tokens and e-mail addresses become `{id}`, `{token}` or `{email}`, and a path is cut at 256 bytes.
+
+**Attack rules.** The request target (URL-decoded up to three times) and the User-Agent are checked on the server
+for SQL injection (`sqli`), cross-site scripting (`xss`), path traversal (`traversal`), PHP stream wrappers and
+remote inclusion (`file_inclusion`), command and code injection including Log4Shell and Shellshock (`rce`), probes
+for secrets, backups, admin tools and vulnerable devices (`probe`), known web shell names (`webshell`), attack tools
+by their User-Agent (`scanner`) and login brute force (`brute_force`: 20 or more POSTs to a login endpoint such as
+`wp-login.php` or `xmlrpc.php` from one address in one period). Only the category and the rule id leave the server,
+never the payload. The rules see only what the log records: POST bodies and headers other than the User-Agent are
+not logged, so attacks there are not detected.
+
+**Visitor address behind a proxy.** If the connecting address is a Cloudflare edge (built-in list from
+cloudflare.com/ips) or a trusted proxy (`trusted_proxies` in `policy.toml`), the visitor address is taken from the
+logged `CF-Connecting-IP`, else from the right-most `X-Forwarded-For` address that is not a proxy. The header is
+believed only from those addresses; anyone can send it directly. When the log records neither header, requests
+through the proxy are counted without an address and the site is reported with `proxy: cloudflare` and
+`real_ip: missing`, so the panel can show how to log the real address (nginx `realip` / Apache `mod_remoteip`).
+Servers where nginx or Apache already rewrite the address log the visitor directly (`real_ip: direct`).
+
+**Privacy.** The query string, the raw User-Agent, the referer path and query, and the authenticated user name are
+read only to classify the request; they never leave the server. Set `sources = false` under `[traffic]` in
+`policy.toml` to send counts only, without any visitor address, or `enabled = false` to stop reading the logs.
+
 ## Command execution
 
 A command that passes every check (§6.2 steps 1–10) is recorded as `started` in `state.json` (fsync) before anything
@@ -318,6 +374,12 @@ enabled = true          # false: no server health metrics are collected or sent
 services = true         # false: no service states are read
 exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 ports = true            # false: no open ports or connection counts are read
+
+[traffic]
+enabled = true          # false: access logs are not read
+sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
+exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
+trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, all six actions, `sha256: null`; metrics as the panel's watch list says.
@@ -327,6 +389,9 @@ ports = true            # false: no open ports or connection counts are read
   not even batches spooled earlier (they expire after 24 hours). With `services = false` or a matching
   `exclude_services` pattern the units are left out of the samples and of the inventory, so the panel drops their
   stored states. With `ports = false` no ports section is sampled.
+- `[traffic]` works the same way for site traffic: `enabled = false` stops reading the access logs (the stored
+  positions are dropped, so switching it on again starts at the end of the logs), `sources = false` removes every
+  visitor address from the summary, `exclude_sites` skips sites, `trusted_proxies` names your own proxies.
 - File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor` and no health metrics,
   with the error reported in the heartbeat.
 
@@ -373,6 +438,7 @@ already had it enabled keeps it).
 | `internal/collector` | Collection, batch building (100 documents / 5 MiB / 64 MiB), spool, delivery, 413 splitting |
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder, executor (§6.2 step 11, §6.4 results) |
 | `internal/policy` | `policy.toml` |
+| `internal/accesslog` | Access log discovery, follower (rotation, truncation), nginx/Apache formats, per-site aggregation, attack rules, Cloudflare visitor address |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |
