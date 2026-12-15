@@ -234,10 +234,21 @@ enrolled() {
 	"$BIN" status --json </dev/null 2>/dev/null | grep -q '"enrolled": true'
 }
 
+# revoked: the server was removed from the panel; its identity no longer works and it must enroll again.
+revoked() {
+	"$BIN" status --json </dev/null 2>/dev/null | grep -q '"revoked":'
+}
+
+heartbeat_at() {
+	at=$("$BIN" status --json </dev/null 2>/dev/null | sed -n 's/.*"last_heartbeat_at": *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+	echo "${at:-0}"
+}
+
+# wait_for_heartbeat SINCE: waits for a heartbeat newer than SINCE (the value before the service was restarted).
 wait_for_heartbeat() {
 	i=0
 	while [ $i -lt 30 ]; do
-		if "$BIN" status --json </dev/null 2>/dev/null | grep -q '"last_heartbeat_at"'; then
+		if [ "$(heartbeat_at)" -gt "$1" ]; then
 			return 0
 		fi
 		sleep 2
@@ -366,11 +377,14 @@ main() {
 	sed -n '1s/^/  /p' "$WORK/scanner.out"
 
 	if [ -n "$TOKEN" ]; then
-		if enrolled && [ -z "$REINSTALL" ]; then
+		if enrolled && ! revoked && [ -z "$REINSTALL" ]; then
 			warn "this server is already enrolled; the token was not used (add --reinstall to enroll it again)"
 		else
 			set -- enroll --token "$TOKEN"
-			[ -z "$REINSTALL" ] || set -- "$@" --reinstall
+			# A server removed from the panel enrolls again with the new token without needing --reinstall.
+			if [ -n "$REINSTALL" ] || revoked; then
+				set -- "$@" --reinstall
+			fi
 			[ -z "$API_URL" ] || set -- "$@" --api-url "$API_URL"
 			[ -z "$PROXY" ] || set -- "$@" --proxy "$PROXY"
 			if ! "$BIN" "$@" </dev/null >"$WORK/enroll.out" 2>"$WORK/enroll.log"; then
@@ -384,6 +398,11 @@ main() {
 		say "installed, but not connected: run this command again with --token from the panel"
 		return
 	fi
+	if revoked; then
+		say "installed, but this server was removed from the panel: run this command again with a new --token from the panel"
+		return
+	fi
+	HB_BEFORE=$(heartbeat_at)
 
 	if [ -n "$USER_MODE" ]; then
 		if ! "$BIN" service restart </dev/null >"$WORK/restart.log" 2>&1; then
@@ -391,7 +410,7 @@ main() {
 			die "cannot start the agent (see ~/.towerhound/var/agent.log)"
 		fi
 		say "agent started (the crontab entry keeps it running); waiting for the first heartbeat"
-		if wait_for_heartbeat; then
+		if wait_for_heartbeat "$HB_BEFORE"; then
 			say "connected: this server now shows as online in the panel"
 		else
 			warn "no heartbeat yet; check: $BIN status, tail -n 50 ~/.towerhound/var/agent.log"
@@ -402,7 +421,7 @@ main() {
 	systemctl enable towerhound-agent.service </dev/null >/dev/null 2>&1 || die "cannot enable towerhound-agent.service"
 	systemctl restart towerhound-agent.service </dev/null || die "cannot start towerhound-agent.service (journalctl -u towerhound-agent)"
 	say "service started; waiting for the first heartbeat"
-	if wait_for_heartbeat; then
+	if wait_for_heartbeat "$HB_BEFORE"; then
 		say "connected: this server now shows as online in the panel"
 	else
 		warn "no heartbeat yet; check: towerhound-agent status, journalctl -u towerhound-agent -n 50"
