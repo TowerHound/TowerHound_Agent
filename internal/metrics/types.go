@@ -1,9 +1,11 @@
 // Package metrics collects server health metrics (CPU, load, memory/swap, disk + inodes, network traffic, uptime and
-// systemd unit states), samples them on a 15-second UTC grid according to the monitoring plan, spools the batches
-// and delivers them to POST /agent/v1/metrics (protocol §5.7, §14).
+// systemd unit states) and the open ports with their inbound connection counts, samples them on a 15-second UTC grid
+// according to the monitoring plan, spools the batches and delivers them to POST /agent/v1/metrics (protocol §5.7,
+// §14, §15).
 //
 // Only counters, sizes and names are collected (§14.6): no process list, command line, environment, user name,
-// file content, connection list, MAC address or device path.
+// file content, connection list, MAC address or device path. The ports section adds the host's own listening
+// addresses, the name of the listening process and source networks cut to /24 (IPv4) or /48 (IPv6) (§15.4).
 package metrics
 
 import "encoding/json"
@@ -18,6 +20,39 @@ type Sample struct {
 	Filesystems   []Filesystem   `json:"filesystems,omitempty"`
 	Network       []Interface    `json:"network,omitempty"`
 	Services      *ServiceStates `json:"services,omitempty"`
+	Ports         *Ports         `json:"ports,omitempty"`
+}
+
+// Ports is the ports section (protocol §15.2): listening sockets and the inbound TCP connections of each listening
+// port. Connections lists only ports that had a connection at this instant.
+type Ports struct {
+	Listeners   []Listener        `json:"listeners"`
+	Connections []PortConnections `json:"connections"`
+	Truncated   bool              `json:"truncated"`
+}
+
+// Listener is a listening socket. Address is the canonical local address (0.0.0.0 / :: = every interface).
+type Listener struct {
+	Protocol string  `json:"protocol"`
+	Address  string  `json:"address"`
+	Port     int     `json:"port"`
+	Process  *string `json:"process"`
+}
+
+// PortConnections summarises the inbound connections of one listening TCP port.
+type PortConnections struct {
+	Protocol   string         `json:"protocol"`
+	Port       int            `json:"port"`
+	Total      int            `json:"total"`
+	States     map[string]int `json:"states"`
+	Sources    int            `json:"sources"`
+	TopSources []SourceCount  `json:"top_sources"`
+}
+
+// SourceCount is a source network (IPv4 /24, IPv6 /48) and its connection count.
+type SourceCount struct {
+	Network     string `json:"network"`
+	Connections int    `json:"connections"`
 }
 
 // ServiceStates is the services section: a list, or JSON null when systemd is not available (state unknown).

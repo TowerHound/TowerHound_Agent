@@ -41,14 +41,14 @@ func (a *Agent) schedule() *metrics.Schedule {
 // setMetricsPolicy stores the local restriction (policy.toml [metrics]) and logs a change.
 func (a *Agent) setMetricsPolicy(m policy.Metrics) {
 	old := a.metricsPol.Swap(&m)
-	if old != nil && old.Enabled == m.Enabled && old.Services == m.Services && slices.Equal(old.ExcludeServices, m.ExcludeServices) {
+	if old != nil && old.Enabled == m.Enabled && old.Services == m.Services && old.Ports == m.Ports && slices.Equal(old.ExcludeServices, m.ExcludeServices) {
 		return
 	}
 	switch {
 	case !m.Enabled:
 		a.Log.Info("server health metrics are switched off in policy.toml; nothing is sampled or sent")
-	case old != nil || !m.Services || len(m.ExcludeServices) > 0:
-		a.Log.Info("server health metrics local restriction", "services", m.Services, "exclude_services", m.ExcludeServices)
+	case old != nil || !m.Services || !m.Ports || len(m.ExcludeServices) > 0:
+		a.Log.Info("server health metrics local restriction", "services", m.Services, "exclude_services", m.ExcludeServices, "ports", m.Ports)
 	}
 }
 
@@ -57,7 +57,7 @@ func (a *Agent) metricsPolicy() policy.Metrics {
 	if m := a.metricsPol.Load(); m != nil {
 		return *m
 	}
-	return policy.Metrics{Enabled: true, Services: true}
+	return policy.Metrics{Enabled: true, Services: true, Ports: true}
 }
 
 // metricsInfo is the heartbeat metrics block.
@@ -134,7 +134,7 @@ func (a *Agent) metricsSampleLoop(ctx context.Context) {
 			buf = nil // switched off locally: what was not yet spooled is not sent either
 			continue
 		}
-		sampler.NoServices, sampler.ExcludeServices = !local.Services, local.ExcludeServices
+		sampler.NoServices, sampler.ExcludeServices, sampler.NoPorts = !local.Services, local.ExcludeServices, !local.Ports
 		plan := a.schedule()
 		if plan.SHA256 != planSHA {
 			planSHA = plan.SHA256

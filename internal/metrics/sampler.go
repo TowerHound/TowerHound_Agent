@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"net/netip"
 	"path"
 	"sort"
 	"strings"
@@ -27,6 +28,10 @@ type Sampler struct {
 	// between Sample calls.
 	NoServices      bool
 	ExcludeServices []string
+	// NoPorts is the local switch policy.toml [metrics] ports = false: no ports section, whatever the plan says.
+	NoPorts bool
+	// ProcessBudget bounds the process name lookup of listening sockets; 0 = ProcessScanBudget.
+	ProcessBudget time.Duration
 
 	prevCPU   *cpuReading
 	prevNet   map[string]netReading
@@ -35,6 +40,7 @@ type Sampler struct {
 	unitsExcl string // exclusion key the unit list was built for
 	unitIDs   []string
 	inventory Inventory
+	procNames map[uint64]string // socket inode → process name ("" = not readable), kept while the socket lives
 }
 
 // UnknownState is the active_state reported for a unit the plan adds but systemd does not know (LoadState=not-found):
@@ -169,6 +175,12 @@ func (s *Sampler) Sample(ctx context.Context, t int64, plan *Schedule) *Sample {
 		out.Services = svc
 	}
 
+	// ports
+	if !s.NoPorts && plan.Due(KindPorts, "", t) {
+		out.Ports = s.ports()
+		has = true
+	}
+
 	// services: null alone says nothing new; it rides along with the other sections.
 	if !has && len(out.Filesystems) == 0 && len(out.Network) == 0 && (out.Services == nil || out.Services.Units == nil) {
 		return nil
@@ -209,6 +221,57 @@ func (s *Sampler) system(t int64, mono time.Time) (*CPU, *Memory, *int64, bool) 
 		up = &v
 	}
 	return cpu, &mem, up, true
+}
+
+// ports reads the socket tables and names the listening processes. Names are cached per socket inode, so the
+// /proc/<pid>/fd walk only runs when a listener appeared since the last reading. An inode a complete walk did not find
+// (another user's process, without root) is remembered as unreadable and not looked up again while it lives.
+func (s *Sampler) ports() *Ports {
+	lo, hi := s.Host.EphemeralRange()
+	p, inodes := BuildPorts(s.Host.Sockets(), lo, hi)
+	live := map[uint64]bool{}
+	wanted := map[uint64]bool{}
+	for _, list := range inodes {
+		for _, ino := range list {
+			live[ino] = true
+			if _, ok := s.procNames[ino]; !ok {
+				wanted[ino] = true
+			}
+		}
+	}
+	if s.procNames == nil {
+		s.procNames = map[uint64]string{}
+	}
+	for ino := range s.procNames {
+		if !live[ino] {
+			delete(s.procNames, ino)
+		}
+	}
+	if len(wanted) > 0 {
+		budget := s.ProcessBudget
+		if budget <= 0 {
+			budget = ProcessScanBudget
+		}
+		found, complete := s.Host.ProcessNames(wanted, budget)
+		for ino := range wanted {
+			if name, ok := found[ino]; ok {
+				s.procNames[ino] = name
+			} else if complete {
+				s.procNames[ino] = ""
+			}
+		}
+	}
+	for i := range p.Listeners {
+		l := &p.Listeners[i]
+		addr, _ := netip.ParseAddr(l.Address)
+		for _, ino := range inodes[listenerKey{l.Protocol, addr, uint16(l.Port)}] {
+			if name := s.procNames[ino]; name != "" {
+				l.Process = &name
+				break
+			}
+		}
+	}
+	return p
 }
 
 // services refreshes the unit list when needed and reads the states of the units that are due. It returns
