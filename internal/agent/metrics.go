@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 )
 
 // ---- server health metrics (protocol §5.7, §14) ----
@@ -34,6 +36,28 @@ func (a *Agent) schedule() *metrics.Schedule {
 		return s
 	}
 	return metrics.DefaultSchedule()
+}
+
+// setMetricsPolicy stores the local restriction (policy.toml [metrics]) and logs a change.
+func (a *Agent) setMetricsPolicy(m policy.Metrics) {
+	old := a.metricsPol.Swap(&m)
+	if old != nil && old.Enabled == m.Enabled && old.Services == m.Services && slices.Equal(old.ExcludeServices, m.ExcludeServices) {
+		return
+	}
+	switch {
+	case !m.Enabled:
+		a.Log.Info("server health metrics are switched off in policy.toml; nothing is sampled or sent")
+	case old != nil || !m.Services || len(m.ExcludeServices) > 0:
+		a.Log.Info("server health metrics local restriction", "services", m.Services, "exclude_services", m.ExcludeServices)
+	}
+}
+
+// metricsPolicy returns the local restriction; without one everything the plan asks for is sampled.
+func (a *Agent) metricsPolicy() policy.Metrics {
+	if m := a.metricsPol.Load(); m != nil {
+		return *m
+	}
+	return policy.Metrics{Enabled: true, Services: true}
 }
 
 // metricsInfo is the heartbeat metrics block.
@@ -105,6 +129,12 @@ func (a *Agent) metricsSampleLoop(ctx context.Context) {
 			continue
 		}
 		last = t
+		local := a.metricsPolicy()
+		if !local.Enabled {
+			buf = nil // switched off locally: what was not yet spooled is not sent either
+			continue
+		}
+		sampler.NoServices, sampler.ExcludeServices = !local.Services, local.ExcludeServices
 		plan := a.schedule()
 		if plan.SHA256 != planSHA {
 			planSHA = plan.SHA256
@@ -135,6 +165,13 @@ func (a *Agent) metricsSendLoop(ctx context.Context) {
 			if n := a.mspool.Enforce(a.Client.Now()); n > 0 {
 				a.Log.Warn("metrics spool limit reached (24 hours / 10 MiB); oldest batches dropped", "batches", n)
 			}
+		}
+		if !a.metricsPolicy().Enabled {
+			// Switched off locally: nothing leaves the server; spooled batches expire under the 24-hour limit.
+			if !sleep(ctx, time.Minute, nil) {
+				return
+			}
+			continue
 		}
 		_, err := a.mspool.Flush(ctx, a.Client, a.Client.Now)
 		var wake <-chan struct{} = a.wakeMetrics

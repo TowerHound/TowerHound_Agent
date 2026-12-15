@@ -46,6 +46,9 @@ func TestInvalidFilesFallBackToMonitor(t *testing.T) {
 	if missing.Mode != ModeManaged || missing.Err != "" || missing.SHA256 != nil || !slices.Equal(missing.Allow, Actions) || missing.Local() {
 		t.Fatalf("missing file: %+v", missing)
 	}
+	if m := missing.Metrics; !m.Enabled || !m.Services || len(m.ExcludeServices) != 0 {
+		t.Fatalf("missing file must not restrict metrics: %+v", m)
+	}
 	for name, body := range map[string]string{
 		"broken toml":    `mode = `,
 		"unknown mode":   `mode = "yolo"`,
@@ -56,12 +59,49 @@ run_shell = true`,
 		"root /home/":   `extra_scan_roots = ["/home/"]`,
 		"root relative": `extra_scan_roots = ["srv/"]`,
 		"root ..":       `extra_scan_roots = ["/srv/../etc/"]`,
+		"metrics key": `[metrics]
+disabled = true`,
+		"metrics type": `[metrics]
+enabled = "no"`,
+		"metrics pattern": `[metrics]
+exclude_services = ["php[-fpm.service"]`,
+		"metrics path": `[metrics]
+exclude_services = ["/etc/systemd/system/x.service"]`,
 	} {
 		p := filepath.Join(dir, "p.toml")
 		os.WriteFile(p, []byte(body), 0o644)
 		got := Load(p)
-		if got.Mode != ModeMonitor || got.Err == "" || got.SHA256 == nil || got.Permits(Quarantine) {
+		if got.Mode != ModeMonitor || got.Err == "" || got.SHA256 == nil || got.Permits(Quarantine) || got.Metrics.Enabled || got.Metrics.Services {
 			t.Errorf("%s: did not fall back to the safe default: %+v", name, got)
 		}
+	}
+}
+
+func TestMetricsSection(t *testing.T) {
+	p, err := Parse([]byte(ExampleFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := p.Metrics; !m.Enabled || !m.Services || len(m.ExcludeServices) != 0 {
+		t.Fatalf("example file must not restrict metrics: %+v", m)
+	}
+	// Without a [metrics] table nothing is restricted; a partial table keeps the other defaults.
+	p, _ = Parse([]byte(`mode = "managed"`))
+	if !p.Metrics.Enabled || !p.Metrics.Services {
+		t.Fatalf("%+v", p.Metrics)
+	}
+	p, err = Parse([]byte(`[metrics]
+services = false
+exclude_services = ["custom-app.service", "plesk-php*-fpm.service"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := p.Metrics; !m.Enabled || m.Services || !slices.Equal(m.ExcludeServices, []string{"custom-app.service", "plesk-php*-fpm.service"}) {
+		t.Fatalf("%+v", m)
+	}
+	p, _ = Parse([]byte(`[metrics]
+enabled = false`))
+	if p.Metrics.Enabled || !p.Metrics.Services {
+		t.Fatalf("%+v", p.Metrics)
 	}
 }

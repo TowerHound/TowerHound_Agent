@@ -4,7 +4,9 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"path"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -20,13 +22,32 @@ type Sampler struct {
 	Log     *slog.Logger
 	// Mono returns a monotonic reading; replaceable in tests. Nil = time.Now (monotonic clock).
 	Mono func() time.Time
+	// NoServices and ExcludeServices are the local restriction (policy.toml [metrics]): no service states at all,
+	// or none for the units matching a path.Match pattern, whatever the plan says. The caller may change them
+	// between Sample calls.
+	NoServices      bool
+	ExcludeServices []string
 
 	prevCPU   *cpuReading
 	prevNet   map[string]netReading
 	unitsAt   time.Time
 	unitsPlan string // plan sha the unit list was built for
+	unitsExcl string // exclusion key the unit list was built for
 	unitIDs   []string
 	inventory Inventory
+}
+
+// UnknownState is the active_state reported for a unit the plan adds but systemd does not know (LoadState=not-found):
+// its state is unknown, not inactive.
+const UnknownState = "unknown"
+
+func (s *Sampler) excluded(unit string) bool {
+	for _, p := range s.ExcludeServices {
+		if ok, _ := path.Match(p, unit); ok {
+			return true
+		}
+	}
+	return false
 }
 
 type cpuReading struct {
@@ -194,6 +215,11 @@ func (s *Sampler) system(t int64, mono time.Time) (*CPU, *Memory, *int64, bool) 
 // ServiceStates{nil} (JSON null) when systemd is not available and a service would have been due, and nil when no
 // unit is due.
 func (s *Sampler) services(ctx context.Context, t int64, plan *Schedule, mono time.Time) *ServiceStates {
+	if s.NoServices {
+		// Switched off locally: an empty (not null) inventory, so the API removes the stored unit states.
+		s.inventory.Services, s.unitIDs, s.unitsAt = []string{}, nil, time.Time{}
+		return nil
+	}
 	if !s.Systemd.Available() {
 		s.inventory.Services = nil
 		s.unitIDs = nil
@@ -202,7 +228,7 @@ func (s *Sampler) services(ctx context.Context, t int64, plan *Schedule, mono ti
 		}
 		return nil
 	}
-	if s.unitsAt.IsZero() || mono.Sub(s.unitsAt) >= DiscoverEvery || s.unitsPlan != plan.SHA256 {
+	if s.unitsAt.IsZero() || mono.Sub(s.unitsAt) >= DiscoverEvery || s.unitsPlan != plan.SHA256 || s.unitsExcl != s.exclusionKey() {
 		s.refreshUnits(ctx, plan, mono)
 	}
 	var due []string
@@ -230,6 +256,10 @@ func (s *Sampler) services(ctx context.Context, t int64, plan *Schedule, mono ti
 		if stateRe.MatchString(st.SubState) {
 			sv.SubState = st.SubState
 		}
+		if st.LoadState == "not-found" {
+			// A unit added on the watch list that is not installed here: not an error, and not "inactive" either.
+			sv.ActiveState, sv.SubState = UnknownState, "not-found"
+		}
 		list = append(list, sv)
 	}
 	if len(list) == 0 {
@@ -241,22 +271,28 @@ func (s *Sampler) services(ctx context.Context, t int64, plan *Schedule, mono ti
 // refreshUnits builds the watched unit list: installed candidates (LoadState=loaded) plus the units the plan adds,
 // named by their canonical Id (aliases such as sshd.service → ssh.service collapse into one unit).
 func (s *Sampler) refreshUnits(ctx context.Context, plan *Schedule, mono time.Time) {
+	excl := s.exclusionKey()
 	found, err := s.Systemd.Discover(ctx)
 	if err != nil {
 		if s.Log != nil {
 			s.Log.Warn("cannot list service units", "err", err)
 		}
-		if !s.unitsAt.IsZero() && s.unitsPlan == plan.SHA256 {
+		if !s.unitsAt.IsZero() && s.unitsPlan == plan.SHA256 && s.unitsExcl == excl {
 			s.unitsAt = mono // keep the previous list; try again after DiscoverEvery
 			return
 		}
 	}
 	added := plan.AddedServices()
 	sort.Strings(added)
-	want := append([]string{}, found...)
+	want := make([]string, 0, len(found)+len(added))
+	for _, u := range found {
+		if !s.excluded(u) {
+			want = append(want, u)
+		}
+	}
 	isAdded := map[string]bool{}
 	for _, u := range added {
-		if ValidUnit(u) {
+		if ValidUnit(u) && !s.excluded(u) {
 			isAdded[u] = true
 			want = append(want, u)
 		}
@@ -276,7 +312,7 @@ func (s *Sampler) refreshUnits(ctx context.Context, plan *Schedule, mono time.Ti
 		if !ValidUnit(id) {
 			id = want[i]
 		}
-		if seen[id] || (st.LoadState != "loaded" && !isAdded[want[i]]) {
+		if seen[id] || (st.LoadState != "loaded" && !isAdded[want[i]]) || s.excluded(id) {
 			continue
 		}
 		seen[id] = true
@@ -290,5 +326,8 @@ func (s *Sampler) refreshUnits(ctx context.Context, plan *Schedule, mono time.Ti
 	sort.Strings(ids)
 	s.unitIDs = ids
 	s.inventory.Services = append([]string{}, ids...)
-	s.unitsAt, s.unitsPlan = mono, plan.SHA256
+	s.unitsAt, s.unitsPlan, s.unitsExcl = mono, plan.SHA256, excl
 }
+
+// exclusionKey identifies the current local exclusion so a change rebuilds the unit list at once.
+func (s *Sampler) exclusionKey() string { return strings.Join(s.ExcludeServices, "\n") }

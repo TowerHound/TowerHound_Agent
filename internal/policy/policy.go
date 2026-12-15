@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -55,6 +56,12 @@ allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
 extra_scan_roots = []
+
+# Server health metrics. The panel's watch list chooses what is sampled; these switches can only turn things off.
+[metrics]
+enabled = true          # false: no health metrics are collected or sent
+services = true         # false: no service states are read
+exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 `
 
 // Policy is the evaluated policy.
@@ -62,14 +69,38 @@ type Policy struct {
 	Mode           string
 	Allow          []string // effective permissions, in agent protocol order
 	ExtraScanRoots []string
+	Metrics        Metrics
 	SHA256         *string // nil if there is no file
-	Err            string  // read/parse error; Mode is then monitor (fail safe)
+	Err            string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+}
+
+// Metrics is the local restriction on server health metrics. The monitoring plan from the API decides what is
+// sampled and how often; this can only switch collection off.
+type Metrics struct {
+	Enabled         bool     `json:"enabled"`          // false: nothing is sampled or sent
+	Services        bool     `json:"services"`         // false: no service states are read (the inventory lists no units)
+	ExcludeServices []string `json:"exclude_services"` // path.Match patterns on full unit names; never read
+}
+
+// MaxExcludeServices bounds exclude_services.
+const MaxExcludeServices = 64
+
+// noMetricsRestriction is the metrics block without a local restriction.
+func noMetricsRestriction() Metrics {
+	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}}
 }
 
 type file struct {
-	Mode           string    `toml:"mode"`
-	Allow          *[]string `toml:"allow"`
-	ExtraScanRoots []string  `toml:"extra_scan_roots"`
+	Mode           string       `toml:"mode"`
+	Allow          *[]string    `toml:"allow"`
+	ExtraScanRoots []string     `toml:"extra_scan_roots"`
+	Metrics        *metricsFile `toml:"metrics"`
+}
+
+type metricsFile struct {
+	Enabled         *bool    `toml:"enabled"`
+	Services        *bool    `toml:"services"`
+	ExcludeServices []string `toml:"exclude_services"`
 }
 
 // Load reads the file and never returns an error. Without a file there is no local restriction (managed, all six
@@ -78,7 +109,7 @@ type file struct {
 func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}}
+		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction()}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -96,8 +127,13 @@ func Load(path string) Policy {
 // Local reports whether a restriction comes from a local file (for status output).
 func (p Policy) Local() bool { return p.SHA256 != nil || p.Err != "" }
 
+// fallback is the most restrictive policy: monitor mode and no health metrics, since the file may have been meant
+// to switch them off.
 func fallback(sha *string, msg string) Policy {
-	return Policy{Mode: ModeMonitor, Allow: effective(ModeMonitor, Actions), ExtraScanRoots: []string{}, SHA256: sha, Err: msg}
+	return Policy{
+		Mode: ModeMonitor, Allow: effective(ModeMonitor, Actions), ExtraScanRoots: []string{},
+		Metrics: Metrics{ExcludeServices: []string{}}, SHA256: sha, Err: msg,
+	}
 }
 
 // Parse validates the content strictly: an unknown key, an unknown action or an invalid root is an error.
@@ -133,7 +169,51 @@ func Parse(b []byte) (Policy, error) {
 		}
 		roots = append(roots, r)
 	}
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots}, nil
+	m, err := parseMetrics(f.Metrics)
+	if err != nil {
+		return Policy{}, err
+	}
+	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m}, nil
+}
+
+func parseMetrics(f *metricsFile) (Metrics, error) {
+	m := noMetricsRestriction()
+	if f == nil {
+		return m, nil
+	}
+	if f.Enabled != nil {
+		m.Enabled = *f.Enabled
+	}
+	if f.Services != nil {
+		m.Services = *f.Services
+	}
+	if len(f.ExcludeServices) > MaxExcludeServices {
+		return Metrics{}, fmt.Errorf("policy.toml metrics.exclude_services: at most %d entries", MaxExcludeServices)
+	}
+	for _, p := range f.ExcludeServices {
+		if err := ValidateServicePattern(p); err != nil {
+			return Metrics{}, err
+		}
+		m.ExcludeServices = append(m.ExcludeServices, p)
+	}
+	return m, nil
+}
+
+// ValidateServicePattern checks an exclude_services entry: a unit name or a path.Match pattern.
+func ValidateServicePattern(p string) error {
+	bad := func(why string) error { return fmt.Errorf("policy.toml metrics.exclude_services %q: %s", p, why) }
+	switch {
+	case p == "" || len(p) > 255:
+		return bad("must be 1-255 bytes")
+	case strings.ContainsAny(p, "/ "):
+		return bad("must be a unit name, without / or spaces")
+	case strings.ContainsFunc(p, func(c rune) bool { return c < 0x20 || c == 0x7f }):
+		return bad("must not contain control characters")
+	}
+	if _, err := path.Match(p, ""); err != nil {
+		return bad("invalid pattern")
+	}
+	return nil
 }
 
 func effective(mode string, allow []string) []string {

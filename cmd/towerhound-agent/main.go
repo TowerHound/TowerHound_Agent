@@ -293,6 +293,14 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	if si.MetricsPlanSHA256 != "" {
 		plan = "plan " + si.MetricsPlanSHA256[:12]
 	}
+	switch ml := si.MetricsLocal; {
+	case !ml.Enabled:
+		plan = "switched off in policy.toml"
+	case !ml.Services:
+		plan += ", services switched off in policy.toml"
+	case len(ml.ExcludeServices) > 0:
+		plan += ", services excluded in policy.toml [" + strings.Join(ml.ExcludeServices, ", ") + "]"
+	}
 	fmt.Fprintf(stdout, "  Metrics:      %s, %d batches pending (%d bytes)\n", plan, si.MetricsPending, si.MetricsPendingSize)
 	return 0
 }

@@ -177,9 +177,10 @@ type StatusInfo struct {
 	ReportsSent      int            `json:"reports_sent"`
 	Spool            api.SpoolInfo  `json:"spool"`
 	// Server health metrics: the monitoring plan in use (empty = built-in defaults) and the batches awaiting delivery.
-	MetricsPlanSHA256  string `json:"metrics_plan_sha256,omitempty"`
-	MetricsPending     int    `json:"metrics_pending_batches"`
-	MetricsPendingSize int64  `json:"metrics_pending_bytes"`
+	MetricsPlanSHA256  string         `json:"metrics_plan_sha256,omitempty"`
+	MetricsLocal       policy.Metrics `json:"metrics_policy"`
+	MetricsPending     int            `json:"metrics_pending_batches"`
+	MetricsPendingSize int64          `json:"metrics_pending_bytes"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
 	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
@@ -196,7 +197,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 		ServerName: cfg.ServerName, Organization: cfg.OrganizationName,
 		ScannerAvailable: m.Available(), ScannerVersion: readScannerMeta(paths).Version}
 	pol := policy.Load(paths.PolicyFile())
-	si.Policy, si.LocalPolicy = pol.Info(), pol.Local()
+	si.Policy, si.LocalPolicy, si.MetricsLocal = pol.Info(), pol.Local(), pol.Metrics
 	if k, err := identity.Load(paths.KeyFile()); err == nil {
 		si.KeyFingerprint = k.Fingerprint()
 	} else if !errors.Is(err, os.ErrNotExist) {
