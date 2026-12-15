@@ -252,12 +252,15 @@ The agent samples the server's health and sends it to `POST /agent/v1/metrics` (
 | `filesystem` | Per mount point: total / used / available bytes, inodes total / used (null on btrfs) | `/proc/self/mountinfo` + `statfs` (5 s timeout). Disk file systems only (ext2/3/4, xfs, btrfs, zfs, f2fs, jfs, reiserfs); no tmpfs/overlay/squashfs/network file systems, nothing under `/proc`, `/sys`, `/dev`, `/run`, `/snap`, `/var/lib/docker`, `/var/lib/containers`, no second mount (bind mount) of a device |
 | `interface` | Per interface: rx/tx bytes, packets, errors, drops (deltas; null on the first reading or when a counter went backwards) | `/proc/net/dev`; interfaces backed by a device and bond interfaces, without bond members, loopback and container/bridge plumbing (`veth*`, `docker*`, `br-*`, `virbr*`, `cni*`, `flannel*`, `cali*`). If nothing qualifies (OpenVZ, LXC): everything except loopback and that plumbing |
 | `service` | Per systemd unit: `ActiveState`, `SubState` | Installed units from a built-in candidate list (web, database, PHP-FPM, mail, DNS, FTP, cron, firewall, control panel and the agent itself) plus the units the plan adds, listed every 10 minutes; states read with one `systemctl show` call. Without systemd the section is `null` |
+| `ports` | Listening sockets (protocol, bound address, port, process name if readable) and, per listening TCP port, the inbound connections: count per state, number of distinct sources, the top 5 source networks | `/proc/net/tcp`, `tcp6`, `udp`, `udp6`; process names from `/proc/<pid>/fd` → `/proc/<pid>/comm` (all processes as root, only the agent user's own without root; the walk stops when every listener is named or after 2 s, and names are cached per socket). Unconnected UDP sockets on ephemeral ports (`ip_local_port_range`) are client sockets and are not listed. At most 256 listeners (exposed ones first) and 256 ports with connections |
 
 **Monitoring plan.** The API sends the plan in the heartbeat response (`metrics_plan`) whenever its sha256 differs
 from the agent's copy; the agent stores it in `metrics-plan.json` and sends its sha256 in every heartbeat. The plan
 sets an interval per kind and per item (15, 30, 60, 120, 300, 600, 900, 1800 or 3600 s; lower bound 60 s for
 filesystems, 15 s for the rest) or switches an item off. Values outside the list are rounded up to the next allowed
-one. Without a plan: system 60 s, filesystem 300 s, interface 60 s, service 60 s, a batch every 300 s.
+one. Without a plan: system 60 s, filesystem 300 s, interface 60 s, service 60 s, a batch every 300 s. Ports
+(lower bound 60 s, default 300 s) are sampled only when the plan lists the `ports` kind, so an API that does not know
+the section never receives it.
 
 **Timing.** The sampler wakes on a 15-second UTC grid; an item with interval `n` is read when `observed_at % n == 0`,
 so items with different intervals share a sample. A new plan applies from the next grid instant; samples taken
@@ -274,7 +277,10 @@ only what is mounted, so the panel shows no data for it. Without systemd the ser
 Local switches in `policy.toml` are described under [Command mode and `policy.toml`](#command-mode-and-policytoml).
 
 **Privacy.** Only counters, sizes and names are collected: no process list, command line, environment, user name or
-UID, file content, connection list, MAC address or device path.
+UID, file content, connection list, MAC address or device path. The ports section adds the server's own listening
+addresses and ports, the name of the listening process (no PID, command line or user), connection counts and source
+networks cut to /24 (IPv4) or /48 (IPv6) on the server; no single remote address or remote port leaves it. Set
+`ports = false` in `policy.toml` to switch the section off.
 
 ## Command execution
 
@@ -311,6 +317,7 @@ extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 enabled = true          # false: no server health metrics are collected or sent
 services = true         # false: no service states are read
 exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
+ports = true            # false: no open ports or connection counts are read
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, all six actions, `sha256: null`; metrics as the panel's watch list says.
@@ -319,7 +326,7 @@ exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-
   agent reads it at every heartbeat (within a minute). With `enabled = false` nothing is sampled and nothing is sent,
   not even batches spooled earlier (they expire after 24 hours). With `services = false` or a matching
   `exclude_services` pattern the units are left out of the samples and of the inventory, so the panel drops their
-  stored states.
+  stored states. With `ports = false` no ports section is sampled.
 - File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor` and no health metrics,
   with the error reported in the heartbeat.
 
@@ -373,7 +380,7 @@ already had it enabled keeps it).
 | `cmd/towerhound-release`, `scripts/release/` | Release tooling: manifest, seal, verify; key generation, build and OpenSSL signing |
 | `scripts/install.sh`, `test/install/` | Installer; systemd container test (install, update, rollback, uninstall) |
 | `internal/hostinfo` | Server inventory, control panel type, scan roots |
-| `internal/metrics` | Server health metrics: `/proc`/`statfs`/`systemctl` readers, monitoring plan, grid sampler, metrics spool and delivery |
+| `internal/metrics` | Server health metrics: `/proc`/`statfs`/`systemctl` readers, open ports (`/proc/net`), monitoring plan, grid sampler, metrics spool and delivery |
 | `internal/state`, `internal/spool`, `internal/config` | Local state and files |
 | `internal/agent` | `run` loops, enroll/status/uninstall; end-to-end test |
 | `internal/mockapi`, `cmd/towerhound-mockapi` | Development only: mock API |

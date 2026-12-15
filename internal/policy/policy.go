@@ -61,6 +61,7 @@ extra_scan_roots = []
 [metrics]
 enabled = true          # false: no health metrics are collected or sent
 services = true         # false: no service states are read
+ports = true            # false: no open ports or connection counts are read
 exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 `
 
@@ -80,6 +81,7 @@ type Metrics struct {
 	Enabled         bool     `json:"enabled"`          // false: nothing is sampled or sent
 	Services        bool     `json:"services"`         // false: no service states are read (the inventory lists no units)
 	ExcludeServices []string `json:"exclude_services"` // path.Match patterns on full unit names; never read
+	Ports           bool     `json:"ports"`            // false: no open ports or connection counts are read
 }
 
 // MaxExcludeServices bounds exclude_services.
@@ -87,7 +89,7 @@ const MaxExcludeServices = 64
 
 // noMetricsRestriction is the metrics block without a local restriction.
 func noMetricsRestriction() Metrics {
-	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}}
+	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}, Ports: true}
 }
 
 type file struct {
@@ -100,6 +102,7 @@ type file struct {
 type metricsFile struct {
 	Enabled         *bool    `toml:"enabled"`
 	Services        *bool    `toml:"services"`
+	Ports           *bool    `toml:"ports"`
 	ExcludeServices []string `toml:"exclude_services"`
 }
 
@@ -186,6 +189,9 @@ func parseMetrics(f *metricsFile) (Metrics, error) {
 	}
 	if f.Services != nil {
 		m.Services = *f.Services
+	}
+	if f.Ports != nil {
+		m.Ports = *f.Ports
 	}
 	if len(f.ExcludeServices) > MaxExcludeServices {
 		return Metrics{}, fmt.Errorf("policy.toml metrics.exclude_services: at most %d entries", MaxExcludeServices)

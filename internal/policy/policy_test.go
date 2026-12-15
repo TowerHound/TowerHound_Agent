@@ -46,7 +46,7 @@ func TestInvalidFilesFallBackToMonitor(t *testing.T) {
 	if missing.Mode != ModeManaged || missing.Err != "" || missing.SHA256 != nil || !slices.Equal(missing.Allow, Actions) || missing.Local() {
 		t.Fatalf("missing file: %+v", missing)
 	}
-	if m := missing.Metrics; !m.Enabled || !m.Services || len(m.ExcludeServices) != 0 {
+	if m := missing.Metrics; !m.Enabled || !m.Services || !m.Ports || len(m.ExcludeServices) != 0 {
 		t.Fatalf("missing file must not restrict metrics: %+v", m)
 	}
 	for name, body := range map[string]string{
@@ -63,6 +63,8 @@ run_shell = true`,
 disabled = true`,
 		"metrics type": `[metrics]
 enabled = "no"`,
+		"metrics ports type": `[metrics]
+ports = 0`,
 		"metrics pattern": `[metrics]
 exclude_services = ["php[-fpm.service"]`,
 		"metrics path": `[metrics]
@@ -71,7 +73,7 @@ exclude_services = ["/etc/systemd/system/x.service"]`,
 		p := filepath.Join(dir, "p.toml")
 		os.WriteFile(p, []byte(body), 0o644)
 		got := Load(p)
-		if got.Mode != ModeMonitor || got.Err == "" || got.SHA256 == nil || got.Permits(Quarantine) || got.Metrics.Enabled || got.Metrics.Services {
+		if got.Mode != ModeMonitor || got.Err == "" || got.SHA256 == nil || got.Permits(Quarantine) || got.Metrics.Enabled || got.Metrics.Services || got.Metrics.Ports {
 			t.Errorf("%s: did not fall back to the safe default: %+v", name, got)
 		}
 	}
@@ -82,7 +84,7 @@ func TestMetricsSection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := p.Metrics; !m.Enabled || !m.Services || len(m.ExcludeServices) != 0 {
+	if m := p.Metrics; !m.Enabled || !m.Services || !m.Ports || len(m.ExcludeServices) != 0 {
 		t.Fatalf("example file must not restrict metrics: %+v", m)
 	}
 	// Without a [metrics] table nothing is restricted; a partial table keeps the other defaults.
@@ -103,5 +105,10 @@ exclude_services = ["custom-app.service", "plesk-php*-fpm.service"]`))
 enabled = false`))
 	if p.Metrics.Enabled || !p.Metrics.Services {
 		t.Fatalf("%+v", p.Metrics)
+	}
+	p, err = Parse([]byte(`[metrics]
+ports = false`))
+	if err != nil || !p.Metrics.Enabled || !p.Metrics.Services || p.Metrics.Ports {
+		t.Fatalf("ports switch: %+v %v", p.Metrics, err)
 	}
 }
