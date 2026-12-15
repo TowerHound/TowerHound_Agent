@@ -67,6 +67,8 @@ func TestDiscoverCPanel(t *testing.T) {
 	writeFile(t, filepath.Join(dl, "shop.example-ssl_log"), "", time.Time{})
 	writeFile(t, filepath.Join(dl, "shop.example-bytes_log"), "", time.Time{})
 	writeFile(t, filepath.Join(dl, "ftpxferlog"), "", time.Time{})
+	writeFile(t, filepath.Join(dl, "shop.example-ssl_log.1"), "", time.Time{}) // rotated by rename
+	writeFile(t, filepath.Join(dl, "shop.example.20261215"), "", time.Time{})
 	writeFile(t, filepath.Join(dl, "user1/blog.example-ssl_log"), "", time.Time{})
 	writeFile(t, filepath.Join(dl, "user1/blog.example-ssl_log-Dec-2026.gz"), "", time.Time{})
 	// ea-nginx in front: its logs win for that site

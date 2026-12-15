@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -201,11 +202,14 @@ func domlogDomain(name string) (string, bool) {
 		}
 	}
 	l = strings.TrimSuffix(l, "-ssl_log")
-	if !strings.Contains(l, ".") || strings.HasPrefix(l, ".") || strings.ContainsAny(l, " /") {
-		return "", false
+	if !hostRe.MatchString(l) {
+		return "", false // rotated copies (site-ssl_log.1, site.20261215) and other side files
 	}
 	return NormalizeDomain(l), true
 }
+
+// hostRe is a host name whose last label has a letter (a TLD), so "site.example.1" is not taken for a site.
+var hostRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z][a-z0-9-]*$`)
 
 func (d *Discoverer) nginx(ctx context.Context) []LogSource {
 	dump := d.NginxDump
