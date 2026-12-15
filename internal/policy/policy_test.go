@@ -35,7 +35,7 @@ extra_scan_roots = ["/srv/sites/"]`))
 	}
 	full, _ := Parse([]byte(`mode = "managed"`))
 	if !slices.Equal(full.Allow, Actions) {
-		t.Fatalf("without allow, all six actions expected: %v", full.Allow)
+		t.Fatalf("without allow, every action expected: %v", full.Allow)
 	}
 }
 
@@ -110,5 +110,37 @@ enabled = false`))
 ports = false`))
 	if err != nil || !p.Metrics.Enabled || !p.Metrics.Services || p.Metrics.Ports {
 		t.Fatalf("ports switch: %+v %v", p.Metrics, err)
+	}
+}
+
+func TestFirewallPermission(t *testing.T) {
+	full, _ := Parse([]byte(`mode = "managed"`))
+	if !full.FirewallEnabled || !full.Permits(FirewallApply) || !full.Permits(FirewallConfirm) || !full.Permits(FirewallRollback) {
+		t.Fatalf("managed without restriction: %+v", full)
+	}
+	monitor, _ := Parse([]byte(`mode = "monitor"`))
+	if monitor.Permits(FirewallApply) || monitor.Permits(FirewallConfirm) || !monitor.Permits(FirewallRollback) {
+		t.Fatal("monitor mode must not load firewall rules, but may roll them back")
+	}
+	// A file written before the firewall existed lists six actions: firewall_apply stays off.
+	old, _ := Parse([]byte(`allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore"]`))
+	if old.Permits(FirewallApply) {
+		t.Fatal("firewall_apply permitted without being listed")
+	}
+	off, err := Parse([]byte("[firewall]\nenabled = false\n"))
+	if err != nil || off.FirewallEnabled || off.Permits(FirewallApply) || !off.Permits(ScanAll) {
+		t.Fatalf("[firewall] enabled = false: %+v %v", off, err)
+	}
+	if p := Load(filepath.Join(t.TempDir(), "missing.toml")); !p.FirewallEnabled {
+		t.Fatal("no file must not switch the firewall off")
+	}
+	if p := fallback(nil, "broken"); p.FirewallEnabled {
+		t.Fatal("an unreadable file must switch the firewall off")
+	}
+	if _, err := Parse([]byte("[firewall]\nenable = false\n")); err == nil {
+		t.Fatal("unknown key in [firewall] accepted")
+	}
+	if ex, err := Parse([]byte(ExampleFile)); err != nil || !ex.FirewallEnabled {
+		t.Fatal("example file", err)
 	}
 }

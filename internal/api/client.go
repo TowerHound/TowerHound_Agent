@@ -30,6 +30,8 @@ const (
 	IngestTimeout  = 120 * time.Second
 
 	maxResponseBytes = 4 << 20
+	// maxGeoBytes bounds a country list (protocol §17.5); the largest is about 1 MiB.
+	maxGeoBytes = 16 << 20
 )
 
 // Options configures the client.
@@ -153,6 +155,8 @@ type request struct {
 	body    []byte
 	gzipped bool
 	timeout time.Duration
+	// maxBytes overrides the response size limit.
+	maxBytes int64
 }
 
 // do signs and sends the request. Per the protocol it retries once on clock_skew and replayed_request.
@@ -222,7 +226,14 @@ func (c *Client) send(ctx context.Context, r request) (*Response, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes))
+	limit := int64(maxResponseBytes)
+	if r.maxBytes > 0 {
+		limit = r.maxBytes
+	}
+	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err == nil && int64(len(b)) > limit {
+		return nil, fmt.Errorf("api: %s response is larger than %d bytes", r.path, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -338,4 +349,19 @@ func (c *Client) Metrics(ctx context.Context, gz []byte) (*MetricsResponse, erro
 func (c *Client) Deregister(ctx context.Context, reason string, purgeScanner bool) error {
 	_, err := c.postJSON(ctx, "/deregister", DeregisterRequest{V: 1, Reason: reason, PurgeScanner: purgeScanner}, nil, DefaultTimeout)
 	return err
+}
+
+// FirewallGeo calls GET /firewall/geo/{version}/{cc} and returns the country list (protocol §17.5). The caller checks
+// it against the digest in the signed command.
+func (c *Client) FirewallGeo(ctx context.Context, version, cc string) ([]byte, error) {
+	resp, err := c.do(ctx, request{
+		method:   http.MethodGet,
+		path:     "/firewall/geo/" + url.PathEscape(version) + "/" + url.PathEscape(cc),
+		timeout:  2 * time.Minute,
+		maxBytes: maxGeoBytes,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
 }

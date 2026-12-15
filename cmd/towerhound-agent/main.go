@@ -47,6 +47,10 @@ Commands:
   service restart           Restart the agent (systemctl restart, or stop and start the user-mode agent)
   update guard --version V  Internal: run after a self-update (systemd timer, or supervise in user mode); rolls back
                             to the previous binary if version V has not completed a heartbeat
+  firewall status [--json]  Port access rules (IP / country) chosen in the panel: state of the nftables table
+                            inet towerhound, pending confirmation, host firewalls
+  firewall off | on         Emergency switch: remove the TowerHound rules and keep them off until "firewall on"
+  firewall guard ...        Internal: run by the rollback timer after new rules were loaded
   uninstall --yes           Remove from the panel (deregister), delete agent files, the systemd unit, the installed
          [--keep-scanner]   binary and the scanner engine if the agent installed it (a non-empty quarantine is
                             copied to /var/backups/towerhound first)
@@ -121,6 +125,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdService(ctx, paths, cargs, stdout, stderr, log)
 	case "update":
 		return cmdUpdate(ctx, paths, cargs, stderr, log)
+	case "firewall":
+		return cmdFirewall(ctx, paths, cargs, stdout, stderr, log)
 	case "uninstall":
 		return cmdUninstall(ctx, paths, cargs, stdout, stderr, log)
 	case "help", "-h", "--help":
@@ -240,6 +246,9 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 		a.CommandScope = func(id string, argv []string) []string {
 			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), argv)
 		}
+	}
+	if !config.UserMode() {
+		a.Firewall = firewallManager(paths, client.FirewallGeo, log)
 	}
 	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
 		return agent.ExitRevoked
