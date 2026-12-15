@@ -29,6 +29,10 @@ type Probe struct {
 	Root string
 	// MachineIDFile is where the generated ID is stored when /etc/machine-id is missing (/var/lib/towerhound/machine-id).
 	MachineIDFile string
+	// Home is set in user mode (agent without root): the user's home directory is the only built-in scan root, and
+	// the identity hash includes UID so that several accounts on one server enroll as separate servers.
+	Home string
+	UID  int
 }
 
 func (p Probe) path(s string) string { return p.Root + s }
@@ -89,6 +93,9 @@ func (p Probe) MachineIDHash() string {
 			_ = fsutil.WriteFileAtomic(p.MachineIDFile, []byte(id+"\n"), 0o600)
 		}
 	}
+	if p.Home != "" {
+		id += ":uid:" + strconv.Itoa(p.UID)
+	}
 	sum := sha256.Sum256([]byte("towerhound:" + id))
 	return hex.EncodeToString(sum[:])
 }
@@ -148,10 +155,18 @@ var homeDir = regexp.MustCompile(`^home[0-9]*$`)
 // cPanel's non-user directories under /home (so virtfs mounts are not scanned twice).
 var skipHome = map[string]bool{"virtfs": true, "cpeasyapache": true, "cprestore": true, "cpanelsolr": true}
 
-// ScanTargets finds the allowed scan roots (protocol §6.4) and the policy extra_scan_roots, sorted by path.
+// ScanTargets finds the allowed scan roots (protocol §6.4) and the policy extra_scan_roots, sorted by path. In user
+// mode the built-in roots are replaced by the user's home directory.
 func (p Probe) ScanTargets(extraRoots []string) []api.ScanTarget {
 	users := p.passwd()
 	var out []api.ScanTarget
+	if p.Home != "" {
+		home := strings.TrimSuffix(p.Home, "/") + "/"
+		if st, err := os.Stat(p.path(home)); err == nil && st.IsDir() {
+			out = append(out, api.ScanTarget{Path: home, Kind: "home", Owner: p.owner(home, users)})
+		}
+		return p.withExtraRoots(out, extraRoots, users)
+	}
 	if des, err := os.ReadDir(p.path("/")); err == nil {
 		for _, de := range des {
 			if !de.IsDir() || !homeDir.MatchString(de.Name()) {
@@ -189,6 +204,10 @@ func (p Probe) ScanTargets(extraRoots []string) []api.ScanTarget {
 			out = append(out, api.ScanTarget{Path: dir, Kind: "vhost", Owner: owner})
 		}
 	}
+	return p.withExtraRoots(out, extraRoots, users)
+}
+
+func (p Probe) withExtraRoots(out []api.ScanTarget, extraRoots []string, users map[uint32]string) []api.ScanTarget {
 	for _, r := range extraRoots {
 		if st, err := os.Stat(p.path(r)); err == nil && st.IsDir() {
 			out = append(out, api.ScanTarget{Path: r, Kind: "custom", Owner: p.owner(r, users)})

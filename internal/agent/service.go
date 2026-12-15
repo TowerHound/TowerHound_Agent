@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -10,9 +11,33 @@ import (
 	"strings"
 
 	towerhoundagent "github.com/TowerHound/TowerHound_Agent"
+	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
+	"github.com/TowerHound/TowerHound_Agent/internal/supervise"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
 )
+
+// UserSupervisor is the supervisor of a user-mode install with these paths.
+func UserSupervisor(paths config.Paths, log *slog.Logger) supervise.Supervisor {
+	return supervise.Supervisor{Bin: update.InstalledBinPath(), ConfigDir: paths.ConfigDir, StateDir: paths.StateDir, Log: log}
+}
+
+// ErrNoCrontab means user mode cannot run the agent as a service.
+var ErrNoCrontab = errors.New("the crontab command is not available; without root the agent runs from the user's crontab")
+
+// InstallUserService writes the user-mode crontab entry (supervise every minute). It does not start the agent.
+// Returns true if the crontab changed.
+func InstallUserService(ctx context.Context, paths config.Paths, log *slog.Logger) (bool, error) {
+	c := supervise.Crontab{}
+	if !c.Available() {
+		return false, ErrNoCrontab
+	}
+	changed, err := UserSupervisor(paths, log).InstallCron(ctx, c)
+	if changed && err == nil {
+		log.Info("crontab entry written")
+	}
+	return changed, err
+}
 
 // SystemdUnitFile is where `service install` writes the unit.
 var SystemdUnitFile = "/etc/systemd/system/towerhound-agent.service"
@@ -41,9 +66,16 @@ func InstallService(log *slog.Logger) (bool, error) {
 }
 
 // RemoveProgram removes what the installer put on the machine: the unit, its drop-ins and the binaries at
-// update.DefaultBinPath (current, .prev, .new). The running binary can delete itself on Linux.
-func RemoveProgram(log *slog.Logger) {
-	stopService(log)
+// update.InstalledBinPath (current, .prev, .new). The running binary can delete itself on Linux.
+func RemoveProgram(ctx context.Context, paths config.Paths, log *slog.Logger) {
+	stopService(ctx, paths, log)
+	if config.UserMode() {
+		removeBinaries(log)
+		bin := update.InstalledBinPath()
+		_ = os.Remove(filepath.Dir(bin))               // ~/.towerhound/bin, if empty
+		_ = os.Remove(filepath.Dir(filepath.Dir(bin))) // ~/.towerhound, if empty
+		return
+	}
 	stopGuards(log)
 	removed := false
 	for _, p := range []string{SystemdUnitFile, SystemdDropIn} {
@@ -55,18 +87,26 @@ func RemoveProgram(log *slog.Logger) {
 	if removed {
 		daemonReload(log)
 	}
+	if removeBinaries(log) {
+		log.Info("agent binary and systemd unit removed")
+	}
+}
+
+// removeBinaries deletes the installed binary and its .new/.prev copies if the running binary is the installed one.
+func removeBinaries(log *slog.Logger) bool {
+	bin := update.InstalledBinPath()
 	exe, _ := os.Executable()
 	exe, _ = filepath.EvalSymlinks(exe)
-	if exe != update.DefaultBinPath {
+	if want, err := filepath.EvalSymlinks(bin); err != nil || exe != want {
 		log.Info("binary left in place (not the installed copy)", "path", exe)
-		return
+		return false
 	}
-	for _, p := range []string{update.DefaultBinPath + ".new", update.DefaultBinPath + ".prev", update.DefaultBinPath} {
+	for _, p := range []string{bin + ".new", bin + ".prev", bin} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Warn("cannot remove binary", "path", p, "err", err)
 		}
 	}
-	log.Info("agent binary and systemd unit removed")
+	return true
 }
 
 // stopGuards stops pending update guards (transient units) so none fires after uninstall.

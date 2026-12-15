@@ -301,7 +301,7 @@ func TestUpdateSkippedAndRetries(t *testing.T) {
 	os.RemoveAll(filepath.Join(l.dir, "state"))
 	l.svc.managed = false
 	u = l.updater()
-	if u.Offer(context.Background(), env) || !strings.Contains(*l.state().LastAttempt.Error, "systemd service") {
+	if u.Offer(context.Background(), env) || !strings.Contains(*l.state().LastAttempt.Error, "run as its service") {
 		t.Fatalf("unmanaged: %+v", l.state().LastAttempt)
 	}
 	l.svc.managed = true

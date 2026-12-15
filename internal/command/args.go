@@ -37,6 +37,8 @@ type Validated struct {
 type Checker struct {
 	Policy     policy.Policy
 	ScannerDir string // scanner engine directory; scanner.DefaultDir if empty
+	// Home is set in user mode: the user's home directory replaces the built-in scan roots (home, vhost, all sites).
+	Home string
 	// Root is a fake root directory in tests; empty in production.
 	Root string
 }
@@ -180,14 +182,18 @@ func (c Checker) ScanPath(p string) (string, *Rejection) {
 	}
 	// 3. inside, or equal to, one of the allowed scan roots (roots are resolved with realpath too).
 	roots := slices.Clone(c.Policy.ExtraScanRoots)
-	if m := homePattern.FindStringSubmatch(p); m != nil && ValidUser(m[1]) {
-		roots = append(roots, m[0])
-	}
-	if m := vhostPattern.FindStringSubmatch(p); m != nil && ValidDomain(m[1]) {
-		roots = append(roots, m[0])
-	}
-	if m := sitesPattern.FindString(p); m != "" {
-		roots = append(roots, m)
+	if c.Home != "" {
+		roots = append(roots, strings.TrimSuffix(c.Home, "/")+"/")
+	} else {
+		if m := homePattern.FindStringSubmatch(p); m != nil && ValidUser(m[1]) {
+			roots = append(roots, m[0])
+		}
+		if m := vhostPattern.FindStringSubmatch(p); m != nil && ValidDomain(m[1]) {
+			roots = append(roots, m[0])
+		}
+		if m := sitesPattern.FindString(p); m != "" {
+			roots = append(roots, m)
+		}
 	}
 	for _, root := range roots {
 		rr, err := c.realpath(root)

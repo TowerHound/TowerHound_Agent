@@ -2,11 +2,15 @@
 # TowerHound agent installer.
 #
 #   curl -fsSL https://get.towerhound.com | sudo sh -s -- --token th_enr_...
+#   curl -fsSL https://get.towerhound.com | sh -s -- --token th_enr_...        (no root: user mode)
 #
 # Downloads the signed release description, verifies its Ed25519 signature with the release keys below (the same
 # keys the agent binary trusts for self-update), downloads the agent binary for this machine, checks its size and
 # SHA-256 against the signed description, then installs /usr/local/bin/towerhound-agent and its systemd unit,
 # sets up the scanner engine, enrolls the server with the panel token and starts the service.
+#
+# Run as a regular user (shared hosting without root or sudo), it installs in user mode instead: everything goes under
+# ~/.towerhound, a crontab entry replaces the systemd unit and only that user's home directory is scanned.
 #
 # Nothing is installed if any check fails. Run with --help for the options; the source of this script is
 # https://github.com/TowerHound/TowerHound_Agent/blob/main/scripts/install.sh
@@ -27,22 +31,27 @@ TowerHound agent installer
 Install and connect this server (the token comes from the panel: Servers > Add server):
   curl -fsSL https://get.towerhound.com | sudo sh -s -- --token th_enr_...
 
+Without root or sudo (shared hosting), run it as the hosting account; the agent is installed in user mode:
+  curl -fsSL https://get.towerhound.com | sh -s -- --token th_enr_...
+  Everything goes under ~/.towerhound, the agent is started from the account's crontab and only this account's
+  home directory is scanned.
+
 Options:
   --token TOKEN      Enrollment token from the panel (single use, valid for 1 hour)
   --reinstall        Enroll again even if this server is already enrolled (replaces its identity)
   --channel NAME     Release channel: stable (default) or beta
   --version X.Y.Z    Install this exact version instead of the channel's current release
-  --proxy URL        HTTPS proxy for downloads and for the agent (written to /etc/towerhound/agent.toml)
+  --proxy URL        HTTPS proxy for downloads and for the agent (written to agent.toml)
   --api-url URL      Agent API address (default https://api.towerhound.com/agent/v1)
   --base-url URL     Download host (default https://get.towerhound.com)
   --check            Only download and verify the release; install nothing (root not needed)
-  --uninstall        Remove the server from the panel and delete the agent, its unit and its files
+  --uninstall        Remove the server from the panel and delete the agent, its unit (or crontab entry) and its files
                      (the scanner engine too, if the agent installed it)
   --keep-scanner     With --uninstall: keep the scanner engine
   -h, --help         Show this help
 
-Requirements: Linux (amd64 or arm64) with systemd, curl or wget, and OpenSSL 3 or python3 with the
-cryptography module for the signature check.
+Requirements: Linux (amd64 or arm64) with systemd (as root) or the crontab command (user mode), curl or wget,
+and OpenSSL 3 or python3 with the cryptography module for the signature check.
 EOF
 }
 
@@ -220,6 +229,12 @@ do_uninstall() {
 			die "uninstall failed (see the messages above)"
 		fi
 		rm -f "$log"
+	elif [ -n "$USER_MODE" ]; then
+		warn "$BIN not found; removing leftovers only"
+		# Only rewrite the crontab if it could be read: a failed read must not drop the account's own entries.
+		if cur=$(crontab -l 2>/dev/null) && printf '%s\n' "$cur" | grep -q '^# BEGIN towerhound-agent'; then
+			printf '%s\n' "$cur" | sed '/^# BEGIN towerhound-agent/,/^# END towerhound-agent/d' | crontab - || warn "cannot remove the crontab entry"
+		fi
 	else
 		warn "$BIN not found; removing leftovers only"
 		systemctl disable --now towerhound-agent.service </dev/null >/dev/null 2>&1 || true
@@ -234,7 +249,7 @@ do_uninstall() {
 main() {
 	set -eu
 	umask 022
-	TOKEN="" REINSTALL="" CHANNEL="stable" WANT_VERSION="" PROXY="" API_URL="" CHECK="" UNINSTALL="" KEEP_SCANNER=""
+	TOKEN="" REINSTALL="" CHANNEL="stable" WANT_VERSION="" PROXY="" API_URL="" CHECK="" UNINSTALL="" KEEP_SCANNER="" USER_MODE=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--token) TOKEN=${2:?--token needs a value}; shift ;;
@@ -268,8 +283,18 @@ main() {
 	fi
 
 	if [ -z "$CHECK" ]; then
-		[ "$(id -u)" = 0 ] || die "run as root (sudo sh -s -- ...)"
-		[ -d /run/systemd/system ] || die "systemd is not running on this machine; the agent needs it"
+		if [ "$(id -u)" = 0 ]; then
+			[ -d /run/systemd/system ] || die "systemd is not running on this machine; the agent needs it as root (run this command as a regular user to install in user mode instead)"
+		else
+			USER_MODE=1
+			[ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not set; cannot install in user mode"
+			case "$HOME" in
+			/*[!A-Za-z0-9._/-]* | [!/]*) die "user mode needs a home directory path with letters, digits, . _ - / only (it goes into the crontab): $HOME" ;;
+			esac
+			has crontab || die "not running as root and the crontab command is not available: run as root (sudo sh -s -- ...), or ask the hosting provider to enable cron jobs for this account"
+			BIN="$HOME/.towerhound/bin/towerhound-agent"
+			[ -n "$UNINSTALL" ] || say "not running as root: installing in user mode for $(id -un) (files under ~/.towerhound, started from the crontab, scans this account's home directory only)"
+		fi
 	fi
 	if [ -n "$UNINSTALL" ]; then
 		do_uninstall
@@ -298,6 +323,9 @@ main() {
 	install_binary
 	if ! "$BIN" service install </dev/null >"$WORK/service.log" 2>&1; then
 		cat "$WORK/service.log" >&2
+		if [ -n "$USER_MODE" ]; then
+			die "cannot write the crontab entry"
+		fi
 		die "cannot write the systemd unit"
 	fi
 	say "setting up the scanner engine (this can take a minute)"
@@ -329,6 +357,20 @@ main() {
 		return
 	fi
 
+	if [ -n "$USER_MODE" ]; then
+		if ! "$BIN" service restart </dev/null >"$WORK/restart.log" 2>&1; then
+			cat "$WORK/restart.log" >&2
+			die "cannot start the agent (see ~/.towerhound/var/agent.log)"
+		fi
+		say "agent started (the crontab entry keeps it running); waiting for the first heartbeat"
+		if wait_for_heartbeat; then
+			say "connected: this server now shows as online in the panel"
+		else
+			warn "no heartbeat yet; check: $BIN status, tail -n 50 ~/.towerhound/var/agent.log"
+		fi
+		say "status: $BIN status"
+		return
+	fi
 	systemctl enable towerhound-agent.service </dev/null >/dev/null 2>&1 || die "cannot enable towerhound-agent.service"
 	systemctl restart towerhound-agent.service </dev/null || die "cannot start towerhound-agent.service (journalctl -u towerhound-agent)"
 	say "service started; waiting for the first heartbeat"
