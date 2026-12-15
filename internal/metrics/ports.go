@@ -186,8 +186,7 @@ func BuildPorts(sockets []Socket, ephemeralLo, ephemeralHi int) (*Ports, map[lis
 	type agg struct {
 		total   int
 		states  map[string]int
-		remotes map[netip.Addr]struct{}
-		nets    map[netip.Prefix]int
+		remotes map[netip.Addr]int // remote address → connections
 	}
 	conns := map[uint16]*agg{}
 	for _, s := range sockets {
@@ -200,16 +199,12 @@ func BuildPorts(sockets []Socket, ephemeralLo, ephemeralHi int) (*Ports, map[lis
 		}
 		a := conns[s.Local.Port()]
 		if a == nil {
-			a = &agg{states: map[string]int{}, remotes: map[netip.Addr]struct{}{}, nets: map[netip.Prefix]int{}}
+			a = &agg{states: map[string]int{}, remotes: map[netip.Addr]int{}}
 			conns[s.Local.Port()] = a
 		}
 		a.total++
 		a.states[name]++
-		remote := s.Remote.Addr()
-		a.remotes[remote] = struct{}{}
-		if !remote.IsLoopback() && !remote.IsUnspecified() {
-			a.nets[SourceNetwork(remote)]++
-		}
+		a.remotes[s.Remote.Addr()]++
 	}
 
 	out := &Ports{Listeners: []Listener{}, Connections: []PortConnections{}}
@@ -234,17 +229,21 @@ func BuildPorts(sockets []Socket, ephemeralLo, ephemeralHi int) (*Ports, map[lis
 
 	for port, a := range conns {
 		pc := PortConnections{Protocol: "tcp", Port: int(port), Total: a.total, States: a.states, Sources: len(a.remotes), TopSources: []SourceCount{}}
-		for n, c := range a.nets {
-			pc.TopSources = append(pc.TopSources, SourceCount{Network: n.String(), Connections: c})
-		}
-		sort.Slice(pc.TopSources, func(i, j int) bool {
-			if pc.TopSources[i].Connections != pc.TopSources[j].Connections {
-				return pc.TopSources[i].Connections > pc.TopSources[j].Connections
+		// Loopback clients (the host talking to itself) are counted in sources but never listed.
+		var top []netip.Addr
+		for r := range a.remotes {
+			if !r.IsLoopback() && !r.IsUnspecified() {
+				top = append(top, r)
 			}
-			return pc.TopSources[i].Network < pc.TopSources[j].Network
+		}
+		sort.Slice(top, func(i, j int) bool {
+			if a.remotes[top[i]] != a.remotes[top[j]] {
+				return a.remotes[top[i]] > a.remotes[top[j]]
+			}
+			return top[i].Less(top[j])
 		})
-		if len(pc.TopSources) > MaxTopSources {
-			pc.TopSources = pc.TopSources[:MaxTopSources]
+		for _, r := range top[:min(len(top), MaxTopSources)] {
+			pc.TopSources = append(pc.TopSources, SourceCount{Address: r.String(), Connections: a.remotes[r]})
 		}
 		out.Connections = append(out.Connections, pc)
 	}
@@ -275,18 +274,6 @@ func lessKey(a, b listenerKey) bool {
 		return a.port < b.port
 	}
 	return a.addr.Less(b.addr)
-}
-
-// SourceNetwork is the network a remote address is reported as (protocol §15.4): IPv4 /24, IPv6 /48. A single
-// address never leaves the server.
-func SourceNetwork(a netip.Addr) netip.Prefix {
-	a = a.Unmap()
-	bits := 48
-	if a.Is4() {
-		bits = 24
-	}
-	p, _ := a.Prefix(bits)
-	return p
 }
 
 // ProcessNames finds the process that owns each wanted socket inode by walking /proc/<pid>/fd, and returns
