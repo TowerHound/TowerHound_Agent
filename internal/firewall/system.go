@@ -84,7 +84,11 @@ func (e Exec) Load(ctx context.Context, script string) error {
 }
 
 func (e Exec) Fingerprint(ctx context.Context) (string, error) {
+	// -t (terse: without set elements) keeps the listing small with large country sets; nft before 0.9.1 lacks it.
 	out, err := e.run(ctx, "", "-t", "list", "table", TableFamily, TableName)
+	if err != nil && (strings.Contains(err.Error(), "unrecognized option") || strings.Contains(err.Error(), "invalid option")) {
+		out, err = e.run(ctx, "", "list", "table", TableFamily, TableName)
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "No such file or directory") {
 			return "", ErrNoTable

@@ -213,6 +213,9 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `service restart` | Restarts the agent: `systemctl restart`, or in user mode stops the running agent and starts it again. |
 | `supervise` | User mode only, run by the crontab entry every minute: rolls back an unconfirmed self-update when due and starts the agent if it is not running. |
 | `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
+| `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found. |
+| `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and keeps it removed (the panel cannot load rules) until `on`. |
+| `firewall guard --revision N --stage auto\|user` | Internal: run by the transient rollback timer; restores the last confirmed rule set if revision N is still unconfirmed. |
 | `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
 
@@ -241,6 +244,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
 | `/usr/local/bin/towerhound-agent` (`.prev`, `.new`) | Installed binary; `.prev` is the version before the last self-update |
 | `/etc/systemd/system/towerhound-agent.service` | Written by `service install` |
+| `/var/lib/towerhound/firewall/` (0700) | Port access rules: `state.json` (confirmed / pending revision, deadlines, undelivered events, drift counter), `rev-<N>.nft` (the rendered rule set of the confirmed and the pending revision), `geo/<CC>-<sha256>.txt` (country lists in use), `lock` |
 
 ## Server health metrics
 
@@ -299,6 +303,41 @@ never run twice.
   `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;
   it is not written to the agent log.
 
+## Port access rules (firewall)
+
+The panel can allow or block an IP address, a CIDR block or a country per port (TCP, UDP or both). Rule sets arrive
+as signed `firewall_apply` commands; the agent never opens a port and never touches another tool's rules.
+
+- **Own table only.** The agent manages exactly one nftables table, `inet towerhound`. Its input chain runs at
+  priority -5, in front of the iptables-nft filter chains (Plesk Firewall, ufw, firewalld, CSF, fail2ban and Docker keep
+  their own tables and chains). A packet must be accepted by every base chain on the hook, so these rules can only
+  restrict further: a port the host firewall closes stays closed. The table is replaced in a single `nft -f` transaction.
+- **Always passes:** replies to connections that are already open (`ct state established,related`; an open SSH
+  session is not cut and the agent's own connection to the API keeps working), loopback, IPv6 neighbour discovery.
+- **Order.** The group of the port is checked first, then the all-ports group. Within a group a single address beats a
+  CIDR block (longer prefix first), a CIDR block beats a country, and allow wins on a tie; the agent flattens this into
+  disjoint allow and deny interval sets. Not listed: an allowlist group drops, a denylist group hands over to the next
+  group and finally to the host firewall. Rules with an end time are dropped by the agent when they expire (the table is
+  rebuilt).
+- **Confirm or roll back.** Before loading a rule set the agent schedules transient systemd timers
+  (`towerhound-firewall-guard-<revision>-auto|user-…`); if they cannot be scheduled nothing changes. The new rules are
+  kept only if a heartbeat that started after the load reaches the API within `auto_timeout` (60 s), and, for changes to
+  SSH, the hosting panel or all ports, if the user confirms them in the panel within `confirm_timeout` (300 s).
+  Otherwise the last confirmed rule set is loaded again (or the table removed). The timers run outside the agent's unit:
+  a stopped, killed or crashed agent cannot leave unconfirmed rules behind.
+- **Reboots.** nftables rules do not survive a reboot. On start the agent loads the last confirmed rule set; a pending
+  one is loaded again only if the machine did not reboot and its window has not ended. If the agent does not start,
+  there are no TowerHound rules.
+- **Drift.** Every minute the table structure is compared with what was loaded; if something removed or changed it
+  (`nft flush ruleset`, a firewall tool flushing everything) it is loaded again and reported.
+- **Countries.** Only the lists of the countries the rules name are downloaded, and each must match the SHA-256 in the
+  signed command.
+- **Switches.** `towerhound-agent firewall off` (until `firewall on`) and `[firewall] enabled = false` in `policy.toml`
+  remove the table whatever the panel says. `firewall_apply` is also off in monitor mode and when an `allow` list in
+  `policy.toml` does not name it.
+- **Requirements.** Root install, `nft` (nftables), Linux 4.10 or newer, systemd. Otherwise the heartbeat reports
+  why (`user_mode`, `nft_missing`, `kernel_too_old`, `systemd_missing`, `nf_tables_unavailable`).
+
 ## Command mode and `policy.toml`
 
 Command mode is a per-server setting in the panel: **monitor + scan** (default: `scan_all`, `scan_recent`, `kill`)
@@ -310,7 +349,7 @@ server's root user can disable actions here:
 
 ```toml
 mode = "monitor"   # "monitor": monitor + scan only, whatever the panel says | "managed": no additional local restriction
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore"]
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
 extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 
 [metrics]
@@ -318,9 +357,15 @@ enabled = true          # false: no server health metrics are collected or sent
 services = true         # false: no service states are read
 exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 ports = true            # false: no open ports or connection counts are read
+
+[firewall]
+enabled = true          # false: the inet towerhound table is removed and no port access rules are loaded
 ```
 
-- No file → no local restriction; heartbeat `policy` = `managed`, all six actions, `sha256: null`; metrics as the panel's watch list says.
+- No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
+- `firewall_apply` (port access rules) is treated like the file-changing actions: not in monitor mode, and not when an
+  `allow` list leaves it out (a file written before port access rules existed lists six actions, so they stay off
+  until it is added). Rolling back pending rules is always allowed.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
 - `[metrics]` can only switch things off; the watch list in the panel still decides what is sampled and how often. The
   agent reads it at every heartbeat (within a minute). With `enabled = false` nothing is sampled and nothing is sent,
@@ -373,6 +418,7 @@ already had it enabled keeps it).
 | `internal/collector` | Collection, batch building (100 documents / 5 MiB / 64 MiB), spool, delivery, 413 splitting |
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder, executor (§6.2 step 11, §6.4 results) |
 | `internal/policy` | `policy.toml` |
+| `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |
