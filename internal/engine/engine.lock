@@ -1,5 +1,5 @@
 # Scanner engine bundle embedded by release builds (go build -tags engine).
 # scripts/fetch-engine.sh downloads this file and checks the hash; Ensure checks it again at run time.
-name=scanner-engine-2.0.1-1.tar.gz
+name=scanner-engine-2.0.1-2.tar.gz
 version=2.0.1
-sha256=d1d5461d58e1aeff0ed410b3f6858aa38b0f1ba2bcbec05e05bc50d105dd97ec
+sha256=52a06cc17ac0672dbd146fb6262e668f1b3663ca7c53141560188d73e4587dac
