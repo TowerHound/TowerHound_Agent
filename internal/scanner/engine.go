@@ -49,6 +49,43 @@ func (m Engine) dir() string {
 // QuarantineDir is the engine's quarantine directory.
 func (m Engine) QuarantineDir() string { return filepath.Join(m.dir(), "quarantine") }
 
+// IgnoreListFile is the engine's list of paths left out of every scan, one per line.
+func (m Engine) IgnoreListFile() string { return filepath.Join(m.dir(), "ignore_paths") }
+
+// IgnoreOwnDir adds the engine directory to the engine's ignore list unless it is already there. The engine ships
+// cleanup rules and signature data that contain the patterns it looks for; a scan that covers the engine directory
+// (user mode installs it under the scanned home directory) would report those files as malware. Nothing is done
+// while the engine is not installed. Reports whether the list was changed.
+func (m Engine) IgnoreOwnDir() (bool, error) {
+	if !m.Available() {
+		return false, nil
+	}
+	dir := filepath.Clean(m.dir())
+	list := m.IgnoreListFile()
+	b, err := os.ReadFile(list)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if line = strings.TrimSpace(line); line != "" && filepath.Clean(line) == dir {
+			return false, nil
+		}
+	}
+	entry := dir + "\n"
+	if len(b) > 0 && b[len(b)-1] != '\n' {
+		entry = "\n" + entry
+	}
+	f, err := os.OpenFile(list, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640)
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.WriteString(entry); err != nil {
+		f.Close()
+		return false, err
+	}
+	return true, f.Close()
+}
+
 // Available reports whether the binary exists and is executable.
 func (m Engine) Available() bool {
 	st, err := os.Stat(m.Bin())

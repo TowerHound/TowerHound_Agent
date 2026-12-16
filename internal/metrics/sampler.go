@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 )
 
 // DiscoverEvery is how often the installed service units are listed again.
@@ -30,6 +32,10 @@ type Sampler struct {
 	ExcludeServices []string
 	// NoPorts is the local switch policy.toml [metrics] ports = false: no ports section, whatever the plan says.
 	NoPorts bool
+	// Traffic returns the access log summary since its previous call (nil = nothing read); nil = no traffic
+	// section. TrafficLogs returns the access log inventory.
+	Traffic     func(periodSeconds int64) *accesslog.Traffic
+	TrafficLogs func() []accesslog.LogInfo
 	// ProcessBudget bounds the process name lookup of listening sockets; 0 = ProcessScanBudget.
 	ProcessBudget time.Duration
 
@@ -102,6 +108,10 @@ func (s *Sampler) Inventory() Inventory {
 	inv := s.inventory
 	inv.Filesystems = append([]string{}, inv.Filesystems...)
 	inv.Interfaces = append([]string{}, inv.Interfaces...)
+	if inv.AccessLogs != nil {
+		logs := append([]accesslog.LogInfo{}, *inv.AccessLogs...)
+		inv.AccessLogs = &logs
+	}
 	if inv.Services != nil {
 		inv.Services = append([]string{}, inv.Services...)
 	}
@@ -179,6 +189,22 @@ func (s *Sampler) Sample(ctx context.Context, t int64, plan *Schedule) *Sample {
 	if !s.NoPorts && plan.Due(KindPorts, "", t) {
 		out.Ports = s.ports()
 		has = true
+	}
+
+	// traffic: the summary of the access lines read since the previous traffic instant
+	s.inventory.AccessLogs = nil
+	if s.Traffic != nil && plan.Interval(KindTraffic, "") > 0 {
+		logs := []accesslog.LogInfo{}
+		if s.TrafficLogs != nil {
+			logs = append(logs, s.TrafficLogs()...)
+		}
+		s.inventory.AccessLogs = &logs
+		if plan.Due(KindTraffic, "", t) {
+			if tr := s.Traffic(int64(plan.Interval(KindTraffic, ""))); tr != nil {
+				out.Traffic = tr
+				has = true
+			}
+		}
 	}
 
 	// services: null alone says nothing new; it rides along with the other sections.

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/collector"
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
@@ -60,6 +61,8 @@ type Agent struct {
 	// MetricsHost and Systemd read the server health metrics; the zero values read the real host.
 	MetricsHost metrics.Host
 	Systemd     metrics.Systemd
+	// AccessLogs finds the web server access logs; nil = the host's real layout.
+	AccessLogs *accesslog.Discoverer
 	// Firewall manages the port access rules (protocol §17); nil in user mode.
 	Firewall *firewall.Manager
 	Log      *slog.Logger
@@ -71,6 +74,8 @@ type Agent struct {
 	mspool      *metrics.Spool
 	metricsPlan atomic.Pointer[metrics.Schedule]
 	metricsPol  atomic.Pointer[policy.Metrics] // local restriction from policy.toml, refreshed every heartbeat
+	trafficMu   sync.Mutex
+	traffic     *accesslog.Runner // nil while site traffic is not read
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -141,13 +146,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.Updater != nil {
 		a.Updater.Startup(ctx)
 	}
+	if added, err := a.Engine.IgnoreOwnDir(); err != nil {
+		a.Log.Warn("could not exclude the scanner engine directory from scans", "file", a.Engine.IgnoreListFile(), "err", err)
+	} else if added {
+		a.Log.Info("scanner engine directory excluded from scans", "file", a.Engine.IgnoreListFile())
+	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	a.cancel = cancel
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
-	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop}
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop)

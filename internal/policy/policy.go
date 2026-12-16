@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path"
 	"slices"
@@ -78,6 +79,14 @@ services = true         # false: no service states are read
 ports = true            # false: no open ports or connection counts are read
 exclude_services = []   # unit names or glob patterns never read, e.g. ["custom-app.service", "php*-fpm.service"]
 
+# Site traffic from the web server access logs (needs [metrics] enabled). The panel switches it on per server;
+# these switches can only turn things off.
+[traffic]
+enabled = true          # false: access logs are not read
+sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
+exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
+trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
+
 # Port access rules (IP / country). false: the agent removes its nftables table (inet towerhound) and loads no rules,
 # whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
 [firewall]
@@ -103,14 +112,24 @@ type Metrics struct {
 	Services        bool     `json:"services"`         // false: no service states are read (the inventory lists no units)
 	ExcludeServices []string `json:"exclude_services"` // path.Match patterns on full unit names; never read
 	Ports           bool     `json:"ports"`            // false: no open ports or connection counts are read
+	// [traffic]
+	Traffic        bool     `json:"traffic"`         // false: access logs are not read
+	TrafficSources bool     `json:"traffic_sources"` // false: no visitor addresses are sent
+	ExcludeSites   []string `json:"exclude_sites"`   // path.Match patterns on site names; never read
+	TrustedProxies []string `json:"trusted_proxies"` // addresses or prefixes whose X-Forwarded-For is believed
 }
 
-// MaxExcludeServices bounds exclude_services.
-const MaxExcludeServices = 64
+// Bounds of the list settings.
+const (
+	MaxExcludeServices = 64
+	MaxExcludeSites    = 256
+	MaxTrustedProxies  = 64
+)
 
 // noMetricsRestriction is the metrics block without a local restriction.
 func noMetricsRestriction() Metrics {
-	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}, Ports: true}
+	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}, Ports: true,
+		Traffic: true, TrafficSources: true, ExcludeSites: []string{}, TrustedProxies: []string{}}
 }
 
 type file struct {
@@ -121,6 +140,14 @@ type file struct {
 	Firewall       *struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"firewall"`
+	Traffic *trafficFile `toml:"traffic"`
+}
+
+type trafficFile struct {
+	Enabled        *bool    `toml:"enabled"`
+	Sources        *bool    `toml:"sources"`
+	ExcludeSites   []string `toml:"exclude_sites"`
+	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
 type metricsFile struct {
@@ -160,7 +187,7 @@ func (p Policy) Local() bool { return p.SHA256 != nil || p.Err != "" }
 func fallback(sha *string, msg string) Policy {
 	return Policy{
 		Mode: ModeMonitor, Allow: effective(ModeMonitor, Actions), ExtraScanRoots: []string{},
-		Metrics: Metrics{ExcludeServices: []string{}}, SHA256: sha, Err: msg,
+		Metrics: Metrics{ExcludeServices: []string{}, ExcludeSites: []string{}, TrustedProxies: []string{}}, SHA256: sha, Err: msg,
 	}
 }
 
@@ -201,6 +228,9 @@ func Parse(b []byte) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	if err := parseTraffic(f.Traffic, &m); err != nil {
+		return Policy{}, err
+	}
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw}, nil
 }
@@ -229,6 +259,40 @@ func parseMetrics(f *metricsFile) (Metrics, error) {
 		m.ExcludeServices = append(m.ExcludeServices, p)
 	}
 	return m, nil
+}
+
+func parseTraffic(f *trafficFile, m *Metrics) error {
+	if f == nil {
+		return nil
+	}
+	if f.Enabled != nil {
+		m.Traffic = *f.Enabled
+	}
+	if f.Sources != nil {
+		m.TrafficSources = *f.Sources
+	}
+	if len(f.ExcludeSites) > MaxExcludeSites {
+		return fmt.Errorf("policy.toml traffic.exclude_sites: at most %d entries", MaxExcludeSites)
+	}
+	for _, p := range f.ExcludeSites {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if _, err := path.Match(p, ""); err != nil || p == "" || strings.ContainsAny(p, "/ ") {
+			return fmt.Errorf("policy.toml traffic.exclude_sites %q: not a site name or glob pattern", p)
+		}
+		m.ExcludeSites = append(m.ExcludeSites, p)
+	}
+	if len(f.TrustedProxies) > MaxTrustedProxies {
+		return fmt.Errorf("policy.toml traffic.trusted_proxies: at most %d entries", MaxTrustedProxies)
+	}
+	for _, p := range f.TrustedProxies {
+		if _, err := netip.ParsePrefix(p); err != nil {
+			if _, err := netip.ParseAddr(p); err != nil {
+				return fmt.Errorf("policy.toml traffic.trusted_proxies %q: not an address or network", p)
+			}
+		}
+		m.TrustedProxies = append(m.TrustedProxies, p)
+	}
+	return nil
 }
 
 // ValidateServicePattern checks an exclude_services entry: a unit name or a path.Match pattern.

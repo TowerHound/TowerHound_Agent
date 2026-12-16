@@ -8,7 +8,11 @@
 // addresses, the name of the listening process and source networks cut to /24 (IPv4) or /48 (IPv6) (§15.4).
 package metrics
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
+)
 
 // Sample is one instant (protocol §14.2). Every section is optional: a sample carries only the items that were due
 // at ObservedAt. A missing section means "not measured at this instant", not zero.
@@ -21,6 +25,8 @@ type Sample struct {
 	Network       []Interface    `json:"network,omitempty"`
 	Services      *ServiceStates `json:"services,omitempty"`
 	Ports         *Ports         `json:"ports,omitempty"`
+	// Traffic is the access log summary since the previous traffic section (§16): sent at the traffic interval.
+	Traffic *accesslog.Traffic `json:"traffic,omitempty"`
 }
 
 // Ports is the ports section (protocol §15.2): listening sockets and the inbound TCP connections of each listening
@@ -132,6 +138,9 @@ type Inventory struct {
 	Filesystems []string `json:"filesystems"`
 	Interfaces  []string `json:"interfaces"`
 	Services    []string `json:"services"`
+	// AccessLogs lists the access logs found and their state; only while traffic is sampled (§16.1), so an empty
+	// list means "none found", a missing key "not looked for".
+	AccessLogs *[]accesslog.LogInfo `json:"access_logs,omitempty"`
 }
 
 // Batch is the POST /metrics body.
