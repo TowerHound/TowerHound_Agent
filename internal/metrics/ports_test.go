@@ -25,7 +25,7 @@ func skipBigEndian(t *testing.T) {
 func TestParseProcNetIPv4AndIPv6(t *testing.T) {
 	skipBigEndian(t)
 	v4 := ParseProcNet(fixture(t, "ports/net-tcp"), "tcp")
-	if len(v4) != 16 {
+	if len(v4) != 17 {
 		t.Fatalf("tcp lines: %d", len(v4))
 	}
 	if got := v4[0]; got.Local != netip.MustParseAddrPort("0.0.0.0:22") || got.State != stateListen || got.Inode != 1001 {
@@ -124,10 +124,11 @@ func TestPortsFromProcFixtures(t *testing.T) {
 
 	wantConns := []PortConnections{
 		{Protocol: "tcp", Port: 22, Total: 2, States: map[string]int{"established": 1, "close_wait": 1}, Sources: 2,
-			TopSources: []SourceCount{{"198.51.100.0/24", 1}, {"2001:db8:1::/48", 1}}},
-		// IPv4 (two through the dual-stack socket) and IPv6; SYN_RECV and NEW_SYN_RECV both count as syn_recv.
-		{Protocol: "tcp", Port: 443, Total: 7, States: map[string]int{"established": 4, "time_wait": 1, "syn_recv": 2}, Sources: 7,
-			TopSources: []SourceCount{{"198.51.100.0/24", 3}, {"192.0.2.0/24", 2}, {"2001:db8:1::/48", 2}}},
+			TopSources: []SourceCount{{"198.51.100.7", 1}, {"2001:db8:1:2::5", 1}}},
+		// IPv4 (one through the dual-stack socket) and IPv6; SYN_RECV and NEW_SYN_RECV both count as syn_recv. The top
+		// five: most connections first, then by address.
+		{Protocol: "tcp", Port: 443, Total: 8, States: map[string]int{"established": 5, "time_wait": 1, "syn_recv": 2}, Sources: 7,
+			TopSources: []SourceCount{{"198.51.100.7", 2}, {"192.0.2.5", 1}, {"192.0.2.9", 1}, {"198.51.100.8", 1}, {"198.51.100.9", 1}}},
 		// Loopback clients are counted but never listed as a source.
 		{Protocol: "tcp", Port: 3306, Total: 1, States: map[string]int{"established": 1}, Sources: 1, TopSources: []SourceCount{}},
 		// Not counted: outbound connections, SYN_SENT, and 10.0.0.5:8080 (8080 listens on 203.0.113.10 only).
@@ -139,14 +140,14 @@ func TestPortsFromProcFixtures(t *testing.T) {
 		t.Fatal("not truncated")
 	}
 
-	// Wire form: process null when unknown, empty lists as [], no single remote address anywhere.
+	// Wire form: process null when unknown, empty lists as []; no remote port, no loopback client, no inode.
 	b, _ := json.Marshal(got)
 	for _, needle := range []string{`"process":null`, `"top_sources":[]`, `"truncated":false`} {
 		if !strings.Contains(string(b), needle) {
 			t.Fatalf("%s missing in %s", needle, b)
 		}
 	}
-	for _, leak := range []string{"198.51.100.7", "198.51.100.9", "2001:db8:1:2::5", "51000", "45000", "1101"} {
+	for _, leak := range []string{"51000", "51002", "45000", `"address":"127.0.0.1","connections"`, "1101"} {
 		if strings.Contains(string(b), leak) {
 			t.Fatalf("%s leaked into %s", leak, b)
 		}
@@ -215,22 +216,6 @@ func TestBuildPortsTruncatesKeepingExposedListeners(t *testing.T) {
 func TestEphemeralRangeFallback(t *testing.T) {
 	if lo, hi := (Host{Root: t.TempDir()}).EphemeralRange(); lo != 32768 || hi != 60999 {
 		t.Fatalf("fallback %d-%d", lo, hi)
-	}
-}
-
-func TestSourceNetwork(t *testing.T) {
-	for in, want := range map[string]string{
-		"198.51.100.7":           "198.51.100.0/24",
-		"2001:db8:1:2::5":        "2001:db8:1::/48",
-		"2001:0:1:ffff::1":       "2001:0:1::/48",
-		"203.0.113.255":          "203.0.113.0/24",
-		"fe80::1:2:3:4":          "fe80::/48",
-		"::ffff:198.51.100.7":    "198.51.100.0/24",
-		"2001:db8:abcd:12::beef": "2001:db8:abcd::/48",
-	} {
-		if got := SourceNetwork(netip.MustParseAddr(in)).String(); got != want {
-			t.Errorf("%s → %s, want %s", in, got, want)
-		}
 	}
 }
 

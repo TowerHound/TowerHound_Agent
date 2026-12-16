@@ -5,7 +5,8 @@
 //
 // Only counters, sizes and names are collected (§14.6): no process list, command line, environment, user name,
 // file content, connection list, MAC address or device path. The ports section adds the host's own listening
-// addresses, the name of the listening process and source networks cut to /24 (IPv4) or /48 (IPv6) (§15.4).
+// addresses, the name of the listening process and, per listening port, the five remote addresses with the most
+// connections (§15.4).
 package metrics
 
 import (
@@ -55,9 +56,9 @@ type PortConnections struct {
 	TopSources []SourceCount  `json:"top_sources"`
 }
 
-// SourceCount is a source network (IPv4 /24, IPv6 /48) and its connection count.
+// SourceCount is a remote address and its connection count.
 type SourceCount struct {
-	Network     string `json:"network"`
+	Address     string `json:"address"`
 	Connections int    `json:"connections"`
 }
 
