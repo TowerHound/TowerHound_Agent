@@ -25,20 +25,21 @@ func (r Range) String() string {
 }
 
 func (r Range) prefix() (netip.Prefix, bool) {
-	for bits := 0; bits <= r.Lo.BitLen(); bits++ {
-		p := netip.PrefixFrom(r.Lo, bits)
-		if p.Masked().Addr() != r.Lo {
-			continue
-		}
-		if lastAddr(p) == r.Hi {
-			return p, true
-		}
-		if lastAddr(p).Compare(r.Hi) < 0 {
+	// The range is a prefix when lo and hi share their first n bits, lo has only zeros after them and hi only ones.
+	lo, hi := r.Lo.AsSlice(), r.Hi.AsSlice()
+	n := 0
+	for n < len(lo)*8 && bit(lo, n) == bit(hi, n) {
+		n++
+	}
+	for i := n; i < len(lo)*8; i++ {
+		if bit(lo, i) != 0 || bit(hi, i) != 1 {
 			return netip.Prefix{}, false
 		}
 	}
-	return netip.Prefix{}, false
+	return netip.PrefixFrom(r.Lo, n), true
 }
+
+func bit(b []byte, i int) byte { return b[i/8] >> (7 - i%8) & 1 }
 
 // lastAddr returns the highest address of a prefix.
 func lastAddr(p netip.Prefix) netip.Addr {

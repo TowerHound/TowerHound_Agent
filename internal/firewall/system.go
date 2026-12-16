@@ -34,7 +34,7 @@ var ErrNoTable = errors.New("table does not exist")
 type NFT interface {
 	// Load runs the script as one transaction (nft -f).
 	Load(ctx context.Context, script string) error
-	// Fingerprint returns a digest of the table structure without set elements, or ErrNoTable.
+	// Fingerprint returns a digest of the table's input chain, or ErrNoTable.
 	Fingerprint(ctx context.Context) (string, error)
 	// Delete removes the table; no error if it does not exist.
 	Delete(ctx context.Context) error
@@ -84,11 +84,9 @@ func (e Exec) Load(ctx context.Context, script string) error {
 }
 
 func (e Exec) Fingerprint(ctx context.Context) (string, error) {
-	// -t (terse: without set elements) keeps the listing small with large country sets; nft before 0.9.1 lacks it.
-	out, err := e.run(ctx, "", "-t", "list", "table", TableFamily, TableName)
-	if err != nil && (strings.Contains(err.Error(), "unrecognized option") || strings.Contains(err.Error(), "invalid option")) {
-		out, err = e.run(ctx, "", "list", "table", TableFamily, TableName)
-	}
+	// Only the input chain: listing the table, or every table, makes nft read all set elements from the kernel, which
+	// takes about half a second with large country sets. The chain still shows a removed table and changed rules.
+	out, err := e.run(ctx, "", "list", "chain", TableFamily, TableName, "input")
 	if err != nil {
 		if strings.Contains(err.Error(), "No such file or directory") {
 			return "", ErrNoTable
@@ -118,7 +116,8 @@ func (e Exec) Version(ctx context.Context) (string, error) {
 }
 
 func (e Exec) Usable(ctx context.Context) error {
-	_, err := e.run(ctx, "", "list", "tables")
+	// Chains only (see Fingerprint): "list tables" would read every set element of every table.
+	_, err := e.run(ctx, "", "list", "chains", TableFamily)
 	return err
 }
 

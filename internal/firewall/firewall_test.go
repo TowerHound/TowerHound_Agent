@@ -576,3 +576,16 @@ func TestDetectHostFirewalls(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+func TestRangePrefix(t *testing.T) {
+	for in, want := range map[string]string{
+		"10.0.0.0-10.255.255.255": "10.0.0.0/8", "0.0.0.0-255.255.255.255": "0.0.0.0/0", "10.0.0.0-10.0.0.0": "10.0.0.0",
+		"10.0.0.1-10.0.0.2": "10.0.0.1-10.0.0.2", "10.0.0.0-10.0.1.254": "10.0.0.0-10.0.1.254", "2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff": "2001:db8::/32",
+		"::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff": "::/0", "10.0.0.128-10.0.0.255": "10.0.0.128/25",
+	} {
+		r, err := parseRange(in)
+		if err != nil || r.String() != want {
+			t.Errorf("%s → %q %v, want %s", in, r.String(), err, want)
+		}
+	}
+}

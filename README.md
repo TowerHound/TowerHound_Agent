@@ -328,8 +328,9 @@ as signed `firewall_apply` commands; the agent never opens a port and never touc
 - **Reboots.** nftables rules do not survive a reboot. On start the agent loads the last confirmed rule set; a pending
   one is loaded again only if the machine did not reboot and its window has not ended. If the agent does not start,
   there are no TowerHound rules.
-- **Drift.** Every minute the table structure is compared with what was loaded; if something removed or changed it
-  (`nft flush ruleset`, a firewall tool flushing everything) it is loaded again and reported.
+- **Drift.** Every minute the input chain of the table is compared with what was loaded; if something removed the table
+  or changed the chain (`nft flush ruleset`, a firewall tool flushing everything) the rule set is loaded again and
+  reported. Set elements are not compared: listing them takes about half a second with large country sets.
 - **Countries.** Only the lists of the countries the rules name are downloaded, and each must match the SHA-256 in the
   signed command.
 - **Switches.** `towerhound-agent firewall off` (until `firewall on`) and `[firewall] enabled = false` in `policy.toml`
