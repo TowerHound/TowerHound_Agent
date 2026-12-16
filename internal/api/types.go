@@ -156,6 +156,8 @@ type HeartbeatRequest struct {
 	Spool       SpoolInfo   `json:"spool"`
 	Clock       ClockInfo   `json:"clock"`
 	Metrics     MetricsInfo `json:"metrics"`
+	// Firewall is the port access rule state (protocol §17.6); nil in user mode.
+	Firewall *FirewallInfo `json:"firewall,omitempty"`
 }
 
 // HeartbeatResponse is the 200 response.
@@ -250,4 +252,59 @@ type DeregisterRequest struct {
 	V            int    `json:"v"`
 	Reason       string `json:"reason"`
 	PurgeScanner bool   `json:"purge_scanner"`
+}
+
+// FirewallInfo is the heartbeat firewall block (protocol §17.6).
+type FirewallInfo struct {
+	Supported bool   `json:"supported"`
+	Reason    string `json:"reason,omitempty"` // why not supported: user_mode, nft_missing, kernel_too_old, ...
+	Version   string `json:"nft_version,omitempty"`
+	// DisabledBy is "policy" (policy.toml [firewall] enabled = false) or "local" (towerhound-agent firewall off).
+	DisabledBy        string               `json:"disabled_by,omitempty"`
+	ConfirmedRevision *int64               `json:"confirmed_revision"`
+	Pending           *FirewallPending     `json:"pending"`
+	TablePresent      bool                 `json:"table_present"`
+	Elements          FirewallElements     `json:"elements"`
+	Drift             FirewallDrift        `json:"drift"`
+	Events            []FirewallEvent      `json:"events"`
+	HostFirewalls     []FirewallHostStatus `json:"host_firewalls"`
+}
+
+// FirewallPending is a loaded rule set that is not confirmed yet.
+type FirewallPending struct {
+	Revision     int64  `json:"revision"`
+	Confirm      string `json:"confirm"`
+	AppliedAt    int64  `json:"applied_at"`
+	AutoDeadline int64  `json:"auto_deadline"`
+	UserDeadline int64  `json:"user_deadline,omitempty"`
+	AutoOK       bool   `json:"auto_ok"`
+}
+
+// FirewallElements counts the interval set elements of the active rule set.
+type FirewallElements struct {
+	IPv4 int `json:"ipv4"`
+	IPv6 int `json:"ipv6"`
+}
+
+// FirewallDrift counts repairs after the table was removed or changed by something else.
+type FirewallDrift struct {
+	Count      int    `json:"count"`
+	LastAt     int64  `json:"last_at,omitempty"`
+	LastReason string `json:"last_reason,omitempty"`
+}
+
+// FirewallEvent is a state change since the last delivered heartbeat (applied, confirmed, rolled_back,
+// superseded, failed, drift_repaired, expired, disabled, enabled).
+type FirewallEvent struct {
+	Seq      int64  `json:"seq"`
+	Revision int64  `json:"revision,omitempty"`
+	Event    string `json:"event"`
+	Reason   string `json:"reason,omitempty"`
+	At       int64  `json:"at"`
+}
+
+// FirewallHostStatus is a firewall found on the host.
+type FirewallHostStatus struct {
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
 }

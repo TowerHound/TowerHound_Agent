@@ -280,3 +280,9 @@ func (p Probe) owner(dir string, users map[uint32]string) string {
 	}
 	return strconv.FormatUint(uint64(st.Uid), 10)
 }
+
+// KernelRelease returns the running kernel release (uname -r).
+func KernelRelease() string {
+	b, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	return strings.TrimSpace(string(b))
+}

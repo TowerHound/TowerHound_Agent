@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -31,6 +32,9 @@ type Validated struct {
 	ScanID string
 	// File is the original location of the file being restored (restore).
 	File string
+	// Firewall is the rule set of firewall_apply; Revision the target of firewall_confirm / firewall_rollback.
+	Firewall *firewall.Spec
+	Revision int64
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -62,7 +66,7 @@ func ValidUser(u string) bool { return userPattern.MatchString(u) }
 // Check validates the action and builds the argv.
 func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 	// 7. allow list.
-	if !slices.Contains(policy.Actions, p.Action) {
+	if !slices.Contains(policy.Commands, p.Action) {
 		return nil, reject(CodeUnknownAction, "action %q is not in the allow list", p.Action)
 	}
 	// 8. local restriction (policy.toml).
@@ -122,6 +126,22 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, rj
 		}
 		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}, File: *a.File}, nil
+
+	case policy.FirewallApply:
+		spec, err := firewall.ParseSpec(p.Args)
+		if err != nil {
+			return nil, reject(CodeInvalidArgs, "%v", err)
+		}
+		return &Validated{Action: p.Action, Argv: []string{"nft", "-f", "-"}, Firewall: spec, Revision: spec.Revision}, nil
+
+	case policy.FirewallConfirm, policy.FirewallRollback:
+		var a struct {
+			Revision *int64 `json:"revision"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.Revision == nil || *a.Revision < 1 {
+			return nil, reject(CodeInvalidArgs, "expected args {revision}")
+		}
+		return &Validated{Action: p.Action, Argv: []string{"nft", "-f", "-"}, Revision: *a.Revision}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }

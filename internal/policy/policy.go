@@ -21,7 +21,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 )
 
-// Actions: these six are the only ones the agent knows (agent protocol §6.4). There is no generic "run command"
+// Actions: these are the only ones the agent knows (agent protocol §6.4, §17.4). There is no generic "run command"
 // capability.
 const (
 	ScanAll    = "scan_all"
@@ -30,13 +30,26 @@ const (
 	Quarantine = "quarantine"
 	Clean      = "clean"
 	Restore    = "restore"
+	// FirewallApply loads port access rules (§17). FirewallConfirm and FirewallRollback finish its confirmation
+	// window; they are not listed in policy.toml: they are permitted exactly when FirewallApply is.
+	FirewallApply    = "firewall_apply"
+	FirewallConfirm  = "firewall_confirm"
+	FirewallRollback = "firewall_rollback"
 )
 
-// Actions is the allow list, in agent protocol order.
-var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore}
+// Actions is the allow list of policy.toml, in agent protocol order.
+var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply}
 
-// Destructive lists the actions that modify files; they are disabled in monitor mode.
-var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true}
+// Commands is every action the agent accepts.
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback}
+
+// Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
+var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
+
+// IsFirewall reports whether the action belongs to the port access rules.
+func IsFirewall(action string) bool {
+	return action == FirewallApply || action == FirewallConfirm || action == FirewallRollback
+}
 
 // Modes.
 const (
@@ -52,8 +65,9 @@ const ExampleFile = `# TowerHound local restriction file (optional). Only this s
 # mode = "managed": no additional local restriction (the panel setting applies).
 mode = "monitor"
 
-# Effective permissions = allow ∩ actions permitted by the mode.
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore"]
+# Effective permissions = allow ∩ actions permitted by the mode. firewall_apply loads the port access rules chosen
+# in the panel (only in managed mode).
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
 extra_scan_roots = []
@@ -72,6 +86,11 @@ enabled = true          # false: access logs are not read
 sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
+
+# Port access rules (IP / country). false: the agent removes its nftables table (inet towerhound) and loads no rules,
+# whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
+[firewall]
+enabled = true
 `
 
 // Policy is the evaluated policy.
@@ -80,8 +99,10 @@ type Policy struct {
 	Allow          []string // effective permissions, in agent protocol order
 	ExtraScanRoots []string
 	Metrics        Metrics
-	SHA256         *string // nil if there is no file
-	Err            string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+	// FirewallEnabled is false when policy.toml switches the port access rules off.
+	FirewallEnabled bool
+	SHA256          *string // nil if there is no file
+	Err             string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
 }
 
 // Metrics is the local restriction on server health metrics. The monitoring plan from the API decides what is
@@ -116,7 +137,10 @@ type file struct {
 	Allow          *[]string    `toml:"allow"`
 	ExtraScanRoots []string     `toml:"extra_scan_roots"`
 	Metrics        *metricsFile `toml:"metrics"`
-	Traffic        *trafficFile `toml:"traffic"`
+	Firewall       *struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"firewall"`
+	Traffic *trafficFile `toml:"traffic"`
 }
 
 type trafficFile struct {
@@ -133,13 +157,14 @@ type metricsFile struct {
 	ExcludeServices []string `toml:"exclude_services"`
 }
 
-// Load reads the file and never returns an error. Without a file there is no local restriction (managed, all six
-// actions, SHA256 nil). If the file exists but cannot be read or is invalid, the customer wanted a restriction:
+// Load reads the file and never returns an error. Without a file there is no local restriction (managed, every
+// action, SHA256 nil). If the file exists but cannot be read or is invalid, the customer wanted a restriction:
 // the agent fails safe (monitor) and reports the error in the heartbeat.
 func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction()}
+		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
+			FirewallEnabled: true}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -206,7 +231,8 @@ func Parse(b []byte) (Policy, error) {
 	if err := parseTraffic(f.Traffic, &m); err != nil {
 		return Policy{}, err
 	}
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m}, nil
+	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
+	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw}, nil
 }
 
 func parseMetrics(f *metricsFile) (Metrics, error) {
@@ -316,8 +342,20 @@ func ValidateExtraRoot(r string) error {
 	return nil
 }
 
-// Permits reports whether the local policy allows the action.
-func (p Policy) Permits(action string) bool { return slices.Contains(p.Allow, action) }
+// Permits reports whether the local policy allows the action. Confirming and rolling back port access rules follow
+// firewall_apply; rolling back is always permitted, since it only restores rules that were confirmed before.
+func (p Policy) Permits(action string) bool {
+	switch action {
+	case FirewallRollback:
+		return true
+	case FirewallConfirm:
+		action = FirewallApply
+	}
+	if action == FirewallApply && !p.FirewallEnabled {
+		return false
+	}
+	return slices.Contains(p.Allow, action)
+}
 
 // Info returns the heartbeat policy block.
 func (p Policy) Info() api.PolicyInfo {

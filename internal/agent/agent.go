@@ -20,6 +20,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/collector"
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
@@ -62,7 +63,9 @@ type Agent struct {
 	Systemd     metrics.Systemd
 	// AccessLogs finds the web server access logs; nil = the host's real layout.
 	AccessLogs *accesslog.Discoverer
-	Log        *slog.Logger
+	// Firewall manages the port access rules (protocol §17); nil in user mode.
+	Firewall *firewall.Manager
+	Log      *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -154,8 +157,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop}
+	if a.Firewall != nil {
+		a.Firewall.Startup(ctx)
+		loops = append(loops, a.firewallLoop)
+	}
 	var wg sync.WaitGroup
-	for _, loop := range []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop} {
+	for _, loop := range loops {
 		wg.Add(1)
 		go func() { defer wg.Done(); loop(ctx) }()
 	}
@@ -287,9 +295,21 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Clock:       api.ClockInfo{OffsetSeconds: a.Client.ClockOffset()},
 		Metrics:     a.metricsInfo(),
 	}
+	var fwSeq int64
+	if a.Firewall != nil {
+		req.Firewall, fwSeq = a.Firewall.Info(ctx)
+	}
+	started := time.Now()
 	resp, err := a.Client.Heartbeat(ctx, req)
 	if err != nil {
 		return err
+	}
+	if a.Firewall != nil {
+		a.Firewall.AckEvents(fwSeq)
+		// A rule set loaded before this heartbeat started has passed the automatic stage: report it right away.
+		if a.Firewall.HeartbeatOK(started) {
+			signal(a.wakeHeartbeat)
+		}
 	}
 	a.mu.Lock()
 	a.intervals = resp.Intervals.Clamp()
@@ -487,6 +507,10 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	if rj != nil {
 		a.Log.Warn("command rejected", "id", p.ID, "action", p.Action, "code", rj.Code, "reason", rj.Message)
 		a.finish(ctx, p.ID, api.CommandResult{Status: "rejected", FinishedAt: now.Unix(), Error: rj.APIError()})
+		return
+	}
+	if policy.IsFirewall(v.Action) {
+		a.handleFirewall(ctx, p.ID, v, now.Unix())
 		return
 	}
 	// 10. scanner engine.
