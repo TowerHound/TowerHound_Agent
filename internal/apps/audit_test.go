@@ -268,20 +268,23 @@ func TestChangedFiles(t *testing.T) {
 	w.write(map[string]string{"app/app/New.php": "<?php 4"})
 	w.expect("after the deployment", "app", " | app/New.php")
 
-	// Deployments that only one mark shows.
-	for name, files := range map[string]map[string]string{
-		"packed ref": {"app/.git/packed-refs": "# pack-refs\n" + strings.Repeat("c", 40) + " refs/heads/main\n", "app/.git/refs/heads/main": "-> gone"},
-		"detached":   {"app/.git/HEAD": commit("d")},
-		"lock file":  {"app/composer.lock": lock("laravel/framework@v11.0.1")},
-		"installed":  {"app/vendor/composer/installed.json": lock("laravel/framework@v11.0.2")},
-		"npm lock":   {"app/package-lock.json": npmLock("vite@5.0.0")},
-		"REVISION":   {"app/REVISION": "42"},
+	// Deployments that only one mark shows. In this order: a detached HEAD does not read the refs.
+	for _, d := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"packed ref", map[string]string{"app/.git/packed-refs": "# pack-refs\n" + strings.Repeat("c", 40) + " refs/heads/main\n", "app/.git/refs/heads/main": "-> gone"}},
+		{"detached", map[string]string{"app/.git/HEAD": commit("d")}},
+		{"lock file", map[string]string{"app/composer.lock": lock("laravel/framework@v11.0.1")}},
+		{"installed", map[string]string{"app/vendor/composer/installed.json": lock("laravel/framework@v11.0.2")}},
+		{"npm lock", map[string]string{"app/package-lock.json": npmLock("vite@5.0.0")}},
+		{"REVISION", map[string]string{"app/REVISION": "42"}},
 	} {
-		w.expect(name+", before", "app", w.scan("app"))
-		files["app/app/"+strings.ReplaceAll(name, " ", "")+".php"] = "<?php 1"
-		w.write(files)
+		w.expect(d.name+", before", "app", w.scan("app"))
+		d.files["app/app/"+strings.ReplaceAll(d.name, " ", "")+".php"] = "<?php 1"
+		w.write(d.files)
 		if got := w.scan("app"); got != " | app/New.php" { // reported before and not touched by any of them
-			t.Errorf("%s: %q", name, got)
+			t.Errorf("%s: %q", d.name, got)
 		}
 	}
 }
@@ -404,7 +407,7 @@ func TestCodeIgniter3Core(t *testing.T) {
 func TestChangesAreBounded(t *testing.T) {
 	var list []changed
 	for i := range 100 {
-		list = append(list, changed{path: fmt.Sprintf("%s\n\x1b[31m\xff%03d.php", strings.Repeat("ü", 400), i), at: time.Unix(int64(i), 0)})
+		list = append(list, changed{path: fmt.Sprintf("%s\n\x1b[31m\xff%03d.php", strings.Repeat("é", 400), i), at: time.Unix(int64(i), 0)})
 	}
 	c := newChanges(list)
 	if c.Total != 100 || len(c.List) != maxListed {
