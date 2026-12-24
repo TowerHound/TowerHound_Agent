@@ -135,7 +135,8 @@ func TestSpoolWriteSplitsLargeBatches(t *testing.T) {
 	}
 	s2 := testSpool(t)
 	full, _, _ := Encode(Batch{V: 1, BatchID: "01JFA2M7X0K4D9Q3T5V8W1Y6Z2", CreatedAt: now.Unix(), Samples: samples(1796400000, 8), Inventory: inv()})
-	s2.MaxCompressed = len(full) - 1 // force size-based splitting
+	// Force size-based splitting. The random batch id moves the compressed size by a few bytes, so leave a margin.
+	s2.MaxCompressed = len(full) * 9 / 10
 	if n, err := s2.Write(samples(1796400000, 8), inv(), now); err != nil || n < 2 {
 		t.Fatalf("size split → %d batches, %v", n, err)
 	}
