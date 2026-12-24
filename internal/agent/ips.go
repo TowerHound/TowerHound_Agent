@@ -169,6 +169,10 @@ func (a *Agent) ipsInfo() (*api.IPSInfo, ips.Delivery) {
 			info.DisabledBy = a.ipsDisabledBy()
 		}
 	}
+	if !a.ipsAllowed.Load() {
+		// Said without a policy too: the panel must not offer what this server would refuse.
+		info.DisabledBy = ipsOffPolicy
+	}
 	return info, d
 }
 

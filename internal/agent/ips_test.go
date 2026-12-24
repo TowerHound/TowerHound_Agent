@@ -62,6 +62,10 @@ func TestAttackScoring(t *testing.T) {
 	if info, _ := a.ipsInfo(); info.Mode != ips.ModeOff || len(info.Decisions) != 0 || info.PolicyVersion != nil {
 		t.Fatalf("scoring without a policy: %+v", info)
 	}
+	a.ipsAllowed.Store(false)
+	if info, _ := a.ipsInfo(); info.DisabledBy != "policy" {
+		t.Fatalf("policy.toml not reported before the first policy: %+v", info)
+	}
 
 	b, _ := json.Marshal(storedIPSPolicy{AgentID: "A1", Args: json.RawMessage(ipsArgs(ips.ModeObserve))})
 	os.WriteFile(paths.IPSPolicyFile(), b, 0o600)
