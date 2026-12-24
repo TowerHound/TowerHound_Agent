@@ -28,6 +28,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
+	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -64,6 +65,8 @@ type Agent struct {
 	Systemd     metrics.Systemd
 	// AccessLogs finds the web server access logs; nil = the host's real layout.
 	AccessLogs *accesslog.Discoverer
+	// SSHHost is where failed SSH logins are read from; the zero value is the real host.
+	SSHHost sshlog.Host
 	// Firewall manages the port access rules (protocol §17); nil in user mode.
 	Firewall *firewall.Manager
 	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
@@ -79,6 +82,9 @@ type Agent struct {
 	metricsPol  atomic.Pointer[policy.Metrics] // local restriction from policy.toml, refreshed every heartbeat
 	trafficMu   sync.Mutex
 	traffic     *accesslog.Runner // nil while site traffic is not read
+
+	sshMu sync.Mutex
+	ssh   *sshlog.Runner // nil while failed SSH logins are not read
 
 	ips        *ips.Engine
 	ipsPolicy  atomic.Pointer[ips.Policy] // last policy from the panel; nil without one
@@ -176,7 +182,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
-	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop}
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop)

@@ -91,6 +91,11 @@ sources = true          # false: no visitor addresses are sent (busiest addresse
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
 
+# Failed SSH logins: how often and from which addresses, read from the journal or the authentication log. User names are
+# never sent and nothing is blocked. It needs [metrics] enabled. false: the logins are not read, whatever the panel says.
+[ssh]
+enabled = true
+
 # Port access rules (IP / country). false: the agent removes its nftables table (inet towerhound) and loads no rules,
 # whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
 [firewall]
@@ -149,6 +154,8 @@ type Metrics struct {
 	TrafficSources bool     `json:"traffic_sources"` // false: no visitor addresses are sent
 	ExcludeSites   []string `json:"exclude_sites"`   // path.Match patterns on site names; never read
 	TrustedProxies []string `json:"trusted_proxies"` // addresses or prefixes whose X-Forwarded-For is believed
+	// [ssh]
+	SSH bool `json:"ssh"` // false: failed SSH logins are not read
 }
 
 // Bounds of the list settings.
@@ -162,7 +169,7 @@ const (
 // noMetricsRestriction is the metrics block without a local restriction.
 func noMetricsRestriction() Metrics {
 	return Metrics{Enabled: true, Services: true, ExcludeServices: []string{}, Ports: true,
-		Traffic: true, TrafficSources: true, ExcludeSites: []string{}, TrustedProxies: []string{}}
+		Traffic: true, TrafficSources: true, ExcludeSites: []string{}, TrustedProxies: []string{}, SSH: true}
 }
 
 type file struct {
@@ -176,6 +183,9 @@ type file struct {
 	IPS *struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"ips"`
+	SSH *struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"ssh"`
 	Traffic *trafficFile `toml:"traffic"`
 	Apps    *appsFile    `toml:"apps"`
 }
@@ -278,6 +288,7 @@ func Parse(b []byte) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	m.SSH = f.SSH == nil || f.SSH.Enabled == nil || *f.SSH.Enabled
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
 	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, Apps: inventory}, nil

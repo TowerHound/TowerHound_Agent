@@ -211,3 +211,20 @@ trusted_proxies = ["10.0.0.0/8", "192.0.2.10"]`))
 		t.Fatal("traffic on after an unreadable policy file")
 	}
 }
+
+func TestSSHSection(t *testing.T) {
+	for in, want := range map[string]bool{"": true, "[ssh]": true, "[ssh]\nenabled = true": true, "[ssh]\nenabled = false": false, ExampleFile: true} {
+		if p, err := Parse([]byte(in)); err != nil || p.Metrics.SSH != want {
+			t.Errorf("%q: %v %v", in, p.Metrics.SSH, err)
+		}
+	}
+	if _, err := Parse([]byte("[ssh]\nenable = false")); err == nil {
+		t.Error("unknown key in [ssh] accepted")
+	}
+	if !Load(filepath.Join(t.TempDir(), "none")).Metrics.SSH {
+		t.Error("off without a file")
+	}
+	if Load(t.TempDir()).Metrics.SSH { // a directory cannot be read: fail safe
+		t.Error("on after an unreadable policy file")
+	}
+}
