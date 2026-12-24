@@ -398,9 +398,14 @@ server and the versions of their packages every few hours, so the panel can show
 - **Where it looks.** The scan roots (homes, sites, `extra_scan_roots`), 6 levels deep. Not entered: hidden directories,
   `node_modules`, `vendor`, WordPress core and `wp-content` (plugins bundle packages the site owner cannot update), mail,
   and mounts without a local disk (network, FUSE).
+- **`extra_scan_roots` may be links themselves,** and are followed. Do not name a directory there whose parent a customer
+  can write to: the customer could replace it with a link to another account.
 - **Limits.** 20,000 directories and 5 minutes per root, 300,000 directories and 30 minutes in total, 16 MiB per file,
-  10,000 packages per project, 2,000 projects and 300,000 packages in total. One root gets at most half of what is left
-  of the totals, so that one account cannot keep the others out. The walk rests about half of the time. When a limit is reached or a file cannot be read, the snapshot is marked incomplete.
+  10,000 packages per project, 2,000 projects and 300,000 packages in total. A lock file with a
+  line or key over 64 KiB is refused. One root gets at most half of what is left of the totals, and each scan starts with
+  another one, so that one account cannot keep the others out. The walk rests about half of the time. When a limit is
+  reached or a file cannot be read, the snapshot is marked incomplete. A project the API does not accept (over 2 MiB
+  compressed, for example) is left out in the same way; the others are still sent.
 - **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `exclude_paths`, `exclude_packages`. They apply within
   minutes. Switching the inventory off is reported in the heartbeat, so that the API deletes what it has stored.
 

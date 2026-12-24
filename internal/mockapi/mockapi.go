@@ -469,6 +469,10 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request, raw []byte, sum
 
 func (s *Server) apps(w http.ResponseWriter, raw []byte) (int, string) {
 	var p api.AppsSnapshot
+	if len(raw) > 2<<20 {
+		writeErr(w, 413, "payload_too_large", "2 MiB", nil)
+		return 413, "payload_too_large"
+	}
 	zr, err := gzip.NewReader(bytes.NewReader(raw))
 	if err == nil {
 		err = json.NewDecoder(io.LimitReader(zr, 8<<20)).Decode(&p)
@@ -483,7 +487,7 @@ func (s *Server) apps(w http.ResponseWriter, raw []byte) (int, string) {
 	}
 	if s.AppsStatus != nil {
 		if st := s.AppsStatus(p); st != 0 {
-			code := map[int]string{422: "validation_failed", 500: "internal_error"}[st]
+			code := map[int]string{413: "payload_too_large", 422: "validation_failed", 500: "internal_error"}[st]
 			writeErr(w, st, code, "test answer", nil)
 			return st, code
 		}

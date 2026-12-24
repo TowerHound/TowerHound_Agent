@@ -79,6 +79,9 @@ type Scanner struct {
 	// SkipDirs are directories never entered (mount points of network and pseudo file systems).
 	SkipDirs map[string]bool
 	Limits   Limits
+	// Turn is a number that changes from scan to scan. Among roots of the same depth it picks the one to start with, so
+	// that it is not always the same ones that get nothing when the time or another total runs out.
+	Turn int
 }
 
 // Result is one snapshot.
@@ -99,6 +102,7 @@ func (s Scanner) Scan(ctx context.Context) Result {
 
 	w := &walker{Scanner: s, lim: lim, roots: map[string]bool{}, seen: map[inode]bool{}}
 	roots := make([]string, 0, len(s.Roots))
+	depth := func(root string) int { return strings.Count(root, "/") }
 	for _, r := range s.Roots {
 		if r = path.Clean(r); path.IsAbs(r) && r != "/" && !w.roots[r] {
 			w.roots[r] = true
@@ -108,10 +112,17 @@ func (s Scanner) Scan(ctx context.Context) Result {
 	// The most specific root first: each has its own share of the limits, and a root that contains others
 	// (/var/www/ over /var/www/vhosts/<domain>/) only adds what is not covered yet.
 	slices.SortFunc(roots, func(a, b string) int {
-		return cmp.Or(cmp.Compare(strings.Count(b, "/"), strings.Count(a, "/")), cmp.Compare(a, b))
+		return cmp.Or(cmp.Compare(depth(b), depth(a)), cmp.Compare(a, b))
 	})
-	for _, r := range roots {
-		w.walkRoot(ctx, r)
+	for len(roots) > 0 {
+		n := 1
+		for n < len(roots) && depth(roots[n]) == depth(roots[0]) {
+			n++
+		}
+		for i := range n {
+			w.walkRoot(ctx, roots[(i+s.Turn%n+n)%n])
+		}
+		roots = roots[n:]
 	}
 	if ctx.Err() != nil {
 		w.res.Incomplete = true

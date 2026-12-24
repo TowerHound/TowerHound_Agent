@@ -2,6 +2,7 @@ package apps
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"io/fs"
 	"path"
@@ -23,20 +24,20 @@ const (
 )
 
 // detect records the projects of one directory and reports whether it holds a PHP framework.
-func (w *walker) detect(dirFD int, shown string, files map[string]bool, dirs []string) (framework bool) {
-	if set, typ := w.php(dirFD, files, dirs); set != nil {
+func (w *walker) detect(ctx context.Context, dirFD int, shown string, files map[string]bool, dirs []string) (framework bool) {
+	if set, typ := w.php(ctx, dirFD, files, dirs); set != nil {
 		framework = typ != TypeComposer
 		w.add(shown, typ, set)
 	}
 	// A project that moved to pnpm or yarn often still has its old package-lock.json, hence the order.
 	for _, src := range []struct {
 		file  string
-		parse func([]byte, *packageSet) error
+		parse func(context.Context, []byte, *packageSet) error
 	}{{"pnpm-lock.yaml", parsePnpm}, {"yarn.lock", parseYarn}, {"package-lock.json", parseNPM}} {
 		if !files[src.file] {
 			continue
 		}
-		if set := w.read(dirFD, src.file, validNPMName, src.parse); set != nil {
+		if set := w.read(ctx, dirFD, src.file, validNPMName, src.parse); set != nil {
 			w.add(shown, TypeNPM, set)
 			break
 		}
@@ -45,15 +46,18 @@ func (w *walker) detect(dirFD int, shown string, files map[string]bool, dirs []s
 }
 
 // php returns the packages and the type of the PHP project in the directory, or nil.
-func (w *walker) php(dirFD int, files map[string]bool, dirs []string) (*packageSet, string) {
+func (w *walker) php(ctx context.Context, dirFD int, files map[string]bool, dirs []string) (*packageSet, string) {
 	var set *packageSet
 	// installed.json lists what is installed, composer.lock what should be: after a deployment that skipped
 	// "composer install" only the first is true.
 	if slices.Contains(dirs, "vendor") {
-		set = w.read(dirFD, "vendor/composer/installed.json", validComposerName, parseComposer)
+		set = w.read(ctx, dirFD, "vendor/composer/installed.json", validComposerName, parseComposer)
 	}
 	if set == nil && files["composer.lock"] {
-		set = w.read(dirFD, "composer.lock", validComposerName, parseComposer)
+		set = w.read(ctx, dirFD, "composer.lock", validComposerName, parseComposer)
+	}
+	if ctx.Err() != nil {
+		return nil, "" // without its packages the project would look as if it had lost them
 	}
 	// CodeIgniter 3, and CodeIgniter 4 without Composer, are unpacked into the project: the version is in the core.
 	if slices.Contains(dirs, "system") {
@@ -92,14 +96,18 @@ func (w *walker) php(dirFD int, files map[string]bool, dirs []string) (*packageS
 var ciVersion = regexp.MustCompile(`\bCI_VERSION['"]?\s*[=,]\s*['"]([0-9][0-9A-Za-z.+-]{0,31})['"]`)
 
 // read parses one project file; nil if it does not exist or cannot be used.
-func (w *walker) read(dirFD int, file string, valid *regexp.Regexp, parse func([]byte, *packageSet) error) *packageSet {
+func (w *walker) read(ctx context.Context, dirFD int, file string, valid *regexp.Regexp, parse func(context.Context, []byte, *packageSet) error) *packageSet {
 	b, err := readFile(dirFD, file, w.lim.FileBytes)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 		return nil // absent, or behind a link
 	}
 	set := w.newSet(valid)
 	if err == nil {
-		err = parse(b, set)
+		err = parse(ctx, b, set)
+	}
+	if ctx.Err() != nil {
+		w.res.Incomplete = true
+		return nil
 	}
 	if err != nil {
 		// Too large, not valid, or being written right now.
@@ -146,6 +154,9 @@ func (s *packageSet) add(name, version string, dev bool) {
 		s.full = true
 		return
 	}
+	// The strings may be parts of a much longer line, which they would keep in memory.
+	name, version = strings.Clone(name), strings.Clone(version)
+	p = Package{Name: name, Version: version}
 	s.names[name] = true
 	if !matchAny(s.exclude, strings.ToLower(name)) {
 		s.pkgs[p] = dev

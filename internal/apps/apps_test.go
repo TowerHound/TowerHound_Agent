@@ -2,6 +2,7 @@ package apps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -125,7 +127,7 @@ func TestProjectTypes(t *testing.T) {
 
 func TestLockFormats(t *testing.T) {
 	for name, tc := range map[string]struct {
-		parse func([]byte, *packageSet) error
+		parse func(context.Context, []byte, *packageSet) error
 		in    string
 		want  string // "" = error
 	}{
@@ -218,7 +220,7 @@ overrides:
 			valid = validComposerName
 		}
 		set := w.newSet(valid)
-		err := tc.parse([]byte(tc.in), set)
+		err := tc.parse(context.Background(), []byte(tc.in), set)
 		var got []string
 		for _, p := range set.sorted() {
 			got = append(got, p.Name+"@"+p.Version)
@@ -311,7 +313,7 @@ snapshots:
 `
 	const pnpm9Want = "@o/native app both lost peer real tool* toolib*"
 	for name, tc := range map[string]struct {
-		parse func([]byte, *packageSet) error
+		parse func(context.Context, []byte, *packageSet) error
 		in    string
 		want  string
 	}{
@@ -340,7 +342,7 @@ snapshots:
 			valid = validComposerName
 		}
 		set := w.newSet(valid)
-		if err := tc.parse([]byte(tc.in), set); err != nil {
+		if err := tc.parse(context.Background(), []byte(tc.in), set); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 		var got []string
@@ -497,6 +499,145 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+// TestLongLines: what a scan keeps in memory depends on the names it returns, not on the files, and an entry costs no
+// more time when a name in the file is long.
+func TestLongLines(t *testing.T) {
+	const size = 8 << 20
+	pad := strings.Repeat("x", size)
+	scanFiles := func(t *testing.T, name string, content ...string) (Result, uint64) {
+		files := map[string]string{"ok/composer.lock": lock("a/b@1.0.0")}
+		for i, c := range content {
+			files[fmt.Sprintf("p%d/%s", i, name)] = c
+		}
+		root := tree(t, files)
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		r := scan(root)
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		kept := uint64(0)
+		if after.HeapAlloc > before.HeapAlloc {
+			kept = after.HeapAlloc - before.HeapAlloc
+		}
+		if len(r.Apps) == 0 || r.Apps[0].Packages[0].Name != "a/b" {
+			t.Errorf("%s: the other project is missing: %v", name, show(root, r))
+		}
+		return r, kept
+	}
+	for name, content := range map[string]string{
+		"yarn.lock":         "# yarn lockfile v1\na@^1, " + pad + ":\n  version \"1.0.0\"\n",
+		"pnpm-lock.yaml":    "lockfileVersion: '6.0'\npackages:\n  /a@1.0.0(" + pad + "):\n    x: 1\n",
+		"package-lock.json": `{"packages":{"` + pad + `/node_modules/a":{"version":"1.0.0"}}}`,
+	} {
+		if r, _ := scanFiles(t, name, content); len(r.Apps) != 1 || r.Unreadable != 1 || !r.Incomplete {
+			t.Errorf("%s: accepted: %d projects, %d unreadable", name, len(r.Apps), r.Unreadable)
+		}
+	}
+
+	// Lines of the permitted length, one package each: only the names stay in memory.
+	pad = pad[:maxLine-100]
+	var yarn, pnpm, npm strings.Builder
+	yarn.WriteString("# yarn lockfile v1\n")
+	pnpm.WriteString("lockfileVersion: '6.0'\npackages:\n")
+	npm.WriteString(`{"packages":{"":{}`)
+	for i := range 100 {
+		fmt.Fprintf(&yarn, "a%d@^1, %s:\n  version \"1.0.0\"\n", i, pad)
+		fmt.Fprintf(&pnpm, "  /a%d@1.0.0(%s):\n    x: 1\n", i, pad)
+		fmt.Fprintf(&npm, `,"%s/node_modules/a%d":{"version":"1.0.0"}`, pad, i)
+	}
+	npm.WriteString("}}")
+	for name, content := range map[string]string{"yarn.lock": yarn.String(), "pnpm-lock.yaml": pnpm.String(), "package-lock.json": npm.String()} {
+		r, kept := scanFiles(t, name, content)
+		if len(r.Apps) != 2 || len(r.Apps[1].Packages) != 100 {
+			t.Fatalf("%s: %d projects", name, len(r.Apps))
+		}
+		if kept > 1<<20 {
+			t.Errorf("%s: %d KiB kept for 100 packages", name, kept>>10)
+		}
+		runtime.KeepAlive(r)
+	}
+
+	// One long name with many versions.
+	graph := "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      " + pad + ":\n" + strings.Repeat("        version: 1.0.0\n", 190_000)
+	started := time.Now()
+	set := (&walker{lim: DefaultLimits}).newSet(validNPMName)
+	if err := parsePnpm(context.Background(), []byte(graph), set); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(started); d > 5*time.Second {
+		t.Errorf("one long name took %s", d)
+	}
+}
+
+// TestParsersStop: a parser ends with its context, not with the file.
+func TestParsersStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	many := func(format string) string {
+		var b strings.Builder
+		for i := range 3000 {
+			fmt.Fprintf(&b, format, i)
+		}
+		return b.String()
+	}
+	for name, tc := range map[string]struct {
+		parse func(context.Context, []byte, *packageSet) error
+		in    string
+	}{
+		"composer": {parseComposer, lock("a/b@1.0.0")},
+		"npm":      {parseNPM, npmLock("a@1.0.0")},
+		"yarn":     {parseYarn, "# yarn lockfile v1\n" + many("a%d@^1:\n  version \"1.0.0\"\n")},
+		"pnpm":     {parsePnpm, "lockfileVersion: '9.0'\npackages:\n" + many("  a%d@1.0.0:\n    x: 1\n")},
+	} {
+		if err := tc.parse(ctx, []byte(tc.in), (&walker{lim: DefaultLimits}).newSet(validNPMName)); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	deps := map[string][]pnpmDep{}
+	for i := range 3000 {
+		deps[fmt.Sprintf("a@%d", i)] = []pnpmDep{{"a", strconv.Itoa(i + 1)}}
+	}
+	g := pnpmGraph{dev: []pnpmDep{{"a", "0"}}, deps: deps}
+	if n := len(g.devOnly(ctx)); n > 1100 {
+		t.Errorf("the graph was followed to the end: %d", n)
+	}
+	// What was read of a project whose packages could not be read any more is not reported.
+	root := tree(t, map[string]string{"composer.lock": lock("a/b@1.0.0"), "system/core/CodeIgniter.php": "<?php const CI_VERSION = '3.1.13';"})
+	fd, err := syscall.Open(root, openFlags|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	w := &walker{lim: DefaultLimits}
+	if set, _ := w.php(ctx, fd, map[string]bool{"composer.lock": true}, []string{"system"}); set != nil || !w.res.Incomplete || w.res.Unreadable != 0 {
+		t.Errorf("%+v %+v", set, w.res)
+	}
+}
+
+// TestTurn: which accounts get nothing when a total runs out changes from scan to scan.
+func TestTurn(t *testing.T) {
+	files, listed := map[string]string{}, map[string]bool{}
+	var accounts []string
+	parent := t.TempDir()
+	for _, name := range []string{"amy", "bob", "cat", "dan", "eve"} {
+		accounts = append(accounts, parent+"/"+name)
+		for i := range 8 {
+			files[fmt.Sprintf("%s/%d/composer.lock", name, i)] = lock("a/a@1.0.0")
+		}
+	}
+	addTree(t, parent, files)
+	for turn := range 5 {
+		r := Scanner{Roots: accounts, Limits: Limits{Apps: 4}, Turn: turn}.Scan(context.Background())
+		for _, a := range r.Apps {
+			listed[filepath.Dir(a.Path)] = true
+		}
+	}
+	if len(listed) != len(accounts) {
+		t.Errorf("only %v were ever listed", listed)
+	}
+}
+
 func TestExclusionsAndRoots(t *testing.T) {
 	root := tree(t, map[string]string{
 		"sites/a.example/app/composer.lock":     lock("laravel/framework@v10.0.0", "acme/billing@1.0.0"),
@@ -642,9 +783,9 @@ func FuzzParsers(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
 		w := &walker{lim: DefaultLimits}
-		for _, parse := range []func([]byte, *packageSet) error{parseComposer, parseNPM, parseYarn, parsePnpm} {
+		for _, parse := range []func(context.Context, []byte, *packageSet) error{parseComposer, parseNPM, parseYarn, parsePnpm} {
 			set := w.newSet(validNPMName)
-			_ = parse(b, set)
+			_ = parse(context.Background(), b, set)
 			set.sorted()
 		}
 	})

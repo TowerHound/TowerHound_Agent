@@ -106,7 +106,7 @@ func (w *walker) walkRoot(ctx context.Context, root string) {
 		}
 		next := queue[0]
 		queue = queue[1:]
-		for _, sub := range w.visit(base, real, next) {
+		for _, sub := range w.visit(ctx, base, real, next) {
 			if len(queue) >= w.lim.DirsPerRoot {
 				w.res.Incomplete = true
 				break
@@ -124,7 +124,7 @@ func pause(ctx context.Context, d time.Duration) {
 }
 
 // visit records the projects in one directory and returns the directories below it to visit.
-func (w *walker) visit(base int, real string, n node) []node {
+func (w *walker) visit(ctx context.Context, base int, real string, n node) []node {
 	fd, err := openBeneath(base, n.rel)
 	if err != nil {
 		return nil // not readable, gone, or replaced by a link meanwhile
@@ -173,7 +173,7 @@ func (w *walker) visit(base int, real string, n node) []node {
 	slices.Sort(dirs)
 	dirs = slices.Compact(dirs)
 
-	framework := w.detect(fd, n.shown, files, dirs)
+	framework := w.detect(ctx, fd, n.shown, files, dirs)
 	if n.depth >= w.lim.Depth {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/mockapi"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 )
 
 // TestProjectInventory runs the agent against the mock API: no plan → no inventory; a plan → one snapshot with nothing
@@ -127,6 +129,100 @@ func TestProjectInventory(t *testing.T) {
 	}
 }
 
+// TestInventoryAroundRefusedProjects: a project the API cannot take is left out; every other one and the end of the
+// snapshot still arrive.
+func TestInventoryAroundRefusedProjects(t *testing.T) {
+	mock := mockapi.New(token)
+	srv := httptest.NewTLSServer(mock)
+	defer srv.Close()
+	rootCAs := x509.NewCertPool()
+	rootCAs.AddCert(srv.Certificate())
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	engine := fakeEngine(t, filepath.Join(dir, "scanner"))
+	_, cfg, err := Enroll(context.Background(), paths, EnrollOptions{Token: token, APIURL: srv.URL + "/agent/v1", RootCAs: rootCAs}, hostinfo.Probe{Home: dir}, engine, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := identity.Load(paths.KeyFile())
+	a := &Agent{Paths: paths, Config: cfg, Log: log}
+	if a.Client, err = NewClient(cfg, key, rootCAs, log); err != nil {
+		t.Fatal(err)
+	}
+	pol := &policy.Apps{Enabled: true}
+	a.appsPol.Store(pol)
+	a.appsPlan.Store(3600)
+
+	// Random names of the full length: more than 2 MiB even when compressed.
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
+	rnd := rand.New(rand.NewPCG(1, 2))
+	huge := make([]apps.Package, 10_000)
+	for i := range huge {
+		name := make([]byte, 310)
+		for j := range name {
+			name[j] = letters[rnd.IntN(len(letters))]
+		}
+		huge[i] = apps.Package{Name: string(name), Version: "1.0.0"}
+	}
+	project := func(path string) apps.App {
+		return apps.App{Path: path, Type: apps.TypeNPM, Packages: []apps.Package{{Name: "a", Version: "1.0.0"}}}
+	}
+	send := func(list ...apps.App) (paths string, end api.AppsSnapshot, err error) {
+		mock.AppsParts = nil
+		err = a.sendApps(context.Background(), apps.Result{Apps: list}, pol, api.NewBackoff())
+		for i, p := range mock.AppsSnapshot() {
+			for _, app := range p.Apps {
+				paths += app.Path
+			}
+			if p.Last != (i == len(mock.AppsParts)-1) {
+				t.Errorf("part %d: last = %v", i, p.Last)
+			}
+			end = p
+		}
+		return paths, end, err
+	}
+
+	big := apps.App{Path: "/big", Type: apps.TypeNPM, Packages: huge}
+	for want, list := range map[string][]apps.App{
+		"/a/c": {project("/a"), big, project("/c")},
+		"/a":   {project("/a"), big}, // the last one
+		"":     {big},
+	} {
+		if got, end, err := send(list...); err != nil || got != want || !end.Last || !end.Incomplete {
+			t.Errorf("too large: got %q %v last=%v incomplete=%v, want %q", got, err, end.Last, end.Incomplete, want)
+		}
+	}
+	if got, end, err := send(project("/a"), project("/b")); err != nil || got != "/a/b" || !end.Last || end.Incomplete {
+		t.Errorf("nothing refused: %q %v %+v", got, err, end)
+	}
+
+	for _, status := range []int{413, 422} {
+		mock.AppsStatus = func(p api.AppsSnapshot) int {
+			for _, app := range p.Apps {
+				if app.Path == "/bad" {
+					return status
+				}
+			}
+			return 0
+		}
+		if got, end, err := send(project("/a"), project("/b"), project("/bad"), project("/d"), project("/e")); err != nil || got != "/a/b/d/e" || !end.Last || !end.Incomplete {
+			t.Errorf("%d: got %q %v %+v", status, got, err, end)
+		}
+	}
+
+	// An API that takes nothing is not asked about every project.
+	asked := 0
+	mock.AppsStatus = func(api.AppsSnapshot) int { asked++; return 422 }
+	var many []apps.App
+	for i := range 200 {
+		many = append(many, project(fmt.Sprintf("/%d", i)))
+	}
+	if _, _, err := send(many...); err == nil || asked != maxAppsRefused+1 {
+		t.Errorf("err = %v after %d requests", err, asked)
+	}
+}
+
 func TestSplitApps(t *testing.T) {
 	var list []apps.App
 	for i := range 450 {
@@ -141,6 +237,19 @@ func TestSplitApps(t *testing.T) {
 	}
 	if fmt.Sprint(got) != "[200 200 50 1 1]" || total != len(list) {
 		t.Fatalf("%v", got)
+	}
+	long := make([]apps.Package, 5000)
+	for i := range long {
+		long[i] = apps.Package{Name: strings.Repeat("n", 300), Version: "1.0.0", Dev: true}
+	}
+	list = nil
+	for range 3 {
+		list = append(list, apps.App{Path: strings.Repeat("<", 1000), Packages: long})
+	}
+	for _, p := range splitApps(list) {
+		if b, _ := json.Marshal(p); len(p) != 1 || len(b) > appSize(p[0]) {
+			t.Fatalf("%d projects, %d bytes, computed %d", len(p), len(b), appSize(p[0]))
+		}
 	}
 	if p := splitApps(nil); len(p) != 1 || p[0] == nil || len(p[0]) != 0 {
 		t.Fatalf("an empty snapshot must be one empty part: %v", p)

@@ -2,16 +2,63 @@ package apps
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"iter"
 	"slices"
 	"strconv"
 	"strings"
 )
 
 // The JSON files are read as a token stream, one package at a time: a hostile file costs no more memory than its size.
+// Every parser stops when its context is done.
 
 var errFormat = errors.New("unexpected format")
+
+// maxLine bounds a line of a YAML-like file and a key of a JSON file. Real ones have a few hundred bytes; a file with a
+// longer one is refused, because work and memory per entry grow with it.
+const maxLine = 64 << 10
+
+// lines yields the lines of b without the spaces at their end. It ends early, with *err set, at a line that is too long
+// or when ctx is done.
+func lines(ctx context.Context, b []byte, err *error) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		n := 0
+		for line := range bytes.Lines(b) {
+			if len(line) > maxLine {
+				*err = errFormat
+				return
+			}
+			if n++; n%1024 == 0 && ctx.Err() != nil {
+				*err = ctx.Err()
+				return
+			}
+			if !yield(strings.TrimRight(string(line), " \r\n")) {
+				return
+			}
+		}
+	}
+}
+
+// ctxReader fails when ctx is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	// In small steps, so that the check comes often enough.
+	return r.r.Read(p[:min(len(p), 64<<10)])
+}
+
+func newDecoder(ctx context.Context, b []byte) *json.Decoder {
+	return json.NewDecoder(ctxReader{ctx, bytes.NewReader(b)})
+}
 
 // maxNesting bounds the nested "dependencies" of an old package-lock.json.
 const maxNesting = 100
@@ -38,7 +85,7 @@ func eachKey(dec *json.Decoder, fn func(key string) error) error {
 			return err
 		}
 		key, ok := tok.(string)
-		if !ok {
+		if !ok || len(key) > maxLine {
 			return errFormat
 		}
 		if err := fn(key); err != nil {
@@ -54,8 +101,8 @@ func skipValue(dec *json.Decoder) error {
 }
 
 // parseComposer reads composer.lock and vendor/composer/installed.json (an object since Composer 2, a list before).
-func parseComposer(b []byte, set *packageSet) error {
-	dec := json.NewDecoder(bytes.NewReader(b))
+func parseComposer(ctx context.Context, b []byte, set *packageSet) error {
+	dec := newDecoder(ctx, b)
 	list := func(dev bool) error {
 		if err := expect(dec, '['); err != nil {
 			return err
@@ -107,8 +154,8 @@ func parseComposer(b []byte, set *packageSet) error {
 }
 
 // parseNPM reads package-lock.json: "packages" (npm 7 and newer) or the nested "dependencies" of older versions.
-func parseNPM(b []byte, set *packageSet) error {
-	dec := json.NewDecoder(bytes.NewReader(b))
+func parseNPM(ctx context.Context, b []byte, set *packageSet) error {
+	dec := newDecoder(ctx, b)
 	hasPackages, found := bytes.Contains(b, []byte(`"node_modules/`)), false
 	err := eachKey(dec, func(key string) error {
 		switch {
@@ -193,7 +240,7 @@ func unquote(s string) string { return strings.Trim(strings.TrimSpace(s), `"'`) 
 //	                                     resolution: "name@npm:1.2.3"
 //
 // Neither tells which packages are for development only.
-func parseYarn(b []byte, set *packageSet) error {
+func parseYarn(ctx context.Context, b []byte, set *packageSet) (err error) {
 	var key, version, resolution string
 	found := false
 	flush := func() {
@@ -213,8 +260,7 @@ func parseYarn(b []byte, set *packageSet) error {
 		}
 		set.add(name, version, false)
 	}
-	for line := range bytes.Lines(b) {
-		l := strings.TrimRight(string(line), " \r\n")
+	for l := range lines(ctx, b, &err) {
 		switch {
 		case strings.HasPrefix(l, "# yarn lockfile") || l == "__metadata:":
 			found = true
@@ -236,6 +282,9 @@ func parseYarn(b []byte, set *packageSet) error {
 		}
 	}
 	flush()
+	if err != nil {
+		return err
+	}
 	if !found {
 		return errFormat
 	}
@@ -249,7 +298,7 @@ func parseYarn(b []byte, set *packageSet) error {
 //	'@scope/name@1.2.3':              9
 //
 // Up to version 6 "dev: true" below the key marks a package for development only; since 9 pnpmGraph finds these.
-func parsePnpm(b []byte, set *packageSet) error {
+func parsePnpm(ctx context.Context, b []byte, set *packageSet) (err error) {
 	major, section := 0, ""
 	var name, version string
 	var dev bool
@@ -258,8 +307,7 @@ func parsePnpm(b []byte, set *packageSet) error {
 		set.add(name, version, dev)
 		name, version, dev = "", "", false
 	}
-	for line := range bytes.Lines(b) {
-		l := strings.TrimRight(string(line), " \r\n")
+	for l := range lines(ctx, b, &err) {
 		if l == "" || l[0] == '#' {
 			continue
 		}
@@ -293,26 +341,29 @@ func parsePnpm(b []byte, set *packageSet) error {
 			name, version = splitSpec(key)
 			continue
 		}
-		parts := strings.Split(key, "/")
 		n := 1
 		if strings.HasPrefix(key, "@") {
 			n = 2
 		}
+		parts := strings.SplitN(key, "/", n+2)
 		if len(parts) > n {
 			name = strings.Join(parts[:n], "/")
 			version, _, _ = strings.Cut(parts[n], "_")
 		}
 	}
 	flush()
+	if err != nil {
+		return err
+	}
 	if major < 5 {
 		return errFormat
 	}
-	for p := range graph.devOnly() {
+	for p := range graph.devOnly(ctx) {
 		if _, ok := set.pkgs[p]; ok {
 			set.pkgs[p] = true
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // yamlKey returns the key of a line that holds nothing else, or an empty value.
@@ -353,7 +404,9 @@ func (g *pnpmGraph) line(section, l string) {
 		g.node, g.kind, g.name = yamlKey(l), "", ""
 		if section == "snapshots:" {
 			g.size++
-			g.deps[g.node] = g.deps[g.node]
+			if _, ok := g.deps[g.node]; !ok {
+				g.deps[g.node] = nil
+			}
 		}
 	case indent == 4:
 		g.kind, g.name = yamlKey(l), ""
@@ -365,27 +418,31 @@ func (g *pnpmGraph) line(section, l string) {
 		g.size++
 		g.deps[g.node] = append(g.deps[g.node], pnpmDep{unquote(name), unquote(version)})
 	case indent == 8 && section == "importers:":
-		if v, ok := strings.CutPrefix(l, "        version: "); ok {
+		if v, ok := strings.CutPrefix(l, "        version: "); ok && g.name != "" {
 			g.size++
 			if d := (pnpmDep{g.name, unquote(v)}); g.kind == "devDependencies" {
 				g.dev = append(g.dev, d)
 			} else {
 				g.prod = append(g.prod, d)
 			}
+			g.name = "" // one version per name
 		}
 	}
 }
 
 // devOnly returns the packages for development only. It returns none when a production dependency cannot be followed:
 // a package wrongly marked would hide its vulnerabilities, one wrongly not marked is only listed too often.
-func (g *pnpmGraph) devOnly() map[Package]bool {
+func (g *pnpmGraph) devOnly(ctx context.Context) map[Package]bool {
 	if g.size > maxPnpmGraph {
 		return nil
 	}
 	seen, out := map[string]bool{}, map[Package]bool{}
 	walk := func(todo []pnpmDep, visit func(Package)) (complete bool) {
 		complete = true
-		for len(todo) > 0 {
+		for n := 1; len(todo) > 0; n++ {
+			if n%1024 == 0 && ctx.Err() != nil {
+				return false
+			}
 			d := todo[len(todo)-1]
 			todo = todo[:len(todo)-1]
 			if strings.HasPrefix(d.version, "link:") {
