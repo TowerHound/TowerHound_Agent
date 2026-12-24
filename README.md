@@ -239,6 +239,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
+| `/var/lib/towerhound/apps/` (0600) | Checksums of the PHP files of each project, see [Checks of PHP projects](#checks-of-php-projects) |
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
 | `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
 | `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
@@ -388,7 +389,7 @@ server and the versions of their packages every few hours, so the panel can show
 | `npm` | a lock file; the first one present counts | `pnpm-lock.yaml`, `yarn.lock` (classic and newer), `package-lock.json` |
 
 - **What is sent.** The project's path and type, the package names and versions, and whether a package is used for
-  development only. No file content, project name, URL, author or setting. Branches (`dev-main`), links and repository URLs are left out.
+  development only. No file content, project name, URL or author. Branches (`dev-main`), links and repository URLs are left out.
 - **Development packages.** The mark comes from `composer.lock`, `installed.json` (Composer 2), `package-lock.json` and
   `pnpm-lock.yaml`. `yarn.lock` does not tell, so its packages are never marked; neither is a package in doubt.
 - **It only reads files.** No `composer`, `npm`, `git` or any other command runs: started as root inside a customer's
@@ -407,8 +408,42 @@ server and the versions of their packages every few hours, so the panel can show
   another one, so that one account cannot keep the others out. The walk rests about half of the time. When a limit is
   reached or a file cannot be read, the snapshot is marked incomplete. A project the API does not accept (over 2 MiB
   compressed, for example) is left out in the same way; the others are still sent.
-- **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `exclude_paths`, `exclude_packages`. They apply within
-  minutes. Switching the inventory off is reported in the heartbeat, so that the API deletes what it has stored.
+- **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `settings = false`, `files = false`, `exclude_paths`,
+  `exclude_packages`. They apply within minutes. Switching the inventory off is reported in the heartbeat, so that the API
+  deletes what it has stored.
+
+### Checks of PHP projects
+
+After the walk the agent checks every PHP project it found (protocol §19.5). The results travel with the inventory.
+
+| Check | How | Switch |
+|---|---|---|
+| Debug mode | One switch per framework: `APP_DEBUG` (Laravel; of the cached configuration if there is one), `CI_ENVIRONMENT` (CodeIgniter 4), the default of `ENVIRONMENT` in `index.php` and `CI_ENV` in `.htaccess` (CodeIgniter 3) | `settings` |
+| Readable from the web | Asks this server's own web server for `.env` and for one file in `storage/`, `writable/` or `application/`, and compares the answer with the file on disk | `settings` |
+| CodeIgniter 3 core | PHP files in `system/` against built-in checksums of the official 3.0.0 to 3.1.13 releases | `files` |
+| Changed PHP files | PHP files that are new or different although nothing was deployed | `files` |
+
+- **No value from `.env` is sent, stored or logged.** The switch leaves the reading function as on, off or unknown. The
+  start of `.env` is compared with the web server's answer in memory; only "readable: yes or no" remains.
+- **The requests stay on this server.** Host names, document roots and addresses come from the nginx (`nginx -T`) and
+  Apache configuration, ports 80 and 443 only. An address that is not one of this server's own is not asked, redirects are
+  not followed, and no PHP file is requested. They show up in the access logs as `towerhound-agent/… check/…`; the
+  traffic summary and the attack detection leave them out. In user mode the configuration is not readable, so this
+  check gives no answer.
+- **What counts as a deployment.** A change of `composer.lock`, `vendor/composer/installed.json`, a Node.js lock file, the
+  framework version, the git commit that is checked out (also of a parent directory), the directory in `releases/`, or
+  `REVISION`. The files found then are the new reference. Files that changed in the last 30 minutes wait for the next scan,
+  because the deployment may still be running.
+- **A deployment does not clear a finding.** A file that was reported and is still there unchanged stays in the list.
+- **Without git, `releases/` or `REVISION`** an upload cannot be told from tampering. Changes in the project's own code are
+  then marked as such (`deploys: false`); `vendor/` and `system/` are judged as usual.
+- **Not watched:** directories the application writes to (`storage`, `writable`, `cache`, `logs`, `tmp`, `var`, …),
+  `node_modules`, hidden directories, WordPress, and Composer's class lists. The malware scan covers them.
+- **Limits of the method.** The first scan takes the files as they are. A change that falls between the same two scans as a
+  deployment is not noticed, and somebody who can write to the project can also imitate a deployment. It finds
+  forgotten edits and simple break-ins; it does not replace the malware scan.
+- **Storage.** Checksums are kept in `/var/lib/towerhound/apps/` (mode 0600), up to 60,000 PHP files per project. A file is
+  read again only when its size, times or inode changed. The checks take at most 30 minutes and rest half of the time.
 
 ## Failed SSH logins
 
@@ -518,6 +553,8 @@ enabled = true          # false: no attack scoring, whatever the panel says (age
 
 [apps]
 enabled = true          # false: no project files are read (agents before the inventory refuse this section)
+settings = true         # false: .env and other settings are not read, the web server is not asked for private files
+files = true            # false: PHP files are not compared with the official release or with the last deployment
 exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 ```
@@ -584,7 +621,7 @@ already had it enabled keeps it).
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder, executor (§6.2 step 11, §6.4 results) |
 | `internal/policy` | `policy.toml` |
 | `internal/accesslog` | Access log discovery, follower (rotation, truncation), nginx/Apache formats, per-site aggregation, attack rules, Cloudflare visitor address |
-| `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers |
+| `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |

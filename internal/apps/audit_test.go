@@ -246,7 +246,7 @@ func TestChangedFiles(t *testing.T) {
 	w.expect("nothing changed", "app", " | ")
 
 	// What the application writes itself, other files, and the same content written again.
-	w.write(map[string]string{"app/storage/framework/views/a.php": "<?php 2", "app/bootstrap/cache/services.php": "<?php 2", "app/.hidden/a.php": "<?php 2",
+	w.write(map[string]string{"app/storage/framework/views/a.php": "<?php 2", "app/bootstrap/cache/services.php": "<?php 2", "app/vendor/composer/autoload_classmap.php": "<?php 2", "app/.hidden/a.php": "<?php 2",
 		"app/README.md": "2", "app/public/style.css": "2", "app/node_modules/x/a.php": "2", "app/app/User.php": "<?php 1", "app/public/link.php": "-> /etc/passwd"})
 	w.expect("no PHP code changed", "app", " | ")
 

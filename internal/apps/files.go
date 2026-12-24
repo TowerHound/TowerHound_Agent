@@ -276,6 +276,10 @@ type fileWalk struct {
 // phpFile matches what a web server may be set up to run as PHP, and files that PHP code usually includes.
 var phpFile = regexp.MustCompile(`(?i)\.(php[0-9]?|phtml|pht|phar|inc)$`)
 
+// composerLists are written anew whenever Composer looks for classes, also between deployments. They only name files,
+// and a file that is new is reported itself.
+var composerLists = regexp.MustCompile(`^vendor/composer/(autoload_(classmap|static|psr4|namespaces|files)|installed|platform_check)\.php$`)
+
 // runtimeDirs hold files that the application writes itself, by name in any place of the project's own code.
 var runtimeDirs = map[string]bool{
 	"cache": true, "caches": true, "tmp": true, "temp": true, "var": true, "runtime": true, "log": true, "logs": true,
@@ -312,7 +316,7 @@ func (w *fileWalk) dir(fd int, rel string, depth int) error {
 				dirs = append(dirs, name)
 			}
 		case entryFile:
-			if phpFile.MatchString(name) && !w.skip[sub] {
+			if phpFile.MatchString(name) && !w.skip[sub] && !composerLists.MatchString(sub) {
 				files = append(files, name)
 			}
 		}
@@ -423,8 +427,8 @@ func statDigest(st os.FileInfo) digest {
 	return sum(h)
 }
 
-// isPackageFile: installed packages, or the framework where it is unpacked into the project. The files Composer writes
-// itself are not among them: they change with every new class.
+// isPackageFile: installed packages, or the framework where it is unpacked into the project. The files that Composer
+// brings itself are not among them: another version of Composer has others.
 func isPackageFile(rel, typ string) bool {
 	if strings.HasPrefix(rel, "system/") {
 		return typ == TypeCodeIgniter3 || typ == TypeCodeIgniter4
