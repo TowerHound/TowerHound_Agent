@@ -234,6 +234,128 @@ overrides:
 	}
 }
 
+// TestDevelopmentPackages: "*" marks the packages reported as used for development only.
+func TestDevelopmentPackages(t *testing.T) {
+	const pnpm9 = `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      app:
+        specifier: ^1.0.0
+        version: 1.0.0(peer@2.0.0)
+      cjs:
+        specifier: npm:real@^1.0.0
+        version: real@1.0.0
+      own:
+        specifier: workspace:*
+        version: link:packages/own
+    devDependencies:
+      tool:
+        specifier: ^1.0.0
+        version: 1.0.0
+  packages/own:
+    optionalDependencies:
+      '@o/native':
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  '@o/native@1.0.0':
+    resolution: {integrity: x}
+  app@1.0.0:
+    resolution: {integrity: x}
+  both@1.0.0:
+    resolution: {integrity: x}
+  lost@1.0.0:
+    resolution: {integrity: x}
+  peer@2.0.0:
+    resolution: {integrity: x}
+  real@1.0.0:
+    resolution: {integrity: x}
+  tool@1.0.0:
+    resolution: {integrity: x}
+  toolib@1.0.0:
+    resolution: {integrity: x}
+
+snapshots:
+
+  '@o/native@1.0.0': {}
+
+  ? app@1.0.0(peer@2.0.0)
+  : dependencies:
+      both: 1.0.0
+      peer: 2.0.0
+
+  both@1.0.0: {}
+
+  lost@1.0.0: {}
+
+  peer@2.0.0: {}
+
+  real@1.0.0: {}
+
+  tool@1.0.0:
+    dependencies:
+      both: 1.0.0
+    optionalDependencies:
+      toolib: 1.0.0
+    transitivePeerDependencies:
+      - supports-color
+
+  toolib@1.0.0:
+    dependencies:
+      tool: 1.0.0
+`
+	const pnpm9Want = "@o/native app both lost peer real tool* toolib*"
+	for name, tc := range map[string]struct {
+		parse func([]byte, *packageSet) error
+		in    string
+		want  string
+	}{
+		"composer.lock": {parseComposer, `{"packages":[{"name":"a/a","version":"1.0"},{"name":"a/b","version":"1.0"}],
+			"packages-dev":[{"name":"a/b","version":"1.0"},{"name":"a/c","version":"1.0"}]}`, "a/a a/b a/c*"},
+		"installed.json": {parseComposer, `{"packages":[{"name":"a/a","version":"1.0"},{"name":"A/C","version":"1.0"}],"dev":true,
+			"dev-package-names":["A/C","not/installed"]}`, "a/a a/c*"},
+		"installed.json of Composer 1": {parseComposer, `[{"name":"a/a","version":"1.0"}]`, "a/a"},
+		"npm 3": {parseNPM, `{"packages":{"node_modules/a":{"version":"1.0.0"},"node_modules/b":{"version":"1.0.0","dev":true},
+			"node_modules/c":{"version":"1.0.0","devOptional":true},"node_modules/d":{"version":"1.0.0","dev":true},
+			"node_modules/a/node_modules/d":{"version":"1.0.0"}}}`, "a b* c d"},
+		"npm 1": {parseNPM, `{"dependencies":{"a":{"dev":true,"version":"1.0.0","dependencies":{"c":{"version":"1.0.0","dev":true}}},
+			"b":{"version":"1.0.0"},"x":{"version":"npm:d@1.0.0","dev":true}}}`, "a* b c* d*"},
+		"yarn does not tell": {parseYarn, "# yarn lockfile v1\na@^1:\n  version \"1.0.0\"\n", "a"},
+		"pnpm 6": {parsePnpm, "lockfileVersion: '6.0'\npackages:\n  /a@1.0.0:\n    dev: true\n  /b@1.0.0:\n    dev: false\n  ? /c@1.0.0\n  : dev: true\n  /d@1.0.0:\n    x: 1\n" +
+			"  /e@1.0.0(a@1.0.0):\n    dev: true\n  /e@1.0.0(b@1.0.0):\n    dev: false\n", "a* b c* d e"},
+		"pnpm 9": {parsePnpm, pnpm9, pnpm9Want},
+		// A production dependency that leads nowhere: what else is missing is unknown, so nothing is marked.
+		"pnpm 9 incomplete":                   {parsePnpm, strings.Replace(pnpm9, "  peer@2.0.0: {}\n", "", 1), strings.ReplaceAll(pnpm9Want, "*", "")},
+		"pnpm 9 larger than the cap":          {parsePnpm, pnpm9 + strings.Repeat("  z@1.0.0: {}\n", maxPnpmGraph), strings.ReplaceAll(pnpm9Want, "*", "")},
+		"pnpm 9 dependency before a snapshot": {parsePnpm, "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\nsnapshots:\n      a: 1.0.0\n", ""},
+	} {
+		w := &walker{lim: DefaultLimits}
+		valid := validNPMName
+		if strings.Contains(name, "composer") || strings.Contains(name, "installed") {
+			valid = validComposerName
+		}
+		set := w.newSet(valid)
+		if err := tc.parse([]byte(tc.in), set); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		var got []string
+		for _, p := range set.sorted() {
+			if p.Dev {
+				p.Name += "*"
+			}
+			got = append(got, p.Name)
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: got %v, want %s", name, got, tc.want)
+		}
+	}
+}
+
 func TestSymbolicLinksAreNotFollowed(t *testing.T) {
 	outside := tree(t, map[string]string{
 		"app/composer.lock":              lock("other/customer@1.0.0"),
@@ -513,7 +635,9 @@ func TestChangesNothing(t *testing.T) {
 
 func FuzzParsers(f *testing.F) {
 	for _, s := range []string{lock("a/b@1.0.0"), npmLock("a@1.0.0"), "# yarn lockfile v1\n\"a@npm:b@1\":\n  version \"1.0.0\"\n",
-		"lockfileVersion: 5.4\npackages:\n  /@a/b/1.0.0_x:\n", "lockfileVersion: '9.0'\npackages:\n  '@':\n", `{"dependencies":{"a":{"version":"npm:@"}}}`} {
+		"lockfileVersion: 5.4\npackages:\n  /@a/b/1.0.0_x:\n", "lockfileVersion: '9.0'\npackages:\n  '@':\n",
+		"lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        version: 1.0.0\n    devDependencies:\n      b:\n        version: 1.0.0\n" +
+			"packages:\n  a@1.0.0:\n    x: 1\n  b@1.0.0:\n    x: 1\nsnapshots:\n  a@1.0.0: {}\n  b@1.0.0:\n    dependencies:\n      a: 1.0.0\n", `{"packages":[{"name":"a/b","version":"1"}],"dev-package-names":["a/b"]}`, `{"dependencies":{"a":{"version":"npm:@"}}}`} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {

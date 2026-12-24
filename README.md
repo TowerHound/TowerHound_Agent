@@ -386,8 +386,10 @@ server and the versions of their packages every few hours, so the panel can show
 | `codeigniter3`, `codeigniter4` without Composer | `system/core/CodeIgniter.php`, `system/CodeIgniter.php` | the version constant in that file |
 | `npm` | a lock file; the first one present counts | `pnpm-lock.yaml`, `yarn.lock` (classic and newer), `package-lock.json` |
 
-- **What is sent.** The project's path and type and the package names and versions. No file content, project name, URL,
-  author or setting. Branches (`dev-main`), links and repository URLs are left out.
+- **What is sent.** The project's path and type, the package names and versions, and whether a package is used for
+  development only. No file content, project name, URL, author or setting. Branches (`dev-main`), links and repository URLs are left out.
+- **Development packages.** The mark comes from `composer.lock`, `installed.json` (Composer 2), `package-lock.json` and
+  `pnpm-lock.yaml`. `yarn.lock` does not tell, so its packages are never marked; neither is a package in doubt.
 - **It only reads files.** No `composer`, `npm`, `git` or any other command runs: started as root inside a customer's
   directory they would execute that customer's configuration. A test proves that the code has no way to start a process.
 - **No symbolic link is followed** below a scan root, also not one that is swapped in during the scan. Where a deployment

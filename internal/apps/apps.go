@@ -29,6 +29,8 @@ const (
 type Package struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// Dev: used for development only, says the project file. False also when the file does not tell (yarn.lock).
+	Dev bool `json:"dev,omitempty"`
 }
 
 // App is one project. A directory with both PHP and Node.js packages yields two.

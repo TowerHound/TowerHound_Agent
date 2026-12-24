@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -55,7 +56,7 @@ func skipValue(dec *json.Decoder) error {
 // parseComposer reads composer.lock and vendor/composer/installed.json (an object since Composer 2, a list before).
 func parseComposer(b []byte, set *packageSet) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
-	list := func() error {
+	list := func(dev bool) error {
 		if err := expect(dec, '['); err != nil {
 			return err
 		}
@@ -64,21 +65,41 @@ func parseComposer(b []byte, set *packageSet) error {
 			if err := dec.Decode(&p); err != nil {
 				return err
 			}
-			set.add(strings.ToLower(p.Name), p.Version)
+			set.add(strings.ToLower(p.Name), p.Version, dev)
 		}
 		return expect(dec, ']')
 	}
 	if t := bytes.TrimLeft(b, " \t\r\n"); len(t) > 0 && t[0] == '[' {
-		return list()
+		return list(false)
 	}
-	found := false
+	found, devNames := false, map[string]bool{}
 	err := eachKey(dec, func(key string) error {
-		if key == "packages" || key == "packages-dev" {
+		switch key {
+		case "packages", "packages-dev":
 			found = true
-			return list()
+			return list(key == "packages-dev")
+		case "dev-package-names": // installed.json; Composer writes it after the packages
+			if err := expect(dec, '['); err != nil {
+				return err
+			}
+			for dec.More() {
+				var name string
+				if err := dec.Decode(&name); err != nil {
+					return err
+				}
+				if name = strings.ToLower(name); set.names[name] {
+					devNames[name] = true
+				}
+			}
+			return expect(dec, ']')
 		}
 		return skipValue(dec)
 	})
+	for p := range set.pkgs {
+		if devNames[p.Name] {
+			set.pkgs[p] = true
+		}
+	}
 	if err == nil && !found {
 		err = errFormat
 	}
@@ -96,7 +117,7 @@ func parseNPM(b []byte, set *packageSet) error {
 			return eachKey(dec, func(at string) error {
 				var p struct {
 					Name, Version string
-					Link          bool
+					Link, Dev     bool
 				}
 				if err := dec.Decode(&p); err != nil {
 					return err
@@ -109,7 +130,7 @@ func parseNPM(b []byte, set *packageSet) error {
 				if p.Name == "" { // set for aliases only
 					p.Name = at[i+len("node_modules/"):]
 				}
-				set.add(p.Name, p.Version)
+				set.add(p.Name, p.Version, p.Dev)
 				return nil
 			})
 		case key == "dependencies" && !hasPackages:
@@ -131,25 +152,24 @@ func npmDependencies(dec *json.Decoder, set *packageSet, depth int) error {
 		return errFormat
 	}
 	return eachKey(dec, func(name string) error {
-		return eachKey(dec, func(key string) error {
+		var version string
+		var dev bool
+		err := eachKey(dec, func(key string) error {
 			switch key {
 			case "version":
-				var v string
-				if err := dec.Decode(&v); err != nil {
-					return err
-				}
-				if real, ok := strings.CutPrefix(v, "npm:"); ok { // alias: npm:<name>@<version>
-					n, ver := splitSpec(real)
-					set.add(n, ver)
-				} else {
-					set.add(name, v)
-				}
-				return nil
+				return dec.Decode(&version)
+			case "dev":
+				return dec.Decode(&dev)
 			case "dependencies":
 				return npmDependencies(dec, set, depth+1)
 			}
 			return skipValue(dec)
 		})
+		if real, ok := strings.CutPrefix(version, "npm:"); ok { // alias: npm:<name>@<version>
+			name, version = splitSpec(real)
+		}
+		set.add(name, version, dev)
+		return err
 	})
 }
 
@@ -171,6 +191,8 @@ func unquote(s string) string { return strings.Trim(strings.TrimSpace(s), `"'`) 
 //	"name@range", "name@other-range":
 //	  version "1.2.3"        (classic)   version: 1.2.3          (newer)
 //	                                     resolution: "name@npm:1.2.3"
+//
+// Neither tells which packages are for development only.
 func parseYarn(b []byte, set *packageSet) error {
 	var key, version, resolution string
 	found := false
@@ -189,7 +211,7 @@ func parseYarn(b []byte, set *packageSet) error {
 		} else if strings.HasPrefix(rng, "file:") || strings.HasPrefix(rng, "link:") || strings.HasPrefix(rng, ".") || strings.HasPrefix(rng, "/") {
 			return
 		}
-		set.add(name, version)
+		set.add(name, version, false)
 	}
 	for line := range bytes.Lines(b) {
 		l := strings.TrimRight(string(line), " \r\n")
@@ -225,29 +247,50 @@ func parseYarn(b []byte, set *packageSet) error {
 //	/@scope/name/1.2.3_peer@1.0.0:    lockfile version 5
 //	/@scope/name@1.2.3(peer@1.0.0):   6
 //	'@scope/name@1.2.3':              9
+//
+// Up to version 6 "dev: true" below the key marks a package for development only; since 9 pnpmGraph finds these.
 func parsePnpm(b []byte, set *packageSet) error {
-	major, inPackages := 0, false
+	major, section := 0, ""
+	var name, version string
+	var dev bool
+	var graph pnpmGraph
+	flush := func() {
+		set.add(name, version, dev)
+		name, version, dev = "", "", false
+	}
 	for line := range bytes.Lines(b) {
 		l := strings.TrimRight(string(line), " \r\n")
 		if l == "" || l[0] == '#' {
 			continue
 		}
 		if l[0] != ' ' {
-			inPackages = l == "packages:"
+			section = l
 			if v, ok := strings.CutPrefix(l, "lockfileVersion:"); ok {
 				v, _, _ = strings.Cut(unquote(v), ".")
 				major, _ = strconv.Atoi(v)
 			}
 			continue
 		}
-		if !inPackages || len(l) < 4 || l[1] != ' ' || l[2] == ' ' {
+		// YAML writes very long keys as "? key", followed by ": " and the first line of the value.
+		if v, ok := strings.CutPrefix(l, "  : "); ok {
+			l = "    " + v
+		}
+		if major >= 9 && (section == "importers:" || section == "snapshots:") {
+			graph.line(section, l)
+		}
+		if section != "packages:" {
 			continue
 		}
-		key := strings.TrimPrefix(l[2:], "? ") // YAML writes very long keys as "? key"
-		key = strings.TrimPrefix(unquote(strings.TrimSuffix(key, ":")), "/")
-		key, _, _ = strings.Cut(key, "(")
+		if l == "    dev: true" {
+			dev = true
+		}
+		if len(l) < 4 || l[1] != ' ' || l[2] == ' ' {
+			continue
+		}
+		flush()
+		key, _, _ := strings.Cut(strings.TrimPrefix(yamlKey(l), "/"), "(")
 		if major >= 6 {
-			set.add(splitSpec(key))
+			name, version = splitSpec(key)
 			continue
 		}
 		parts := strings.Split(key, "/")
@@ -256,12 +299,126 @@ func parsePnpm(b []byte, set *packageSet) error {
 			n = 2
 		}
 		if len(parts) > n {
-			version, _, _ := strings.Cut(parts[n], "_")
-			set.add(strings.Join(parts[:n], "/"), version)
+			name = strings.Join(parts[:n], "/")
+			version, _, _ = strings.Cut(parts[n], "_")
 		}
 	}
+	flush()
 	if major < 5 {
 		return errFormat
 	}
+	for p := range graph.devOnly() {
+		if _, ok := set.pkgs[p]; ok {
+			set.pkgs[p] = true
+		}
+	}
 	return nil
+}
+
+// yamlKey returns the key of a line that holds nothing else, or an empty value.
+func yamlKey(l string) string {
+	l = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(l), "? "), " {}")
+	return unquote(strings.TrimSuffix(l, ":"))
+}
+
+// maxPnpmGraph bounds the entries of a pnpmGraph; large monorepos have some ten thousand.
+const maxPnpmGraph = 200_000
+
+// pnpmGraph finds the packages that only devDependencies lead to in a pnpm-lock.yaml of version 9:
+//
+//	importers:                    snapshots:
+//	  packages/app:                 vue@3.4.0(typescript@5.3.0):
+//	    dependencies:                 dependencies:
+//	      vue:                          '@vue/shared': 3.4.0
+//	        version: 3.4.0(typescript@5.3.0)
+type pnpmGraph struct {
+	size       int
+	node, kind string               // the snapshot and the kind of dependencies being read
+	name       string               // the importer's dependency being read
+	prod, dev  []pnpmDep            // what the importers depend on
+	deps       map[string][]pnpmDep // snapshot → what it depends on
+}
+
+type pnpmDep struct{ name, version string }
+
+func (g *pnpmGraph) line(section, l string) {
+	if g.size > maxPnpmGraph {
+		return
+	}
+	if g.deps == nil {
+		g.deps = map[string][]pnpmDep{}
+	}
+	switch indent := len(l) - len(strings.TrimLeft(l, " ")); {
+	case indent == 2:
+		g.node, g.kind, g.name = yamlKey(l), "", ""
+		if section == "snapshots:" {
+			g.size++
+			g.deps[g.node] = g.deps[g.node]
+		}
+	case indent == 4:
+		g.kind, g.name = yamlKey(l), ""
+	case g.kind != "dependencies" && g.kind != "optionalDependencies" && g.kind != "devDependencies":
+	case indent == 6 && section == "importers:":
+		g.name = yamlKey(l)
+	case indent == 6:
+		name, version, _ := strings.Cut(l, ": ")
+		g.size++
+		g.deps[g.node] = append(g.deps[g.node], pnpmDep{unquote(name), unquote(version)})
+	case indent == 8 && section == "importers:":
+		if v, ok := strings.CutPrefix(l, "        version: "); ok {
+			g.size++
+			if d := (pnpmDep{g.name, unquote(v)}); g.kind == "devDependencies" {
+				g.dev = append(g.dev, d)
+			} else {
+				g.prod = append(g.prod, d)
+			}
+		}
+	}
+}
+
+// devOnly returns the packages for development only. It returns none when a production dependency cannot be followed:
+// a package wrongly marked would hide its vulnerabilities, one wrongly not marked is only listed too often.
+func (g *pnpmGraph) devOnly() map[Package]bool {
+	if g.size > maxPnpmGraph {
+		return nil
+	}
+	seen, out := map[string]bool{}, map[Package]bool{}
+	walk := func(todo []pnpmDep, visit func(Package)) (complete bool) {
+		complete = true
+		for len(todo) > 0 {
+			d := todo[len(todo)-1]
+			todo = todo[:len(todo)-1]
+			if strings.HasPrefix(d.version, "link:") {
+				continue // another importer
+			}
+			key := d.name + "@" + d.version
+			if _, ok := g.deps[key]; !ok {
+				key = d.version // alias: the version is the full key
+			}
+			next, ok := g.deps[key]
+			if !ok {
+				complete = false
+				continue
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			base, _, _ := strings.Cut(key, "(")
+			name, version := splitSpec(base)
+			visit(Package{Name: name, Version: version})
+			todo = append(todo, next...)
+		}
+		return complete
+	}
+	prod := map[Package]bool{}
+	if !walk(slices.Clone(g.prod), func(p Package) { prod[p] = true }) {
+		return nil
+	}
+	walk(slices.Clone(g.dev), func(p Package) {
+		if !prod[p] {
+			out[p] = true
+		}
+	})
+	return out
 }

@@ -69,7 +69,7 @@ func (w *walker) php(dirFD int, files map[string]bool, dirs []string) (*packageS
 					set = w.newSet(validComposerName)
 				}
 				if !set.names[core.pkg] {
-					set.add(core.pkg, string(m[1]))
+					set.add(core.pkg, string(m[1]), false)
 				}
 				break
 			}
@@ -119,8 +119,8 @@ type packageSet struct {
 	valid   *regexp.Regexp
 	exclude []string
 	max     int
-	names   map[string]bool // every valid name, also excluded ones: they still tell the project type
-	pkgs    map[Package]bool
+	names   map[string]bool  // every valid name, also excluded ones: they still tell the project type
+	pkgs    map[Package]bool // key without Dev; value: for development only
 	full    bool
 }
 
@@ -132,12 +132,14 @@ var (
 	validVersion = regexp.MustCompile(`^v?[0-9][0-9A-Za-z.+_-]{0,63}$`)
 )
 
-func (s *packageSet) add(name, version string) {
+// add stores a package; one that is listed more than once is for development only if every entry says so.
+func (s *packageSet) add(name, version string, dev bool) {
 	if !s.valid.MatchString(name) || !validVersion.MatchString(version) {
 		return
 	}
 	p := Package{Name: name, Version: version}
-	if s.pkgs[p] {
+	if old, ok := s.pkgs[p]; ok {
+		s.pkgs[p] = old && dev
 		return
 	}
 	if len(s.names) >= s.max && !s.names[name] || len(s.pkgs) >= s.max {
@@ -146,13 +148,14 @@ func (s *packageSet) add(name, version string) {
 	}
 	s.names[name] = true
 	if !matchAny(s.exclude, strings.ToLower(name)) {
-		s.pkgs[p] = true
+		s.pkgs[p] = dev
 	}
 }
 
 func (s *packageSet) sorted() []Package {
 	out := make([]Package, 0, len(s.pkgs))
-	for p := range s.pkgs {
+	for p, dev := range s.pkgs {
+		p.Dev = dev
 		out = append(out, p)
 	}
 	slices.SortFunc(out, func(a, b Package) int { return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version)) })
