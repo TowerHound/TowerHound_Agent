@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
+	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -35,6 +36,9 @@ type Validated struct {
 	// Firewall is the rule set of firewall_apply; Revision the target of firewall_confirm / firewall_rollback.
 	Firewall *firewall.Spec
 	Revision int64
+	// IPS is the policy of ips_policy; Args its JSON as signed.
+	IPS  *ips.Policy
+	Args json.RawMessage
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -142,6 +146,17 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, reject(CodeInvalidArgs, "expected args {revision}")
 		}
 		return &Validated{Action: p.Action, Argv: []string{"nft", "-f", "-"}, Revision: *a.Revision}, nil
+
+	case policy.IPSPolicy:
+		pol, err := ips.ParsePolicy(p.Args)
+		if err != nil {
+			return nil, reject(CodeInvalidArgs, "%v", err)
+		}
+		// Switching off is always accepted; everything else is not while policy.toml keeps the scoring off.
+		if pol.Mode != ips.ModeOff && !c.Policy.IPSEnabled {
+			return nil, reject(CodePolicyDenied, "policy.toml [ips] enabled = false")
+		}
+		return &Validated{Action: p.Action, Argv: []string{"ips", pol.Mode}, IPS: pol, Args: p.Args}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }

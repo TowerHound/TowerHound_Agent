@@ -51,6 +51,11 @@ func contains(ps []netip.Prefix, a netip.Addr) bool {
 	return false
 }
 
+var cloudflarePrefixes = prefixes(cloudflareRanges)
+
+// IsCloudflare reports whether a is a Cloudflare edge address (built-in list).
+func IsCloudflare(a netip.Addr) bool { return contains(cloudflarePrefixes, a) }
+
 // Client is where a request came from.
 type Client struct {
 	Addr       netip.Addr // the visitor; invalid when it cannot be known

@@ -31,6 +31,7 @@ func (a *Agent) discoverer() *accesslog.Discoverer {
 }
 
 func (a *Agent) trafficLoop(ctx context.Context) {
+	defer a.saveIPS(true)
 	defer a.stopTraffic(false)
 	for {
 		a.trafficTick(ctx)
@@ -42,6 +43,7 @@ func (a *Agent) trafficLoop(ctx context.Context) {
 
 // trafficTick starts, polls or stops the reader according to the plan and the local policy.
 func (a *Agent) trafficTick(ctx context.Context) {
+	a.applyIPS()
 	if !a.trafficWanted() {
 		a.stopTraffic(true)
 		return
@@ -55,7 +57,13 @@ func (a *Agent) trafficTick(ctx context.Context) {
 	r := a.traffic
 	a.trafficMu.Unlock()
 	r.Configure(pol.ExcludeSites, pol.TrustedProxies)
+	if a.ipsRunning != "" {
+		r.OnRequest(a.ips.Observe)
+	} else {
+		r.OnRequest(nil)
+	}
 	r.Poll(ctx)
+	a.saveIPS(false)
 }
 
 // stopTraffic closes the reader; forget also removes the stored positions.

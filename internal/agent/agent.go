@@ -23,6 +23,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
@@ -76,6 +77,14 @@ type Agent struct {
 	metricsPol  atomic.Pointer[policy.Metrics] // local restriction from policy.toml, refreshed every heartbeat
 	trafficMu   sync.Mutex
 	traffic     *accesslog.Runner // nil while site traffic is not read
+
+	ips        *ips.Engine
+	ipsPolicy  atomic.Pointer[ips.Policy] // last policy from the panel; nil without one
+	ipsAllowed atomic.Bool                // policy.toml [ips], refreshed every heartbeat
+	ipsRunning string                     // version the engine runs ("" = off); used by the traffic loop only
+	ipsCleared bool                       // the state file was removed since the scoring went off
+	ipsOwnAt   time.Time
+	ipsSavedAt time.Time
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -136,7 +145,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.loadMetricsPlan()
-	a.setMetricsPolicy(policy.Load(a.Paths.PolicyFile()).Metrics)
+	local := policy.Load(a.Paths.PolicyFile())
+	a.setMetricsPolicy(local.Metrics)
+	a.ipsAllowed.Store(local.IPSEnabled)
+	a.loadIPSPolicy()
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.revokeOnce = sync.Once{}
@@ -276,6 +288,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 func (a *Agent) heartbeat(ctx context.Context) error {
 	pol := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(pol.Metrics)
+	a.ipsAllowed.Store(pol.IPSEnabled)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
 	var lastSHA string
@@ -299,11 +312,14 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	if a.Firewall != nil {
 		req.Firewall, fwSeq = a.Firewall.Info(ctx)
 	}
+	var decisions ips.Delivery
+	req.IPS, decisions = a.ipsInfo()
 	started := time.Now()
 	resp, err := a.Client.Heartbeat(ctx, req)
 	if err != nil {
 		return err
 	}
+	a.ips.Ack(decisions)
 	if a.Firewall != nil {
 		a.Firewall.AckEvents(fwSeq)
 		// A rule set loaded before this heartbeat started has passed the automatic stage: report it right away.
@@ -511,6 +527,10 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	}
 	if policy.IsFirewall(v.Action) {
 		a.handleFirewall(ctx, p.ID, v, now.Unix())
+		return
+	}
+	if v.Action == policy.IPSPolicy {
+		a.handleIPSPolicy(ctx, p.ID, v, now.Unix())
 		return
 	}
 	// 10. scanner engine.

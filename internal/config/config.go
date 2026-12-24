@@ -77,6 +77,12 @@ func (p Paths) MetricsPlanFile() string { return filepath.Join(p.StateDir, "metr
 // TrafficStateFile stores where each access log was read up to (protocol §16.5).
 func (p Paths) TrafficStateFile() string { return filepath.Join(p.StateDir, "access-logs.json") }
 
+// IPSPolicyFile is the last ips_policy received from the panel (protocol §18).
+func (p Paths) IPSPolicyFile() string { return filepath.Join(p.StateDir, "ips-policy.json") }
+
+// IPSStateFile holds the decisions of the address scoring and the earlier offences (protocol §18).
+func (p Paths) IPSStateFile() string { return filepath.Join(p.StateDir, "ips-state.json") }
+
 // MetricsSpoolDir holds metric batches awaiting delivery (protocol §14.3).
 func (p Paths) MetricsSpoolDir() string { return filepath.Join(p.SpoolDir(), "metrics") }
 

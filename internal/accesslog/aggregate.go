@@ -1,6 +1,7 @@
 package accesslog
 
 import (
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -154,12 +155,27 @@ func newSiteAgg() *siteAgg {
 type Aggregator struct {
 	Proxies *Proxies
 	Now     func() time.Time // nil = time.Now
-	sites   map[string]*siteAgg
-	matches []Match
+	// OnRequest, when set, is called for every request whose visitor address is known. The value and its Matches
+	// are reused for the next request.
+	OnRequest func(*Request)
+	req       Request
+	sites     map[string]*siteAgg
+	matches   []Match
 	// User-Agents and request targets repeat a lot: their classification is cached, and a cache is cleared when it
 	// is full.
 	uaCache     map[string]uaInfo
 	targetCache map[string][]Match
+}
+
+// Request is one request as the address scoring sees it (§18).
+type Request struct {
+	Addr    netip.Addr
+	At      time.Time
+	Site    string
+	Path    string // masked, without the query string
+	Target  string // as logged; never leaves the server
+	Matches []Match
+	Login   bool // a POST to a known login endpoint
 }
 
 type uaInfo struct {
@@ -316,6 +332,10 @@ func (a *Aggregator) Add(domain string, e *Entry) {
 		s.attacks[[2]string{mt.Category, mt.Rule}]++
 	}
 	login := !e.BadReq && IsLoginAttempt(e.Method, path)
+	if a.OnRequest != nil && c.Addr.IsValid() {
+		a.req = Request{Addr: c.Addr, At: at, Site: domain, Path: path, Target: e.Target, Matches: a.matches, Login: login}
+		a.OnRequest(&a.req)
+	}
 
 	if addr != "" {
 		d := s.sources.Add(addr, 1)

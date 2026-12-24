@@ -240,6 +240,8 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
+| `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
+| `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: addresses that would be blocked now, decisions waiting for delivery, earlier offences (30 days); removed when the scoring is off |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -342,6 +344,33 @@ Servers where nginx or Apache already rewrite the address log the visitor direct
 read only to classify the request; they never leave the server. Set `sources = false` under `[traffic]` in
 `policy.toml` to send counts only, without any visitor address, or `enabled = false` to stop reading the logs.
 
+## Attack scoring (observe only)
+
+The agent can judge from the access logs which visitor addresses attack the server and report which of them **would be
+blocked**. It blocks nothing: this version has no code that acts on a decision. The panel switches it on per server
+with a signed `ips_policy` command (protocol §18); without one it is off.
+
+- **Needs site traffic.** The scoring reads the same requests as the traffic summary, so it only runs while the plan
+  samples `traffic`, and a site's visitor address must be in its log (see "Visitor address behind a proxy").
+- **Evidence.** Requests that fire an attack rule are collected per address for 10 minutes. Every rule counts once per
+  site and path, for at most 3 paths (web shells, command injection, attack tools: 40 points), 2 paths (SQL injection,
+  XSS, traversal, file inclusion: 25 points) or 4 paths (looking for configuration and backup files: 10 points). An
+  address would be blocked from 100 points and at least 3 different attack requests, or with 20 login attempts.
+  Repeating one request adds nothing, one request is never enough, and looking for configuration or backup files alone
+  never reaches the threshold. The numbers come with the policy; the agent refuses values that would let a single
+  request decide.
+- **Duration.** 1 hour, 24 hours for the second time, 7 days from the third; after 30 quiet days it starts over.
+  Requests that arrive during that time are counted as "would have been stopped".
+- **Never scored.** Loopback, private, link-local and shared (`100.64.0.0/10`) networks, Cloudflare, the server's own
+  addresses, and what the policy lists: addresses the account's users open the panel from, search engine crawlers by
+  their published address lists (the User-Agent is not trusted) and the allow list kept in the panel.
+- **What is sent.** With the heartbeat, per decision: the address, start, end and score, request counts, up to 5 sites
+  and up to 10 rules with the masked path they fired on. No query string, User-Agent or raw log line.
+- **Switches.** `[ips] enabled = false` in `policy.toml` keeps it off whatever the panel says. It is also off with
+  `[traffic] enabled = false`, `[metrics] enabled = false` or `[traffic] sources = false` (no visitor address may leave
+  the server).
+- **Limits.** 20,000 scored addresses, 5,000 running and 1,000 ended decisions; what does not fit is counted as dropped.
+
 ## Command execution
 
 A command that passes every check (§6.2 steps 1–10) is recorded as `started` in `state.json` (fsync) before anything
@@ -423,6 +452,9 @@ trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.
 
 [firewall]
 enabled = true          # false: the inet towerhound table is removed and no port access rules are loaded
+
+[ips]
+enabled = true          # false: no attack scoring, whatever the panel says (agents before the scoring refuse this section)
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
