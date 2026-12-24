@@ -85,6 +85,12 @@ type auditor struct {
 // the walk, each with at most half of what is left, so that one account cannot use up the checks of the others.
 func (s Scanner) audit(ctx context.Context, lim Limits, res *Result) {
 	if !s.Settings && s.StateDir == "" {
+		// An empty result, not a missing one: what the checks found before they were switched off no longer stands.
+		for i := range res.Apps {
+			if res.Apps[i].Type != TypeNPM {
+				res.Apps[i].Audit = &Audit{Web: map[string]bool{}}
+			}
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, lim.AuditTime)

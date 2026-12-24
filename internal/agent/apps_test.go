@@ -135,8 +135,8 @@ func TestProjectInventory(t *testing.T) {
 	if _, err := os.Stat(paths.AppsStateDir()); !os.IsNotExist(err) {
 		t.Fatal("the checksums are kept although policy.toml switches the watch off")
 	}
-	if s := string(b); strings.Contains(s, "audit") || strings.Contains(s, "acme") || strings.Contains(s, "blog") || !strings.Contains(s, "laravel/framework") {
-		t.Fatalf("excluded entries sent: %s", s)
+	if s := string(b); !strings.Contains(s, `"audit":{"debug":null,"web":{},"core":null,"files":null}`) || strings.Contains(s, "acme") || strings.Contains(s, "blog") || !strings.Contains(s, "laravel/framework") {
+		t.Fatalf("excluded entries or results of checks that are off: %s", s)
 	}
 
 	setPolicy("[apps]\nenabled = false\n")
