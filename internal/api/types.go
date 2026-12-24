@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 )
 
@@ -164,6 +165,8 @@ type HeartbeatRequest struct {
 	Firewall *FirewallInfo `json:"firewall,omitempty"`
 	// IPS is the state of the attack scoring and its new decisions (protocol §18.4).
 	IPS *IPSInfo `json:"ips,omitempty"`
+	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
+	Apps AppsInfo `json:"apps"`
 }
 
 // HeartbeatResponse is the 200 response.
@@ -181,6 +184,8 @@ type HeartbeatResponse struct {
 	Update          json.RawMessage `json:"update"` // signed manifest; verification is handled by the updater
 	// MetricsPlan is the monitoring plan (protocol §14.7), present only when it differs from the agent's copy.
 	MetricsPlan json.RawMessage `json:"metrics_plan"`
+	// Apps asks for the project inventory (protocol §19.2); without it the agent reads no project files.
+	Apps *AppsPlan `json:"apps"`
 }
 
 // CommandEnvelope is the envelope in the GET /commands/next 200 response.
@@ -251,6 +256,27 @@ type MetricsResponse struct {
 // MetricsInfo is the heartbeat metrics block: the sha256 of the monitoring plan the agent holds (null without one).
 type MetricsInfo struct {
 	PlanSHA256 *string `json:"plan_sha256"`
+}
+
+// AppsInfo is the heartbeat apps block.
+type AppsInfo struct {
+	Enabled bool `json:"enabled"` // false: switched off in policy.toml
+}
+
+// AppsPlan is the heartbeat response apps block.
+type AppsPlan struct {
+	Interval int `json:"interval"` // seconds between two snapshots
+}
+
+// AppsSnapshot is the POST /apps body: one part of a snapshot of all projects (protocol §19.3).
+type AppsSnapshot struct {
+	V          int    `json:"v"`
+	SnapshotID string `json:"snapshot_id"`
+	ObservedAt int64  `json:"observed_at"`
+	Last       bool   `json:"last"` // the snapshot is complete with this part
+	// Incomplete: a limit was reached or a project file could not be read, so a missing project may still exist.
+	Incomplete bool       `json:"incomplete"`
+	Apps       []apps.App `json:"apps"`
 }
 
 // DeregisterRequest is the POST /deregister body.

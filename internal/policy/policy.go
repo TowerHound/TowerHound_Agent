@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
+	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 )
 
 // Actions: these are the only ones the agent knows (agent protocol §6.4, §17.4). There is no generic "run command"
@@ -100,6 +101,13 @@ enabled = true
 # panel says.
 [ips]
 enabled = true
+
+# Projects (Laravel, CodeIgniter, Composer, npm) and the versions of their packages, read from their lock files so the
+# panel can show known vulnerabilities. Only the project's path and type and the package names and versions are sent.
+[apps]
+enabled = true          # false: no project files are read, nothing is sent
+exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
+exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 `
 
 // Policy is the evaluated policy.
@@ -112,8 +120,21 @@ type Policy struct {
 	FirewallEnabled bool
 	// IPSEnabled is false when policy.toml switches the attack scoring off.
 	IPSEnabled bool
+	Apps       Apps
 	SHA256     *string // nil if there is no file
 	Err        string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+}
+
+// Apps is the local restriction on the project and package inventory.
+type Apps struct {
+	Enabled         bool     // false: no project files are read
+	ExcludePaths    []string // absolute paths or path.Match patterns; never entered
+	ExcludePackages []string // package names or path.Match patterns; never sent
+}
+
+// Equal reports whether both restrict the same.
+func (a Apps) Equal(b Apps) bool {
+	return a.Enabled == b.Enabled && slices.Equal(a.ExcludePaths, b.ExcludePaths) && slices.Equal(a.ExcludePackages, b.ExcludePackages)
 }
 
 // Metrics is the local restriction on server health metrics. The monitoring plan from the API decides what is
@@ -135,6 +156,7 @@ const (
 	MaxExcludeServices = 64
 	MaxExcludeSites    = 256
 	MaxTrustedProxies  = 64
+	MaxExcludeApps     = 256 // per list of [apps]
 )
 
 // noMetricsRestriction is the metrics block without a local restriction.
@@ -155,6 +177,13 @@ type file struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"ips"`
 	Traffic *trafficFile `toml:"traffic"`
+	Apps    *appsFile    `toml:"apps"`
+}
+
+type appsFile struct {
+	Enabled         *bool    `toml:"enabled"`
+	ExcludePaths    []string `toml:"exclude_paths"`
+	ExcludePackages []string `toml:"exclude_packages"`
 }
 
 type trafficFile struct {
@@ -178,7 +207,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true, IPSEnabled: true}
+			FirewallEnabled: true, IPSEnabled: true, Apps: Apps{Enabled: true}}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -245,9 +274,39 @@ func Parse(b []byte) (Policy, error) {
 	if err := parseTraffic(f.Traffic, &m); err != nil {
 		return Policy{}, err
 	}
+	inventory, err := parseApps(f.Apps)
+	if err != nil {
+		return Policy{}, err
+	}
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips}, nil
+	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, Apps: inventory}, nil
+}
+
+func parseApps(f *appsFile) (Apps, error) {
+	a := Apps{Enabled: true}
+	if f == nil {
+		return a, nil
+	}
+	if f.Enabled != nil {
+		a.Enabled = *f.Enabled
+	}
+	if len(f.ExcludePaths) > MaxExcludeApps || len(f.ExcludePackages) > MaxExcludeApps {
+		return Apps{}, fmt.Errorf("policy.toml apps: at most %d entries per list", MaxExcludeApps)
+	}
+	for _, p := range f.ExcludePaths {
+		if !apps.ValidPattern(p) || !path.IsAbs(p) || path.Clean(p) == "/" {
+			return Apps{}, fmt.Errorf("policy.toml apps.exclude_paths %q: not an absolute path or glob pattern", p)
+		}
+		a.ExcludePaths = append(a.ExcludePaths, path.Clean(p))
+	}
+	for _, p := range f.ExcludePackages {
+		if p = strings.ToLower(strings.TrimSpace(p)); !apps.ValidPattern(p) {
+			return Apps{}, fmt.Errorf("policy.toml apps.exclude_packages %q: not a package name or glob pattern", p)
+		}
+		a.ExcludePackages = append(a.ExcludePackages, p)
+	}
+	return a, nil
 }
 
 func parseMetrics(f *metricsFile) (Metrics, error) {

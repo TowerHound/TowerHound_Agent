@@ -71,6 +71,12 @@ type Server struct {
 	// MetricsStatus, if set, decides the status of a metrics request before it is accepted (0 = accept); tests use it
 	// to answer 413/422/503.
 	MetricsStatus func(body []byte) int
+	// AppsPlan, if set, is returned as heartbeat apps: the agent sends its project inventory.
+	AppsPlan *api.AppsPlan
+	// AppsParts holds the received inventory parts, in arrival order.
+	AppsParts []api.AppsSnapshot
+	// AppsStatus, if set, decides the status of an inventory part before it is accepted (0 = accept).
+	AppsStatus func(p api.AppsSnapshot) int
 	// SkewOnce, when true, makes the next request return clock_skew (to exercise the client's §3.4 behavior).
 	SkewOnce bool
 	OnEvent  func(Event)
@@ -281,6 +287,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) (int, string) {
 		return s.ingest(w, r, raw, sum)
 	case path == "/metrics" && r.Method == http.MethodPost:
 		return s.metrics(w, r, raw, sum)
+	case path == "/apps" && r.Method == http.MethodPost:
+		return s.apps(w, raw)
 	case path == "/deregister" && r.Method == http.MethodPost:
 		var d api.DeregisterRequest
 		_ = json.Unmarshal(raw, &d)
@@ -350,7 +358,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, raw []byte) (int, string) {
 	writeJSON(w, 200, map[string]any{
 		"server_time": s.now().Unix(), "status": "online", "intervals": s.Intervals, "long_poll": map[string]any{"max_wait": 0},
 		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": update,
-		"metrics_plan": plan,
+		"metrics_plan": plan, "apps": s.AppsPlan,
 	})
 	last := "null"
 	if hb.Agent.Update != nil && hb.Agent.Update.LastAttempt != nil {
@@ -459,6 +467,39 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request, raw []byte, sum
 	return 202, fmt.Sprintf("metrics %s samples=%d", b.BatchID, len(b.Samples))
 }
 
+func (s *Server) apps(w http.ResponseWriter, raw []byte) (int, string) {
+	var p api.AppsSnapshot
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err == nil {
+		err = json.NewDecoder(io.LimitReader(zr, 8<<20)).Decode(&p)
+	}
+	if err != nil {
+		writeErr(w, 400, "invalid_json", err.Error(), nil)
+		return 400, "invalid_json"
+	}
+	if p.V != 1 || !ulid.Valid(p.SnapshotID) || p.ObservedAt <= 0 || p.Apps == nil || len(p.Apps) > 200 {
+		writeErr(w, 422, "validation_failed", "apps", nil)
+		return 422, "validation_failed"
+	}
+	if s.AppsStatus != nil {
+		if st := s.AppsStatus(p); st != 0 {
+			code := map[int]string{422: "validation_failed", 500: "internal_error"}[st]
+			writeErr(w, st, code, "test answer", nil)
+			return st, code
+		}
+	}
+	s.AppsParts = append(s.AppsParts, p)
+	writeJSON(w, 202, map[string]any{"snapshot_id": p.SnapshotID, "status": "accepted"})
+	return 202, fmt.Sprintf("apps %s projects=%d last=%v", p.SnapshotID, len(p.Apps), p.Last)
+}
+
+// AppsSnapshot returns a copy of the received inventory parts.
+func (s *Server) AppsSnapshot() []api.AppsSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]api.AppsSnapshot(nil), s.AppsParts...)
+}
+
 // validateBatch checks document shape per protocol §7.2 (same rules as the API's synchronous validation).
 func validateBatch(b scanner.Batch) string {
 	if b.V != 1 || !ulid.Valid(b.BatchID) || b.CreatedAt <= 0 {
@@ -545,3 +586,10 @@ func (s *Server) EnrollsLocked() []api.EnrollRequest { return s.Enrolls }
 
 // ResultsLocked returns the received command results.
 func (s *Server) ResultsLocked() map[string][]json.RawMessage { return s.Results }
+
+// SetAppsPlan changes AppsPlan while the server runs.
+func (s *Server) SetAppsPlan(p *api.AppsPlan) {
+	s.mu.Lock()
+	s.AppsPlan = p
+	s.mu.Unlock()
+}

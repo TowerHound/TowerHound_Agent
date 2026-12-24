@@ -62,6 +62,25 @@ func ParseMountinfo(b []byte) []Mount {
 	return out
 }
 
+// ForeignMounts returns the mount points whose file system holds no data on a local disk (network, FUSE and pseudo file
+// systems): reading below them can hang or leave the server.
+func (h Host) ForeignMounts() map[string]bool {
+	out := map[string]bool{}
+	b, err := h.read("/proc/self/mountinfo")
+	if err != nil {
+		return out
+	}
+	for line := range strings.Lines(string(b)) {
+		left, right, _ := strings.Cut(line, " - ")
+		lf, rf := strings.Fields(left), strings.Fields(right)
+		if len(lf) >= 5 && len(rf) >= 1 {
+			// A later mount on the same path hides the earlier one.
+			out[unescapeMount(lf[4])] = !diskFSTypes[rf[0]]
+		}
+	}
+	return out
+}
+
 func skippedMount(p string) bool {
 	for _, pre := range skippedMountPrefixes {
 		if p == pre || strings.HasPrefix(p, pre+"/") {
