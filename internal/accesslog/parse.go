@@ -152,6 +152,9 @@ func (p *Parser) set(e *Entry, f field, v []byte) error {
 		e.CFIP = string(v)
 	case fXFF:
 		e.XFF = string(v)
+	case fXFFPeer:
+		// The last entry is the connecting address, added by this web server; the header is what stands before it.
+		e.XFF = string(v[:max(bytes.LastIndexByte(v, ','), 0)])
 	case fMethod:
 		e.Method = string(v)
 	case fURI:

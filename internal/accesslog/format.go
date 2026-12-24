@@ -25,6 +25,7 @@ const (
 	fHost                   // virtual host or Host header
 	fCFIP                   // CF-Connecting-IP header
 	fXFF                    // X-Forwarded-For header
+	fXFFPeer                // the same with the connecting address appended ($proxy_add_x_forwarded_for)
 	fMethod                 // request method alone (%m, $request_method)
 	fURI                    // request target alone ($request_uri)
 )
@@ -47,7 +48,7 @@ type Format struct {
 func (f *Format) Has(x field) bool { return f.has[x] }
 
 // HasRealIPHeader reports whether the format records the client address sent by a proxy.
-func (f *Format) HasRealIPHeader() bool { return f.has[fCFIP] || f.has[fXFF] }
+func (f *Format) HasRealIPHeader() bool { return f.has[fCFIP] || f.has[fXFF] || f.has[fXFFPeer] }
 
 var errNoRequest = errors.New("log format records neither the request line nor the method and target")
 
@@ -226,8 +227,10 @@ func nginxField(v string) field {
 		return fHost
 	case "http_cf_connecting_ip":
 		return fCFIP
-	case "http_x_forwarded_for", "proxy_add_x_forwarded_for":
+	case "http_x_forwarded_for":
 		return fXFF
+	case "proxy_add_x_forwarded_for":
+		return fXFFPeer
 	case "request_method":
 		return fMethod
 	case "request_uri":

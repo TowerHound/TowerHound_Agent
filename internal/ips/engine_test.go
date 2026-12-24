@@ -305,8 +305,128 @@ func TestMemoryIsBounded(t *testing.T) {
 	for i := range 10000 {
 		b.e.Observe(&accesslog.Request{Addr: one, At: b.now, Site: "s", Path: fmt.Sprint("/", i), Target: fmt.Sprint("/", i), Matches: m})
 	}
-	if s := b.e.suspects[one]; len(s.evidence) > maxEvidence || len(s.targets) > maxEvidence {
+	if s := b.e.suspects[one]; len(s.evidence) != pathsMedium || len(s.targets) != 3 {
 		t.Fatalf("%d evidence, %d targets", len(s.evidence), len(s.targets))
+	}
+}
+
+// evidenceHeld counts what the engine's own total must say.
+func (b *bench) evidenceHeld() int {
+	n := 0
+	for _, s := range b.e.suspects {
+		n += len(s.evidence)
+	}
+	if n != b.e.evidence {
+		b.t.Fatalf("%d pieces of evidence held, the total says %d", n, b.e.evidence)
+	}
+	return n
+}
+
+func TestEvidenceIsBoundedOverAllAddresses(t *testing.T) {
+	b := newBench(t, nil)
+	var m []accesslog.Match
+	for i := range 30 {
+		m = append(m, accesslog.Match{Category: accesslog.AttackSQLi, Rule: fmt.Sprint("rule-", i)})
+	}
+	for i := range 10000 {
+		a := netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)})
+		b.e.Observe(&accesslog.Request{Addr: a, At: b.now, Site: "s", Path: "/", Target: "/", Matches: m})
+		if b.e.evidence > maxEvidence {
+			t.Fatalf("%d pieces of evidence", b.e.evidence)
+		}
+	}
+	if n := b.evidenceHeld(); n < maxEvidence/2 {
+		t.Fatalf("only %d pieces of evidence left", n)
+	}
+	b.attack("203.0.113.1")
+	b.want(1, "an attack during the flood")
+	b.now = b.now.Add(time.Hour)
+	b.e.Tick()
+	if n := b.evidenceHeld(); n != 0 {
+		t.Fatalf("%d pieces of evidence after the window", n)
+	}
+}
+
+func TestCheapRequestsDoNotHideAnAttack(t *testing.T) {
+	b := newBench(t, nil)
+	for i := range 500 {
+		b.get("203.0.113.1", fmt.Sprintf("/%d/.env", i), browser)
+		b.get("203.0.113.1", fmt.Sprintf("/p%d?q='+union+select+1", i), browser)
+	}
+	b.want(0, "cheap requests")
+	b.attack("203.0.113.1")
+	if d := b.want(1, "the attack behind them")[0]; d.Evidence[0].Category != accesslog.AttackWebshell {
+		t.Fatalf("%+v", d.Evidence)
+	}
+}
+
+func TestManyDifferentRequestsCanBeRequired(t *testing.T) {
+	b := newBench(t, func(p *Policy) { p.Scoring.MinRequests = 100 })
+	for i := range 99 {
+		b.get("203.0.113.1", fmt.Sprintf("/%d/wso.php", i), browser)
+	}
+	b.want(0, "99 of 100")
+	b.get("203.0.113.1", "/wso.php", browser)
+	b.want(1, "100 different requests")
+}
+
+func TestIPv6IsJudgedPerNetwork(t *testing.T) {
+	b := newBench(t, func(p *Policy) { p.Exempt.Allow = []string{"2001:db8:5:5::9", "203.0.113.0/24"} })
+	b.e.SetOwnAddresses([]netip.Addr{netip.MustParseAddr("2001:db8:6:6::1")})
+	for i := range 5000 {
+		b.get(fmt.Sprintf("2001:db8:1:2:%x::%x", i+1, i), fmt.Sprintf("/%d/wso.php", i), browser)
+	}
+	d := b.want(1, "a new address of the same /64 for every request")[0]
+	if d.Address != "2001:db8:1:2::/64" || d.StoppedRequests != 0 || b.e.Status().Tracked != 0 {
+		t.Fatalf("%+v", d)
+	}
+	b.now = b.now.Add(time.Minute)
+	b.get("2001:db8:1:2:ffff::1", "/", browser)
+	if d := b.want(1, "stopped")[0]; d.StoppedRequests != 1 {
+		t.Fatalf("%+v", d)
+	}
+	b.attack("2001:db8:1:3::1")
+	b.want(2, "the neighbouring /64")
+	// An exempt address exempts its /64. A NAT64 /64 stands for every IPv4 visitor.
+	for _, addr := range []string{"2001:db8:5:5::9", "2001:db8:5:5:1::1", "2001:db8:6:6:2::1", "64:ff9b::c633:6407"} {
+		b.attack(addr)
+	}
+	b.want(2, "exempt networks")
+
+	path := filepath.Join(t.TempDir(), "ips-state.json")
+	if err := b.e.Save(path, true); err != nil {
+		t.Fatal(err)
+	}
+	r := newBench(t, nil)
+	r.now = b.now.Add(time.Minute)
+	if err := r.e.Load(path); err != nil {
+		t.Fatal(err)
+	}
+	r.attack("2001:db8:1:2:abcd::1")
+	if st := r.e.Status(); st.Active != 2 || st.Tracked != 0 {
+		t.Fatalf("after a restart: %+v", st)
+	}
+}
+
+func TestAFullListIsSweptOncePerSecond(t *testing.T) {
+	b := newBench(t, nil)
+	for i := range maxBlocks {
+		b.attack(netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)}).String())
+	}
+	b.now = b.now.Add(2 * time.Second)
+	b.attack("203.0.113.1")
+	if st := b.e.Status(); st.Active != maxBlocks || st.Dropped != 1 {
+		t.Fatalf("%+v", st)
+	}
+	b.e.blocks[netip.MustParseAddr("198.18.0.0")].Until = b.now.Unix() // over, but this second was swept already
+	b.attack("203.0.113.1")
+	if st := b.e.Status(); st.Dropped != 2 {
+		t.Fatalf("swept twice in a second: %+v", st)
+	}
+	b.now = b.now.Add(time.Second)
+	b.attack("203.0.113.1")
+	if st := b.e.Status(); st.Dropped != 2 || st.Active != maxBlocks {
+		t.Fatalf("no room after a second: %+v", st)
 	}
 }
 

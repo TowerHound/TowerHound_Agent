@@ -161,12 +161,17 @@ func ownAddresses() []netip.Addr {
 // ipsInfo is the heartbeat ips block and the delivery to acknowledge once the API accepted it.
 func (a *Agent) ipsInfo() (*api.IPSInfo, ips.Delivery) {
 	st := a.ips.Status()
-	d := a.ips.Pending(ipsPerHeartbeat)
+	p, disabledBy := a.ipsPolicy.Load(), a.ipsDisabledBy()
+	d := ips.Delivery{Decisions: []ips.Decision{}}
+	if p != nil && p.Mode == ips.ModeObserve && disabledBy == "" {
+		// Asked here too: the traffic loop may not have seen a local switch yet, and from then on no address leaves.
+		d = a.ips.Pending(ipsPerHeartbeat)
+	}
 	info := &api.IPSInfo{Mode: st.Mode, Tracked: st.Tracked, Active: st.Active, Dropped: st.Dropped, Decisions: d.Decisions}
-	if p := a.ipsPolicy.Load(); p != nil {
+	if p != nil {
 		info.PolicyVersion = &p.Version
 		if p.Mode != ips.ModeOff {
-			info.DisabledBy = a.ipsDisabledBy()
+			info.DisabledBy = disabledBy
 		}
 	}
 	if !a.ipsAllowed.Load() {

@@ -113,6 +113,19 @@ func TestAttackScoring(t *testing.T) {
 		a.stopTraffic(false)
 	}
 
+	// A local switch stops the addresses at once, also before the traffic loop has seen it.
+	late := newAgent()
+	late.trafficTick(ctx)
+	attack(late)
+	if info, _ := late.ipsInfo(); len(info.Decisions) != 1 {
+		t.Fatalf("no decision to hold back: %+v", info)
+	}
+	late.ipsAllowed.Store(false)
+	if info, d := late.ipsInfo(); len(info.Decisions) != 0 || info.Decisions == nil || len(d.Decisions) != 0 {
+		t.Fatalf("addresses sent after the local switch: %+v", info)
+	}
+	late.stopTraffic(false)
+
 	// Another account's policy does not apply.
 	other := newAgent()
 	other.Config = &config.Agent{AgentID: "A2"}

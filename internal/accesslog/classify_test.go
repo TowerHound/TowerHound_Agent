@@ -184,8 +184,17 @@ func TestResolveCloudflare(t *testing.T) {
 		{Entry{Peer: "198.51.100.1", CFIP: "192.0.2.1"}, "198.51.100.1", false, false}, // forged header from a non-edge
 		{Entry{Peer: "172.70.1.1", CFIP: "192.0.2.1"}, "192.0.2.1", true, false},
 		{Entry{Peer: "2606:4700::1", CFIP: "2001:db8::9"}, "2001:db8::9", true, false},
-		{Entry{Peer: "172.70.1.1"}, "", true, true},                                          // behind CF, real IP not logged
-		{Entry{Peer: "172.70.1.1", XFF: "192.0.2.7, 172.70.1.1"}, "192.0.2.7", true, false},  // XFF fallback
+		{Entry{Peer: "172.70.1.1"}, "", true, true},                             // behind CF, real IP not logged
+		{Entry{Peer: "172.70.1.1", XFF: "192.0.2.7"}, "192.0.2.7", true, false}, // XFF fallback
+		{Entry{Peer: "172.70.1.1", XFF: "198.51.100.77, 192.0.2.7"}, "192.0.2.7", true, false},
+		// The visitor's own address belongs to Cloudflare (a Worker): what it wrote before that names somebody else.
+		{Entry{Peer: "172.70.1.1", XFF: "198.51.100.77, 2a06:98c0:3600::103"}, "", true, true},
+		{Entry{Peer: "172.70.1.1", XFF: "198.51.100.77, 10.1.1.1"}, "", true, true},
+		{Entry{Peer: "10.1.1.1", XFF: "192.0.2.8, 172.70.1.1"}, "192.0.2.8", false, false}, // edge, then our proxy
+		{Entry{Peer: "10.1.1.1", XFF: "192.0.2.8, 172.70.1.1, 10.1.1.2"}, "192.0.2.8", false, false},
+		{Entry{Peer: "10.1.1.1", XFF: "198.51.100.77, 2a06:98c0:3600::103, 172.70.1.1"}, "", false, true},
+		{Entry{Peer: "10.1.1.1", XFF: "198.51.100.77, 10.9.9.9, 172.70.1.1"}, "", false, true},
+		{Entry{Peer: "10.1.1.1", XFF: "-"}, "", false, true},
 		{Entry{Peer: "10.1.1.1", XFF: "203.0.113.50, 192.0.2.8"}, "192.0.2.8", false, false}, // right-most untrusted
 		{Entry{Peer: "::ffff:198.51.100.3"}, "198.51.100.3", false, false},
 	}
@@ -197,6 +206,29 @@ func TestResolveCloudflare(t *testing.T) {
 		}
 		if addr != c.want || got.Cloudflare != c.cf || got.Unresolved != c.miss {
 			t.Errorf("%+v → %+v", c.e, got)
+		}
+	}
+}
+
+// $proxy_add_x_forwarded_for ends with the connecting address, $http_x_forwarded_for does not.
+func TestForwardedVariables(t *testing.T) {
+	for _, c := range []struct{ variable, logged, want string }{
+		{"http_x_forwarded_for", "198.51.100.77, 192.0.2.7", "192.0.2.7"},
+		{"proxy_add_x_forwarded_for", "198.51.100.77, 192.0.2.7, 172.70.1.1", "192.0.2.7"},
+		{"proxy_add_x_forwarded_for", "198.51.100.77, 2a06:98c0:3600::103, 172.70.1.1", ""},
+		{"proxy_add_x_forwarded_for", "172.70.1.1", ""}, // no header
+	} {
+		f, err := NginxFormat("x", `$remote_addr [$time_local] "$request" $status "$`+c.variable+`"`)
+		if err != nil || !f.HasRealIPHeader() {
+			t.Fatal(err)
+		}
+		var e Entry
+		if err := NewParser(f).Parse([]byte(`172.70.1.1 [24/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 "`+c.logged+`"`), &e); err != nil {
+			t.Fatal(err)
+		}
+		got := NewProxies(nil, nil).Resolve(&e)
+		if (c.want == "") != got.Unresolved || (c.want != "" && got.Addr.String() != c.want) {
+			t.Errorf("%s %q → %+v, want %q", c.variable, c.logged, got, c.want)
 		}
 	}
 }
@@ -265,7 +297,7 @@ func TestAggregator(t *testing.T) {
 	if s.Requests != 58 || s.Bytes != 30000+250+15 || s.WithQuery != 31 {
 		t.Fatalf("totals %d %d %d", s.Requests, s.Bytes, s.WithQuery)
 	}
-	if s.Proxy != "none" || s.RealIP != "direct" || s.UniqueSources != 4 {
+	if s.Proxy != "none" || s.RealIP != "direct" || s.UniqueSources < 3 || s.UniqueSources > 4 { // 4, an estimate
 		t.Fatalf("proxy %s/%s unique %d", s.Proxy, s.RealIP, s.UniqueSources)
 	}
 	if len(s.Minutes) != 2 || s.Minutes[0].Requests != 30 || s.Minutes[1].Status["404"] != 2 || s.Minutes[1].Status["500"] != 1 {

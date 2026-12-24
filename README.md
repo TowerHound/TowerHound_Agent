@@ -334,8 +334,9 @@ not logged, so attacks there are not detected.
 
 **Visitor address behind a proxy.** If the connecting address is a Cloudflare edge (built-in list from
 cloudflare.com/ips) or a trusted proxy (`trusted_proxies` in `policy.toml`), the visitor address is taken from the
-logged `CF-Connecting-IP`, else from the right-most `X-Forwarded-For` address that is not a proxy. The header is
-believed only from those addresses; anyone can send it directly. When the log records neither header, requests
+logged `CF-Connecting-IP`, else from the address in `X-Forwarded-For` that the edge or the proxy itself appended. What
+stands left of it was written by the visitor and is never used. The headers are believed only from those addresses;
+anyone can send them directly. When the log records neither header, or no visitor can be told from it, requests
 through the proxy are counted without an address and the site is reported with `proxy: cloudflare` and
 `real_ip: missing`, so the panel can show how to log the real address (nginx `realip` / Apache `mod_remoteip`).
 Servers where nginx or Apache already rewrite the address log the visitor directly (`real_ip: direct`).
@@ -359,9 +360,11 @@ with a signed `ips_policy` command (protocol §18); without one it is off.
   Repeating one request adds nothing, one request is never enough, and looking for configuration or backup files alone
   never reaches the threshold. The numbers come with the policy; the agent refuses values that would let a single
   request decide.
+- **IPv6** visitors are judged per /64 network: whoever has one address of it has all of them. An exempt address
+  exempts its /64.
 - **Duration.** 1 hour, 24 hours for the second time, 7 days from the third; after 30 quiet days it starts over.
   Requests that arrive during that time are counted as "would have been stopped".
-- **Never scored.** Loopback, private, link-local and shared (`100.64.0.0/10`) networks, Cloudflare, the server's own
+- **Never scored.** Loopback, private, link-local and shared (`100.64.0.0/10`) networks, NAT64 (`64:ff9b::/96`), Cloudflare, the server's own
   addresses, and what the policy lists: addresses the account's users open the panel from, search engine crawlers by
   their published address lists (the User-Agent is not trusted) and the allow list kept in the panel.
 - **What is sent.** With the heartbeat, per decision: the address, start, end and score, request counts, up to 5 sites
@@ -369,7 +372,8 @@ with a signed `ips_policy` command (protocol §18); without one it is off.
 - **Switches.** `[ips] enabled = false` in `policy.toml` keeps it off whatever the panel says. It is also off with
   `[traffic] enabled = false`, `[metrics] enabled = false` or `[traffic] sources = false` (no visitor address may leave
   the server).
-- **Limits.** 20,000 scored addresses, 5,000 running and 1,000 ended decisions; what does not fit is counted as dropped.
+- **Limits.** 20,000 scored addresses with 100,000 pieces of evidence together (those seen longest ago make room), 5,000
+  running and 1,000 ended decisions; decisions that do not fit are counted as dropped.
 
 ## Command execution
 

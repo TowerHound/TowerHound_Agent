@@ -127,7 +127,11 @@ func family(a netip.Addr) int {
 	return 1
 }
 
+// add takes a network. IPv6 is judged per /64, so an exempt address inside one exempts all of it.
 func (s *prefixSet) add(p netip.Prefix, reason string) {
+	if p.Addr().Is6() && p.Bits() > sourceBits {
+		p = netip.PrefixFrom(p.Addr(), sourceBits)
+	}
 	p = p.Masked()
 	if _, ok := s.set[p]; ok {
 		return
@@ -203,13 +207,16 @@ func parseNetwork(s string) (netip.Prefix, error) {
 	return p.Masked(), nil
 }
 
-var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10") // carrier-grade NAT, also overlay networks
+var (
+	sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10") // carrier-grade NAT, also overlay networks
+	translatedIPv4     = netip.MustParsePrefix("64:ff9b::/96")  // NAT64: a single /64 stands for all of IPv4
+)
 
 // builtinExempt returns why an address is never scored on any server ("" when it can be).
 func builtinExempt(a netip.Addr) string {
 	switch {
 	case a.IsLoopback(), a.IsPrivate(), a.IsLinkLocalUnicast(), a.IsUnspecified(), a.IsMulticast(),
-		a.Is4() && sharedAddressSpace.Contains(a):
+		sharedAddressSpace.Contains(a), translatedIPv4.Contains(a):
 		return ExemptPrivate
 	case accesslog.IsCloudflare(a):
 		return ExemptCloudflare

@@ -18,23 +18,45 @@ import (
 
 // Memory bounds.
 const (
-	maxSuspects  = 20000 // addresses with evidence inside the window
-	maxBlocks    = 5000  // addresses that would be blocked now
-	maxOffences  = 20000 // addresses whose earlier decisions are remembered
-	maxDone      = 1000  // ended decisions waiting for delivery
-	maxEvidence  = 64    // per address
-	maxReported  = 10    // evidence entries of a decision that are sent
+	maxSuspects  = 20000  // addresses with evidence inside the window
+	maxBlocks    = 5000   // addresses that would be blocked now
+	maxOffences  = 20000  // addresses whose earlier decisions are remembered
+	maxDone      = 1000   // ended decisions waiting for delivery
+	maxEvidence  = 100000 // pieces of evidence of all suspects together
+	maxReported  = 10     // evidence entries of a decision that are sent
 	maxSites     = 5
 	offenceDays  = 30              // after this long without a new decision an address starts at the first duration again
 	futureLimit  = 5 * time.Minute // log times further ahead are not used
 	counterSlots = 10
 
-	// Per rule only this many different paths count: a rule that misreads a site's own URLs cannot reach the
-	// threshold by itself, except for the high group, whose rules hardly ever match by accident.
+	// Per rule only this many different paths count, and only so many are kept (the latest): a rule that misreads a
+	// site's own URLs cannot reach the threshold by itself, except for the high group, whose rules hardly ever match by
+	// accident. The low group shares one limit between all of its rules.
 	pathsHigh   = 3
 	pathsMedium = 2
 	pathsLow    = 4
+	pathsLogin  = 4
+
+	// sourceBits is what stands for one visitor in IPv6: whoever has one address of a /64 has all of it.
+	sourceBits = 64
 )
+
+// source returns what an address is judged as: itself, for IPv6 the first address of its /64.
+func source(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	if p, err := a.Prefix(sourceBits); err == nil && a.Is6() {
+		return p.Addr()
+	}
+	return a
+}
+
+// sourceText is a source as reported: "203.0.113.7", "2001:db8:1:2::/64".
+func sourceText(a netip.Addr) string {
+	if a.Is4() {
+		return a.String()
+	}
+	return netip.PrefixFrom(a, sourceBits).String()
+}
 
 // Evidence is one rule that fired on one path of one site.
 type Evidence struct {
@@ -48,7 +70,7 @@ type Evidence struct {
 // Decision is an address that would have been blocked. Later deliveries of the same ID carry newer counts.
 type Decision struct {
 	ID              string     `json:"id"`
-	Address         string     `json:"address"`
+	Address         string     `json:"address"` // IPv6: the /64
 	DecidedAt       int64      `json:"decided_at"`
 	Until           int64      `json:"until"`
 	Offence         int        `json:"offence"` // 1 = first
@@ -108,8 +130,8 @@ func (c *counter) sum(now, width int64) int64 {
 
 type suspect struct {
 	last     int64
-	evidence map[evidenceKey]*evidence
-	targets  map[uint64]int64 // different attack requests → last seen
+	evidence map[evidenceKey]evidence
+	targets  map[uint64]int64 // the latest MinRequests different attack requests → last seen
 	attacks  counter
 	logins   counter
 	others   counter
@@ -134,11 +156,13 @@ type Engine struct {
 	mu       sync.Mutex
 	pol      *Policy
 	exempt   *prefixSet
-	own      map[netip.Addr]bool
+	own      map[netip.Addr]bool // sources, like the keys below
 	suspects map[netip.Addr]*suspect
+	evidence int // of all suspects
 	blocks   map[netip.Addr]*record
 	done     []*record
 	offences map[netip.Addr]offence
+	sweptAt  int64
 	dropped  int64
 	seed     maphash.Seed
 	changed  bool // not saved yet
@@ -153,7 +177,7 @@ func New() *Engine {
 }
 
 func (e *Engine) reset() {
-	e.suspects = map[netip.Addr]*suspect{}
+	e.suspects, e.evidence = map[netip.Addr]*suspect{}, 0
 	e.blocks = map[netip.Addr]*record{}
 	e.offences = map[netip.Addr]offence{}
 	e.done = nil
@@ -192,7 +216,7 @@ func (e *Engine) SetOwnAddresses(addrs []netip.Addr) {
 	defer e.mu.Unlock()
 	own := make(map[netip.Addr]bool, len(addrs))
 	for _, a := range addrs {
-		own[a.Unmap().WithZone("")] = true
+		own[source(a)] = true
 	}
 	e.own = own
 	if e.pol != nil {
@@ -204,7 +228,7 @@ func (e *Engine) dropExempt() {
 	now := e.now().Unix()
 	for a := range e.suspects {
 		if e.exemptReason(a) != "" {
-			delete(e.suspects, a)
+			e.forget(a)
 		}
 	}
 	for a, r := range e.blocks {
@@ -223,11 +247,19 @@ func (e *Engine) dropExempt() {
 	}
 }
 
+// forget drops the evidence against an address.
+func (e *Engine) forget(a netip.Addr) {
+	if s := e.suspects[a]; s != nil {
+		e.evidence -= len(s.evidence)
+		delete(e.suspects, a)
+	}
+}
+
 func (e *Engine) exemptReason(a netip.Addr) string {
 	if r := e.exempt.find(a); r != "" {
 		return r
 	}
-	if e.own[a] {
+	if e.own[source(a)] {
 		return ExemptServer
 	}
 	return builtinExempt(a)
@@ -255,7 +287,8 @@ func (e *Engine) Observe(r *accesslog.Request) {
 	if at <= now-e.pol.Scoring.Window || r.At.After(nowT.Add(futureLimit)) {
 		return // a backlog read after a pause, or a clock that is off
 	}
-	if b := e.blocks[r.Addr]; b != nil {
+	addr := source(r.Addr)
+	if b := e.blocks[addr]; b != nil {
 		if at < b.Until && now < b.Until {
 			if at > b.DecidedAt {
 				b.StoppedRequests++
@@ -265,31 +298,33 @@ func (e *Engine) Observe(r *accesslog.Request) {
 			}
 			return
 		}
-		e.finish(r.Addr, b)
+		e.finish(addr, b)
 	}
-	sus := e.suspects[r.Addr]
+	sus := e.suspects[addr]
 	if len(r.Matches) == 0 && !r.Login {
 		if sus != nil {
 			sus.others.add(at, e.slotWidth())
 		}
 		return
 	}
+	if sus == nil && e.exemptReason(r.Addr) != "" {
+		return
+	}
+	if (sus == nil && len(e.suspects) >= maxSuspects) || e.evidence+len(r.Matches) >= maxEvidence {
+		e.evictSuspects(now)
+		sus = e.suspects[addr]
+	}
 	if sus == nil {
-		if e.exemptReason(r.Addr) != "" {
-			return
-		}
-		if len(e.suspects) >= maxSuspects {
-			e.evictSuspects(now)
-		}
-		sus = &suspect{evidence: map[evidenceKey]*evidence{}, targets: map[uint64]int64{}}
-		e.suspects[r.Addr] = sus
+		sus = &suspect{evidence: map[evidenceKey]evidence{}, targets: map[uint64]int64{}}
+		e.suspects[addr] = sus
 	}
 	sus.last = max(sus.last, at)
 	if len(r.Matches) > 0 {
 		sus.attacks.add(at, e.slotWidth())
 		h := maphash.String(e.seed, r.Site+"\x00"+r.Target)
-		if _, ok := sus.targets[h]; ok || len(sus.targets) < maxEvidence || pruneOld(sus.targets, now-e.pol.Scoring.Window) {
-			sus.targets[h] = max(sus.targets[h], at)
+		sus.targets[h] = max(sus.targets[h], at)
+		if len(sus.targets) > e.pol.Scoring.MinRequests {
+			dropOldest(sus.targets)
 		}
 	}
 	for _, m := range r.Matches {
@@ -300,42 +335,68 @@ func (e *Engine) Observe(r *accesslog.Request) {
 		e.addEvidence(sus, evidenceKey{accesslog.AttackBruteForce, "brute-force-login", r.Site, r.Path}, at, now)
 	}
 	if score, ok := e.score(sus, now); ok {
-		e.decide(r.Addr, sus, score, now)
+		e.decide(addr, sus, score, now)
 	}
 }
 
 func (e *Engine) slotWidth() int64 { return max(e.pol.Scoring.Window/counterSlots, 1) }
 
-func pruneOld(m map[uint64]int64, oldest int64) bool {
+func dropOldest(m map[uint64]int64) {
+	var oldest uint64
+	first := true
 	for k, at := range m {
-		if at <= oldest {
-			delete(m, k)
+		if first || at < m[oldest] {
+			oldest, first = k, false
 		}
 	}
-	return len(m) < maxEvidence
+	delete(m, oldest)
 }
 
+// weigh returns the points of a category and how many paths of one rule count.
+func (e *Engine) weigh(category string) (points, paths int) {
+	switch category {
+	case accesslog.AttackWebshell, accesslog.AttackRCE, accesslog.AttackScanner:
+		return e.pol.Scoring.PointsHigh, pathsHigh
+	case accesslog.AttackSQLi, accesslog.AttackXSS, accesslog.AttackTraversal, accesslog.AttackInclusion:
+		return e.pol.Scoring.PointsMedium, pathsMedium
+	case accesslog.AttackProbe:
+		return e.pol.Scoring.PointsLow, pathsLow
+	case accesslog.AttackBruteForce:
+		return 0, pathsLogin // judged by its count
+	}
+	return 0, 0
+}
+
+// addEvidence keeps the latest paths of every rule, so an address cannot fill its list with what weighs little to hide
+// what weighs more.
 func (e *Engine) addEvidence(s *suspect, k evidenceKey, at, now int64) {
-	oldest := now - e.pol.Scoring.Window
-	ev := s.evidence[k]
-	if ev == nil {
-		if len(s.evidence) >= maxEvidence {
-			for k, x := range s.evidence {
-				if x.last <= oldest {
-					delete(s.evidence, k)
-				}
+	ev, known := s.evidence[k]
+	if !known {
+		_, limit := e.weigh(k.category)
+		if limit == 0 {
+			return
+		}
+		same := 0
+		var oldest evidenceKey
+		for x, xe := range s.evidence {
+			if x.rule != k.rule && (x.category != k.category || k.category != accesslog.AttackProbe) {
+				continue
 			}
-			if len(s.evidence) >= maxEvidence {
-				return
+			if same++; same == 1 || xe.last < s.evidence[oldest].last {
+				oldest = x
 			}
 		}
-		ev = &evidence{}
-		s.evidence[k] = ev
-	} else if ev.last <= oldest {
+		if same >= limit {
+			delete(s.evidence, oldest)
+			e.evidence--
+		}
+		e.evidence++
+	} else if ev.last <= now-e.pol.Scoring.Window {
 		ev.count = 0
 	}
 	ev.count++
 	ev.last = max(ev.last, at)
+	s.evidence[k] = ev
 }
 
 // score adds up the evidence inside the window and reports whether the address would be blocked. Repeating the same
@@ -345,33 +406,19 @@ func (e *Engine) addEvidence(s *suspect, k evidenceKey, at, now int64) {
 func (e *Engine) score(s *suspect, now int64) (int, bool) {
 	sc := e.pol.Scoring
 	oldest := now - sc.Window
-	paths := map[string]int{}
 	total, low := 0, 0
 	for k, ev := range s.evidence {
 		if ev.last <= oldest {
 			continue
 		}
-		points, limit := 0, 0
-		switch k.category {
-		case accesslog.AttackWebshell, accesslog.AttackRCE, accesslog.AttackScanner:
-			points, limit = sc.PointsHigh, pathsHigh
-		case accesslog.AttackSQLi, accesslog.AttackXSS, accesslog.AttackTraversal, accesslog.AttackInclusion:
-			points, limit = sc.PointsMedium, pathsMedium
-		case accesslog.AttackProbe:
-			points, limit = sc.PointsLow, pathsLow
-		default:
-			continue
-		}
-		if paths[k.rule]++; paths[k.rule] > limit {
-			continue
-		}
+		points, _ := e.weigh(k.category)
 		if k.category == accesslog.AttackProbe {
 			low += points
 		} else {
 			total += points
 		}
 	}
-	total += min(low, pathsLow*sc.PointsLow, sc.Threshold-1)
+	total += min(low, sc.Threshold-1)
 	different := 0
 	for _, at := range s.targets {
 		if at > oldest {
@@ -387,9 +434,11 @@ func (e *Engine) score(s *suspect, now int64) (int, bool) {
 }
 
 func (e *Engine) decide(a netip.Addr, s *suspect, score int, now int64) {
-	delete(e.suspects, a)
+	e.forget(a)
 	if len(e.blocks) >= maxBlocks {
-		e.sweep(now)
+		if e.sweptAt != now { // a full list is not searched again for every request
+			e.sweep(now)
+		}
 		if len(e.blocks) >= maxBlocks {
 			e.dropped++
 			return
@@ -408,7 +457,7 @@ func (e *Engine) decide(a netip.Addr, s *suspect, score int, now int64) {
 	e.offences[a] = o
 
 	w := e.slotWidth()
-	d := Decision{ID: ulid.New(time.Unix(now, 0)), Address: a.String(), DecidedAt: now, Until: o.Until, Offence: o.Count,
+	d := Decision{ID: ulid.New(time.Unix(now, 0)), Address: sourceText(a), DecidedAt: now, Until: o.Until, Offence: o.Count,
 		Score: score, AttackRequests: s.attacks.sum(now, w), LoginAttempts: s.logins.sum(now, w),
 		OtherRequests: s.others.sum(now, w), LastSeenAt: s.last, Sites: []string{}, Evidence: []Evidence{}}
 	guessing := d.LoginAttempts >= e.pol.Scoring.LoginAttempts
@@ -466,6 +515,7 @@ func (e *Engine) finish(a netip.Addr, r *record) {
 }
 
 func (e *Engine) sweep(now int64) {
+	e.sweptAt = now
 	for a, r := range e.blocks {
 		if r.Until <= now {
 			e.finish(a, r)
@@ -473,7 +523,7 @@ func (e *Engine) sweep(now int64) {
 	}
 	for a, s := range e.suspects {
 		if s.last <= now-e.pol.Scoring.Window {
-			delete(e.suspects, a)
+			e.forget(a)
 		}
 	}
 	for a, o := range e.offences {
@@ -484,10 +534,12 @@ func (e *Engine) sweep(now int64) {
 	}
 }
 
-// evictSuspects makes room: first what left the window, then the quarter seen longest ago.
+// evictSuspects makes room: first what left the window, then the addresses seen longest ago. It leaves both lists a
+// quarter empty, so that a flood of addresses does not end here with every request.
 func (e *Engine) evictSuspects(now int64) {
 	e.sweep(now)
-	if len(e.suspects) < maxSuspects {
+	full := func() bool { return len(e.suspects) > maxSuspects*3/4 || e.evidence > maxEvidence*3/4 }
+	if !full() {
 		return
 	}
 	type item struct {
@@ -499,8 +551,11 @@ func (e *Engine) evictSuspects(now int64) {
 		items = append(items, item{a, s.last})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].last < items[j].last })
-	for _, it := range items[:len(items)/4] {
-		delete(e.suspects, it.a)
+	for _, it := range items {
+		if !full() {
+			break
+		}
+		e.forget(it.a)
 	}
 }
 
@@ -661,7 +716,7 @@ func (e *Engine) Load(path string) error {
 		return nil
 	}
 	for _, s := range f.Blocks {
-		a, err := netip.ParseAddr(s.Address)
+		p, err := parseNetwork(s.Address)
 		if err != nil || len(e.blocks) >= maxBlocks {
 			continue
 		}
@@ -669,7 +724,7 @@ func (e *Engine) Load(path string) error {
 		if s.Sent {
 			r.sent = 1
 		}
-		e.blocks[a] = r
+		e.blocks[source(p.Addr())] = r
 	}
 	for _, s := range f.Done {
 		if len(e.done) < maxDone {
