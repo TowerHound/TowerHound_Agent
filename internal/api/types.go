@@ -1,6 +1,10 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/ips"
+)
 
 // Intervals are loop intervals in seconds (protocol §5.2).
 type Intervals struct {
@@ -158,6 +162,8 @@ type HeartbeatRequest struct {
 	Metrics     MetricsInfo `json:"metrics"`
 	// Firewall is the port access rule state (protocol §17.6); nil in user mode.
 	Firewall *FirewallInfo `json:"firewall,omitempty"`
+	// IPS is the state of the attack scoring and its new decisions (protocol §18.4).
+	IPS *IPSInfo `json:"ips,omitempty"`
 }
 
 // HeartbeatResponse is the 200 response.
@@ -307,4 +313,17 @@ type FirewallEvent struct {
 type FirewallHostStatus struct {
 	Name   string `json:"name"`
 	Active bool   `json:"active"`
+}
+
+// IPSInfo is the heartbeat ips block (protocol §18.4). Its presence tells the API that this agent knows ips_policy.
+type IPSInfo struct {
+	Mode          string  `json:"mode"`           // what runs now: off | observe
+	PolicyVersion *string `json:"policy_version"` // version of the stored policy (null without one)
+	// DisabledBy says why the stored policy does not run: policy (policy.toml [ips]), traffic_policy (policy.toml
+	// [metrics] or [traffic]), sources_policy ([traffic] sources = false) or traffic_off (the monitoring plan).
+	DisabledBy string         `json:"disabled_by,omitempty"`
+	Tracked    int            `json:"tracked"`
+	Active     int            `json:"active"`
+	Dropped    int64          `json:"dropped"`
+	Decisions  []ips.Decision `json:"decisions"`
 }

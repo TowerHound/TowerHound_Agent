@@ -51,6 +51,11 @@ func contains(ps []netip.Prefix, a netip.Addr) bool {
 	return false
 }
 
+var cloudflarePrefixes = prefixes(cloudflareRanges)
+
+// IsCloudflare reports whether a is a Cloudflare edge address (built-in list).
+func IsCloudflare(a netip.Addr) bool { return contains(cloudflarePrefixes, a) }
+
 // Client is where a request came from.
 type Client struct {
 	Addr       netip.Addr // the visitor; invalid when it cannot be known
@@ -72,29 +77,37 @@ func (p *Proxies) Resolve(e *Entry) Client {
 		return Client{Addr: peer}
 	}
 	c := Client{Proxied: true, Cloudflare: cf}
+	a, ok := netip.Addr{}, false
 	if cf {
-		if a, ok := parseIP(e.CFIP); ok {
-			c.Addr = a
-			return c
-		}
+		a, ok = parseIP(e.CFIP)
 	}
-	// X-Forwarded-For: the right-most address that is not a proxy of ours.
-	if e.XFF != "" && e.XFF != "-" {
-		parts := strings.Split(e.XFF, ",")
-		for i := len(parts) - 1; i >= 0; i-- {
-			a, ok := parseIP(parts[i])
-			if !ok {
-				break
-			}
-			if contains(p.cloudflare, a) || contains(p.trusted, a) {
-				continue
-			}
-			c.Addr = a
-			return c
-		}
+	if !ok {
+		a, ok = p.forwarded(e.XFF, cf)
 	}
-	c.Unresolved = true
+	c.Addr, c.Unresolved = a, !ok
 	return c
+}
+
+// forwarded reads X-Forwarded-For from the right, where our own proxies append. The entry a Cloudflare edge appended
+// is the visitor. What stands left of it was sent by the visitor and can name anyone, so it is never used, not even
+// when the visitor's own address belongs to Cloudflare. edge = the header came straight from an edge.
+func (p *Proxies) forwarded(xff string, edge bool) (netip.Addr, bool) {
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		a, ok := parseIP(parts[i])
+		if !ok {
+			break
+		}
+		isEdge, isTrusted := contains(p.cloudflare, a), contains(p.trusted, a)
+		if !isEdge && !isTrusted {
+			return a, true
+		}
+		if edge {
+			break
+		}
+		edge = isEdge
+	}
+	return netip.Addr{}, false
 }
 
 func parseIP(s string) (netip.Addr, bool) {

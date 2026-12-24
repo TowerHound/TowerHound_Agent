@@ -67,6 +67,13 @@ func (r *Runner) Configure(exclude, trustedProxies []string) {
 	r.agg.Proxies = NewProxies(nil, trustedProxies)
 }
 
+// OnRequest sets the function called for every request with a known visitor address (nil = none).
+func (r *Runner) OnRequest(fn func(*Request)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.agg.OnRequest = fn
+}
+
 func (r *Runner) excluded(domain string) bool {
 	for _, p := range r.exclude {
 		if ok, _ := path.Match(p, domain); ok {

@@ -35,13 +35,16 @@ const (
 	FirewallApply    = "firewall_apply"
 	FirewallConfirm  = "firewall_confirm"
 	FirewallRollback = "firewall_rollback"
+	// IPSPolicy sets how attacking addresses are scored (§18). It changes nothing on the server, so it is not listed
+	// in the allow list; [ips] enabled = false switches the scoring off whatever the panel sent.
+	IPSPolicy = "ips_policy"
 )
 
 // Actions is the allow list of policy.toml, in agent protocol order.
 var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply}
 
 // Commands is every action the agent accepts.
-var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback}
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy}
 
 // Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
 var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
@@ -91,6 +94,12 @@ trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.
 # whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
 [firewall]
 enabled = true
+
+# Attack scoring: which visitor addresses would be blocked, judged from the access logs. The panel switches it on; it
+# only observes and blocks nothing. It needs [traffic] enabled and sources. false: nothing is scored, whatever the
+# panel says.
+[ips]
+enabled = true
 `
 
 // Policy is the evaluated policy.
@@ -101,8 +110,10 @@ type Policy struct {
 	Metrics        Metrics
 	// FirewallEnabled is false when policy.toml switches the port access rules off.
 	FirewallEnabled bool
-	SHA256          *string // nil if there is no file
-	Err             string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+	// IPSEnabled is false when policy.toml switches the attack scoring off.
+	IPSEnabled bool
+	SHA256     *string // nil if there is no file
+	Err        string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
 }
 
 // Metrics is the local restriction on server health metrics. The monitoring plan from the API decides what is
@@ -140,6 +151,9 @@ type file struct {
 	Firewall       *struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"firewall"`
+	IPS *struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"ips"`
 	Traffic *trafficFile `toml:"traffic"`
 }
 
@@ -164,7 +178,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true}
+			FirewallEnabled: true, IPSEnabled: true}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -232,7 +246,8 @@ func Parse(b []byte) (Policy, error) {
 		return Policy{}, err
 	}
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw}, nil
+	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
+	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips}, nil
 }
 
 func parseMetrics(f *metricsFile) (Metrics, error) {
@@ -348,6 +363,8 @@ func (p Policy) Permits(action string) bool {
 	switch action {
 	case FirewallRollback:
 		return true
+	case IPSPolicy:
+		return true // the mode decides: command.Checker rejects anything but "off" while IPSEnabled is false
 	case FirewallConfirm:
 		action = FirewallApply
 	}

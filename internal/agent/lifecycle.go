@@ -183,6 +183,8 @@ type StatusInfo struct {
 	MetricsLocal       policy.Metrics `json:"metrics_policy"`
 	MetricsPending     int            `json:"metrics_pending_batches"`
 	MetricsPendingSize int64          `json:"metrics_pending_bytes"`
+	// AttackScoring is off or observe (protocol §18).
+	AttackScoring string `json:"attack_scoring"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
 	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
@@ -200,6 +202,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 		ScannerAvailable: m.Available(), ScannerVersion: readScannerMeta(paths).Version}
 	pol := policy.Load(paths.PolicyFile())
 	si.Policy, si.LocalPolicy, si.MetricsLocal = pol.Info(), pol.Local(), pol.Metrics
+	si.AttackScoring = ipsStatus(paths, cfg.AgentID, pol)
 	if k, err := identity.Load(paths.KeyFile()); err == nil {
 		si.KeyFingerprint = k.Fingerprint()
 	} else if !errors.Is(err, os.ErrNotExist) {
