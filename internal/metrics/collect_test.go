@@ -194,3 +194,22 @@ func TestParseShowAndCandidates(t *testing.T) {
 		}
 	}
 }
+
+func TestForeignMounts(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "proc/self"), 0o755)
+	os.WriteFile(filepath.Join(root, "proc/self/mountinfo"), []byte(`22 1 8:1 / / rw - ext4 /dev/sda1 rw
+23 22 0:40 / /home/bob/my\040share rw - fuse.sshfs bob@host: rw
+24 22 0:41 / /var/www/nfs rw shared:1 - nfs4 host:/x rw
+25 22 8:2 / /home rw - xfs /dev/sdb1 rw
+26 25 0:42 / /home/amy rw - nfs4 host:/amy rw
+27 26 8:3 / /home/amy rw - ext4 /dev/sdc1 rw
+broken line
+`), 0o644)
+	got := Host{Root: root}.ForeignMounts()
+	for p, want := range map[string]bool{"/": false, "/home/bob/my share": true, "/var/www/nfs": true, "/home": false, "/home/amy": false, "/other": false} {
+		if got[p] != want {
+			t.Errorf("%s: %v, want %v", p, got[p], want)
+		}
+	}
+}

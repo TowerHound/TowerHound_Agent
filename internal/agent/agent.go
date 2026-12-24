@@ -69,7 +69,9 @@ type Agent struct {
 	SSHHost sshlog.Host
 	// Firewall manages the port access rules (protocol §17); nil in user mode.
 	Firewall *firewall.Manager
-	Log      *slog.Logger
+	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
+	AppsDelay time.Duration
+	Log       *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -92,6 +94,9 @@ type Agent struct {
 	ipsOwnAt   time.Time
 	ipsSavedAt time.Time
 
+	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
+	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
+
 	mu             sync.Mutex
 	intervals      api.Intervals
 	longPollWait   int
@@ -106,6 +111,7 @@ type Agent struct {
 	wakePoll      chan struct{}
 	wakeCollect   chan struct{}
 	wakeMetrics   chan struct{}
+	wakeApps      chan struct{}
 	cancel        context.CancelCauseFunc
 	revokeOnce    sync.Once
 }
@@ -154,12 +160,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	local := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(local.Metrics)
 	a.ipsAllowed.Store(local.IPSEnabled)
+	a.setAppsPolicy(local.Apps)
 	a.loadIPSPolicy()
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.revokeOnce = sync.Once{}
 	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
-	a.wakeMetrics = make(chan struct{}, 1)
+	a.wakeMetrics, a.wakeApps = make(chan struct{}, 1), make(chan struct{}, 1)
 	_ = a.state.Update(func(s *state.State) { s.StartedAt = a.startedAt.Unix() })
 	if a.Updater != nil {
 		a.Updater.Startup(ctx)
@@ -175,7 +182,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
-	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.sshLoop}
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop)
@@ -295,6 +302,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	pol := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(pol.Metrics)
 	a.ipsAllowed.Store(pol.IPSEnabled)
+	a.setAppsPolicy(pol.Apps)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
 	var lastSHA string
@@ -313,6 +321,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Spool:       a.spool.Stats(),
 		Clock:       api.ClockInfo{OffsetSeconds: a.Client.ClockOffset()},
 		Metrics:     a.metricsInfo(),
+		Apps:        api.AppsInfo{Enabled: pol.Apps.Enabled},
 	}
 	var fwSeq int64
 	if a.Firewall != nil {
@@ -356,6 +365,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		}
 	}
 	a.applyMetricsPlan(resp.MetricsPlan)
+	a.applyAppsPlan(resp.Apps)
 	var resend []string
 	for _, id := range resp.ResendReports {
 		if scanner.ValidScanID(id) {

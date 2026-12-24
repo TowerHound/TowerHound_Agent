@@ -376,6 +376,40 @@ with a signed `ips_policy` command (protocol §18); without one it is off.
 - **Limits.** 20,000 scored addresses with 100,000 pieces of evidence together (those seen longest ago make room), 5,000
   running and 1,000 ended decisions; decisions that do not fit are counted as dropped.
 
+## Projects and packages
+
+When the API asks for it (heartbeat response `apps`, protocol §19), the agent lists the PHP and Node.js projects on the
+server and the versions of their packages every few hours, so the panel can show known vulnerabilities.
+
+| Type | Recognized by | Versions from |
+|---|---|---|
+| `laravel`, `codeigniter4`, `codeigniter3`, `composer` | the framework among the packages, otherwise `composer` | `vendor/composer/installed.json` (what is installed), else `composer.lock` |
+| `codeigniter3`, `codeigniter4` without Composer | `system/core/CodeIgniter.php`, `system/CodeIgniter.php` | the version constant in that file |
+| `npm` | a lock file; the first one present counts | `pnpm-lock.yaml`, `yarn.lock` (classic and newer), `package-lock.json` |
+
+- **What is sent.** The project's path and type, the package names and versions, and whether a package is used for
+  development only. No file content, project name, URL, author or setting. Branches (`dev-main`), links and repository URLs are left out.
+- **Development packages.** The mark comes from `composer.lock`, `installed.json` (Composer 2), `package-lock.json` and
+  `pnpm-lock.yaml`. `yarn.lock` does not tell, so its packages are never marked; neither is a package in doubt.
+- **It only reads files.** No `composer`, `npm`, `git` or any other command runs: started as root inside a customer's
+  directory they would execute that customer's configuration. A test proves that the code has no way to start a process.
+- **No symbolic link is followed** below a scan root, also not one that is swapped in during the scan. Where a deployment
+  tool keeps `releases/` next to a link `current`, the link is read, and only the release it names is listed, as
+  `<site>/current`.
+- **Where it looks.** The scan roots (homes, sites, `extra_scan_roots`), 6 levels deep. Not entered: hidden directories,
+  `node_modules`, `vendor`, WordPress core and `wp-content` (plugins bundle packages the site owner cannot update), mail,
+  and mounts without a local disk (network, FUSE).
+- **`extra_scan_roots` may be links themselves,** and are followed. Do not name a directory there whose parent a customer
+  can write to: the customer could replace it with a link to another account.
+- **Limits.** 20,000 directories and 5 minutes per root, 300,000 directories and 30 minutes in total, 16 MiB per file,
+  10,000 packages per project, 2,000 projects and 300,000 packages in total. A lock file with a
+  line or key over 64 KiB is refused. One root gets at most half of what is left of the totals, and each scan starts with
+  another one, so that one account cannot keep the others out. The walk rests about half of the time. When a limit is
+  reached or a file cannot be read, the snapshot is marked incomplete. A project the API does not accept (over 2 MiB
+  compressed, for example) is left out in the same way; the others are still sent.
+- **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `exclude_paths`, `exclude_packages`. They apply within
+  minutes. Switching the inventory off is reported in the heartbeat, so that the API deletes what it has stored.
+
 ## Failed SSH logins
 
 When the plan lists the `ssh` kind (lower bound 60 s, default 300 s), the agent counts failed SSH logins per remote
@@ -481,6 +515,11 @@ enabled = true          # false: the inet towerhound table is removed and no por
 
 [ips]
 enabled = true          # false: no attack scoring, whatever the panel says (agents before the scoring refuse this section)
+
+[apps]
+enabled = true          # false: no project files are read (agents before the inventory refuse this section)
+exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
+exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
@@ -498,8 +537,8 @@ enabled = true          # false: no attack scoring, whatever the panel says (age
   visitor address from the summary, `exclude_sites` skips sites, `trusted_proxies` names your own proxies.
 - `[ssh]` `enabled = false` stops reading failed SSH logins; nothing read before that is sent any more, except batches
   that were already waiting for delivery.
-- File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor` and no health metrics,
-  with the error reported in the heartbeat.
+- File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor`, no health metrics and
+  no project inventory, with the error reported in the heartbeat.
 
 ## Scanner engine settings
 
@@ -545,6 +584,7 @@ already had it enabled keeps it).
 | `internal/command` | Command envelope verification (§6.2 steps 1–9), allow list, argument/path checks, argv builder, executor (§6.2 step 11, §6.4 results) |
 | `internal/policy` | `policy.toml` |
 | `internal/accesslog` | Access log discovery, follower (rotation, truncation), nginx/Apache formats, per-site aggregation, attack rules, Cloudflare visitor address |
+| `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers |
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |

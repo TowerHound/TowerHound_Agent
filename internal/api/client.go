@@ -345,6 +345,12 @@ func (c *Client) Metrics(ctx context.Context, gz []byte) (*MetricsResponse, erro
 	return &out, nil
 }
 
+// Apps calls POST /apps with one gzipped part of a project snapshot (protocol §19.3).
+func (c *Client) Apps(ctx context.Context, gz []byte) error {
+	_, err := c.do(ctx, request{method: http.MethodPost, path: "/apps", body: gz, gzipped: true, timeout: IngestTimeout})
+	return err
+}
+
 // Deregister calls POST /deregister.
 func (c *Client) Deregister(ctx context.Context, reason string, purgeScanner bool) error {
 	_, err := c.postJSON(ctx, "/deregister", DeregisterRequest{V: 1, Reason: reason, PurgeScanner: purgeScanner}, nil, DefaultTimeout)

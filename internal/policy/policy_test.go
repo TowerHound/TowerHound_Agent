@@ -145,6 +145,38 @@ func TestFirewallPermission(t *testing.T) {
 	}
 }
 
+func TestAppsSection(t *testing.T) {
+	for _, in := range []string{"", ExampleFile, "[apps]"} {
+		if p, err := Parse([]byte(in)); err != nil || !p.Apps.Equal(Apps{Enabled: true}) {
+			t.Fatalf("%q must not restrict the inventory: %+v %v", in, p.Apps, err)
+		}
+	}
+	p, err := Parse([]byte(`[apps]
+exclude_paths = ["/home/bob/private/", "/var/www/vhosts/*.test"]
+exclude_packages = ["Acme/*", "@acme/*"]`))
+	want := Apps{Enabled: true, ExcludePaths: []string{"/home/bob/private", "/var/www/vhosts/*.test"}, ExcludePackages: []string{"acme/*", "@acme/*"}}
+	if err != nil || !p.Apps.Equal(want) {
+		t.Fatalf("%+v %v", p.Apps, err)
+	}
+	if p, err := Parse([]byte("[apps]\nenabled = false")); err != nil || p.Apps.Enabled || !p.Metrics.Enabled || !p.IPSEnabled {
+		t.Fatalf("%+v %v", p, err)
+	}
+	for _, bad := range []string{
+		"exclude_paths = [\"relative\"]", "exclude_paths = [\"/\"]", "exclude_paths = [\"/a[\"]", "exclude_paths = [\"\"]",
+		"exclude_packages = [\"\"]", "exclude_packages = [\"a[\"]", "enable = false",
+	} {
+		if _, err := Parse([]byte("[apps]\n" + bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if !Load(filepath.Join(t.TempDir(), "missing.toml")).Apps.Enabled {
+		t.Fatal("no file must not switch the inventory off")
+	}
+	if Load(t.TempDir()).Apps.Enabled { // a directory cannot be read: fail safe
+		t.Fatal("inventory on after an unreadable policy file")
+	}
+}
+
 func TestTrafficSection(t *testing.T) {
 	p, err := Parse([]byte(ExampleFile))
 	if err != nil {
