@@ -6,7 +6,7 @@
 // Only counters, sizes and names are collected (§14.6): no process list, command line, environment, user name,
 // file content, connection list, MAC address or device path. The ports section adds the host's own listening
 // addresses, the name of the listening process and, per listening port, the five remote addresses with the most
-// connections (§15.4). The ssh section adds the addresses of failed SSH logins, without the user names (§19).
+// connections (§15.4). The ssh section adds the addresses of failed SSH logins, without the user names (§20).
 package metrics
 
 import (
@@ -29,7 +29,7 @@ type Sample struct {
 	Ports         *Ports         `json:"ports,omitempty"`
 	// Traffic is the access log summary since the previous traffic section (§16): sent at the traffic interval.
 	Traffic *accesslog.Traffic `json:"traffic,omitempty"`
-	// SSH holds the failed SSH logins since the previous ssh section (§19): sent at the ssh interval.
+	// SSH holds the failed SSH logins since the previous ssh section (§20): sent at the ssh interval.
 	SSH *sshlog.Section `json:"ssh,omitempty"`
 }
 

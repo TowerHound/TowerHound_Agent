@@ -9,7 +9,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
 )
 
-// ---- failed SSH logins (protocol §19) ----
+// ---- failed SSH logins (protocol §20) ----
 //
 // The reader follows the login records once a minute while the plan samples them and policy.toml allows it; the sampler
 // takes the counts at the ssh interval. Nothing is blocked. When it is switched off the stored position is dropped:

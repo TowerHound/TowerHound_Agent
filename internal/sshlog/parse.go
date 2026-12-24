@@ -1,4 +1,4 @@
-// Package sshlog counts failed SSH logins per remote address (protocol §19). It reads what sshd logs, from the systemd
+// Package sshlog counts failed SSH logins per remote address (protocol §20). It reads what sshd logs, from the systemd
 // journal or from the authentication log file, and reports addresses, counts and times. User names, successful logins
 // and log lines never leave this package. It only observes: nothing on the server is blocked or changed.
 package sshlog

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Limits (protocol §19.2).
+// Limits (protocol §20.2).
 const (
 	MaxTopSources  = 50    // addresses sent per period
 	maxSources     = 20000 // addresses counted one by one per period; attempts of further ones only add to the total

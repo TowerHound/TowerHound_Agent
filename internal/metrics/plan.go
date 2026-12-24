@@ -18,7 +18,7 @@ const (
 	KindService    = "service"
 	KindPorts      = "ports"   // open ports and connections (§15); one switch, no targets
 	KindTraffic    = "traffic" // site traffic from the access logs (§16); one switch, no targets
-	KindSSH        = "ssh"     // failed SSH logins (§19); one switch, no targets
+	KindSSH        = "ssh"     // failed SSH logins (§20); one switch, no targets
 )
 
 // AllowedIntervals are the sampling intervals a plan may use: all divide an hour and are multiples of the 15 s grid.

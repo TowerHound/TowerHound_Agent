@@ -379,7 +379,7 @@ with a signed `ips_policy` command (protocol §18); without one it is off.
 ## Failed SSH logins
 
 When the plan lists the `ssh` kind (lower bound 60 s, default 300 s), the agent counts failed SSH logins per remote
-address and sends the counts with the metrics (`samples[].ssh`, protocol §19). It only observes: nothing is blocked.
+address and sends the counts with the metrics (`samples[].ssh`, protocol §20). It only observes: nothing is blocked.
 
 - **Source.** The systemd journal (`journalctl`, only entries logged by root under the names `sshd`, `sshd-session` and
   `sshd-auth`), else `/var/log/auth.log` (Debian, Ubuntu) or `/var/log/secure` (RHEL, AlmaLinux, Rocky Linux). It is read

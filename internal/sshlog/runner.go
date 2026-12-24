@@ -13,7 +13,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 )
 
-// Reading intervals and limits (protocol §19.3).
+// Reading intervals and limits (protocol §20.3).
 const (
 	PollEvery     = time.Minute
 	fail2banEvery = 10 * time.Minute
@@ -35,7 +35,7 @@ const (
 	StatePolicy     = "policy"     // switched off in policy.toml
 )
 
-// Section is the ssh section of a metrics sample (protocol §19.2): the failed logins since the previous one.
+// Section is the ssh section of a metrics sample (protocol §20.2): the failed logins since the previous one.
 type Section struct {
 	PeriodSeconds int64     `json:"period_seconds"`
 	State         string    `json:"state"`
