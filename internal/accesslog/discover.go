@@ -212,6 +212,15 @@ func domlogDomain(name string) (string, bool) {
 var hostRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z][a-z0-9-]*$`)
 
 func (d *Discoverer) nginx(ctx context.Context) []LogSource {
+	b := d.nginxDump(ctx)
+	if len(b) == 0 {
+		return nil
+	}
+	return ParseNginxConfig(b, d.Root)
+}
+
+// nginxDump returns the whole nginx configuration, nil without nginx.
+func (d *Discoverer) nginxDump(ctx context.Context) []byte {
 	dump := d.NginxDump
 	if dump == nil {
 		if _, err := exec.LookPath("nginx"); err != nil {
@@ -224,10 +233,10 @@ func (d *Discoverer) nginx(ctx context.Context) []LogSource {
 		}
 	}
 	b, err := dump(ctx)
-	if err != nil || len(b) == 0 {
+	if err != nil {
 		return nil
 	}
-	return ParseNginxConfig(b, d.Root)
+	return b
 }
 
 // ParseNginxConfig reads the access_log and log_format directives of an `nginx -T` dump. root prefixes the paths
@@ -422,11 +431,7 @@ func (d *Discoverer) apache() []LogSource {
 	}
 	var out []LogSource
 	for _, m := range mains {
-		serverRoot := filepath.Dir(m)
-		if strings.HasSuffix(serverRoot, "/conf") {
-			serverRoot = filepath.Dir(serverRoot)
-		}
-		p := &apacheParser{d: d, serverRoot: serverRoot, formats: map[string]*Format{}, seen: map[string]bool{}}
+		p := d.apacheParser(m)
 		for name, s := range map[string]string{"combined": apacheCombined, "common": apacheCommon, "vhost_combined": apacheVhostCombined} {
 			p.formats[name], _ = ApacheFormat(name, s)
 		}
@@ -434,6 +439,14 @@ func (d *Discoverer) apache() []LogSource {
 		out = append(out, p.out...)
 	}
 	return out
+}
+
+func (d *Discoverer) apacheParser(main string) *apacheParser {
+	serverRoot := filepath.Dir(main)
+	if strings.HasSuffix(serverRoot, "/conf") {
+		serverRoot = filepath.Dir(serverRoot)
+	}
+	return &apacheParser{d: d, serverRoot: serverRoot, formats: map[string]*Format{}, seen: map[string]bool{}}
 }
 
 type apacheParser struct {
@@ -445,6 +458,11 @@ type apacheParser struct {
 	names      []string
 	pending    []apacheLog
 	out        []LogSource
+	// The virtual host being read, for VHosts.
+	listen  []Listen
+	ssl     bool
+	docRoot string
+	sites   []VHost
 }
 
 type apacheLog struct{ path, format string }
@@ -509,6 +527,12 @@ func (p *apacheParser) file(path string, depth int) {
 			}
 		case "<virtualhost":
 			p.vhost, p.names, p.pending = true, nil, nil
+			p.listen, p.ssl, p.docRoot = nil, false, ""
+			for _, a := range args[1:] {
+				if l, ok := parseListen(strings.TrimSuffix(a, ">")); ok {
+					p.listen = append(p.listen, l)
+				}
+			}
 		case "</virtualhost>":
 			domain := ""
 			if len(p.names) > 0 {
@@ -517,10 +541,22 @@ func (p *apacheParser) file(path string, depth int) {
 			for _, l := range p.pending {
 				p.add(domain, l)
 			}
+			for i := range p.listen {
+				p.listen[i].TLS = p.ssl
+			}
+			p.sites = append(p.sites, sitesOf(p.names, p.docRoot, p.listen)...)
 			p.vhost, p.names, p.pending = false, nil, nil
 		case "servername", "serveralias":
 			if p.vhost && len(args) >= 2 {
 				p.names = append(p.names, args[1:]...)
+			}
+		case "documentroot":
+			if p.vhost && len(args) >= 2 {
+				p.docRoot = args[1]
+			}
+		case "sslengine":
+			if p.vhost && len(args) >= 2 {
+				p.ssl = strings.EqualFold(args[1], "on")
 			}
 		case "customlog":
 			if len(args) >= 3 && !strings.HasPrefix(args[1], "|") && !strings.Contains(strings.ToLower(strings.Join(args[3:], " ")), "env=") {

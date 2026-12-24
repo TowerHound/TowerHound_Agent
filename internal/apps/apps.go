@@ -1,9 +1,11 @@
 // Package apps finds the PHP and Node.js projects below the scan roots and reads which package versions they use
-// (protocol §19).
+// (protocol §19). It then checks the PHP projects (§19.5): settings that should not be on a live site, files the web
+// server hands out, and PHP files that changed without a deployment.
 //
 // The agent runs as root and these directories belong to customers, so the package only ever reads files: it starts no
 // process (a package manager or git run inside a customer's directory would execute that customer's configuration as
-// root, see TestStartsNoProcess), follows no symbolic link and opens nothing but the fixed file names listed here.
+// root, see TestStartsNoProcess) and follows no symbolic link. It opens the fixed file names listed here and, for their
+// checksums, PHP files. What .env and the other settings files hold never leaves this package, not even in an error.
 // Everything it reads is untrusted input: file sizes, counts, depth and time are bounded.
 package apps
 
@@ -38,6 +40,9 @@ type App struct {
 	Path     string    `json:"path"` // absolute, without a trailing slash
 	Type     string    `json:"type"`
 	Packages []Package `json:"packages"`
+	Audit    *Audit    `json:"audit,omitempty"` // PHP projects only
+
+	at location
 }
 
 // Limits bound one scan; of the totals each root can use at most half of what is left. The zero value of a field means
@@ -52,12 +57,19 @@ type Limits struct {
 	Apps        int           // projects in the result
 	AppPackages int           // packages per project
 	Packages    int           // packages in the result
+	AuditTime   time.Duration // total time of the checks that follow the walk
+	Files       int           // PHP files watched in total, at most half of what is left per root
+	AppFiles    int           // PHP files watched per project
+	// Settle: files that changed more recently may belong to a deployment that is still running. They are reported by the
+	// next scan if they still differ.
+	Settle time.Duration
 }
 
 // DefaultLimits are used by the agent.
 var DefaultLimits = Limits{
 	Depth: 6, DirsPerRoot: 20_000, Dirs: 300_000, RootTime: 5 * time.Minute, Time: 30 * time.Minute,
 	FileBytes: 16 << 20, Apps: 2_000, AppPackages: 10_000, Packages: 300_000,
+	AuditTime: 30 * time.Minute, Files: 2_000_000, AppFiles: 60_000, Settle: 30 * time.Minute,
 }
 
 func (l Limits) withDefaults() Limits {
@@ -66,6 +78,8 @@ func (l Limits) withDefaults() Limits {
 		Depth: cmp.Or(l.Depth, d.Depth), DirsPerRoot: cmp.Or(l.DirsPerRoot, d.DirsPerRoot), Dirs: cmp.Or(l.Dirs, d.Dirs),
 		RootTime: cmp.Or(l.RootTime, d.RootTime), Time: cmp.Or(l.Time, d.Time), FileBytes: cmp.Or(l.FileBytes, d.FileBytes),
 		Apps: cmp.Or(l.Apps, d.Apps), AppPackages: cmp.Or(l.AppPackages, d.AppPackages), Packages: cmp.Or(l.Packages, d.Packages),
+		AuditTime: cmp.Or(l.AuditTime, d.AuditTime), Files: cmp.Or(l.Files, d.Files), AppFiles: cmp.Or(l.AppFiles, d.AppFiles),
+		Settle: cmp.Or(l.Settle, d.Settle),
 	}
 }
 
@@ -82,6 +96,14 @@ type Scanner struct {
 	// Turn is a number that changes from scan to scan. Among roots of the same depth it picks the one to start with, so
 	// that it is not always the same ones that get nothing when the time or another total runs out.
 	Turn int
+
+	// Settings switches on the checks of the debug mode and of what the web server hands out (Audit.Debug, Audit.Web).
+	// Sites are the sites of this machine's web server, UserAgent names the requests to it.
+	Settings  bool
+	Sites     []Site
+	UserAgent string
+	// StateDir switches on the watch over PHP files (Audit.Core, Audit.Files) and keeps their checksums between scans.
+	StateDir string
 }
 
 // Result is one snapshot.
@@ -97,6 +119,7 @@ type Result struct {
 // Scan walks the roots. It returns early, with Incomplete set, when ctx is done.
 func (s Scanner) Scan(ctx context.Context) Result {
 	lim := s.Limits.withDefaults()
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, lim.Time)
 	defer cancel()
 
@@ -130,6 +153,7 @@ func (s Scanner) Scan(ctx context.Context) Result {
 	slices.SortFunc(w.res.Apps, func(a, b App) int {
 		return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.Type, b.Type))
 	})
+	s.audit(parent, lim, &w.res)
 	return w.res
 }
 

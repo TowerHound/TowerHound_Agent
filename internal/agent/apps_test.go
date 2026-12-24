@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -11,10 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
@@ -41,7 +45,8 @@ func TestProjectInventory(t *testing.T) {
 		os.WriteFile(filepath.Join(root, name), []byte(content), 0o644)
 	}
 	write("shop/composer.lock", `{"packages":[{"name":"laravel/framework","version":"v10.0.0","source":{"url":"https://git.example/SECRET"}},{"name":"acme/billing","version":"1.0.0"}]}`)
-	write("shop/.env", "APP_KEY=SECRET")
+	write("shop/.env", "APP_KEY=SECRET\nAPP_DEBUG=true\n")
+	write("shop/app/User.php", "<?php // SECRET 1")
 	write("blog/package-lock.json", `{"name":"SECRET","lockfileVersion":3,"packages":{"":{"name":"SECRET"},"node_modules/vite":{"version":"5.0.0"}}}`)
 
 	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
@@ -52,7 +57,8 @@ func TestProjectInventory(t *testing.T) {
 		}
 	}
 	setPolicy("")
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var logged syncBuffer
+	log := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	engine := fakeEngine(t, filepath.Join(dir, "scanner"))
 	// A home directory of its own keeps the scan away from the real server.
 	home := filepath.Join(dir, "home")
@@ -63,7 +69,8 @@ func TestProjectInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	key, _ := identity.Load(paths.KeyFile())
-	a := &Agent{Paths: paths, Config: cfg, Engine: engine, Probe: probe, CommandKeys: testKeys(), Log: log, AppsDelay: time.Millisecond}
+	a := &Agent{Paths: paths, Config: cfg, Engine: engine, Probe: probe, CommandKeys: testKeys(), Log: log, AppsDelay: time.Millisecond,
+		AccessLogs: &accesslog.Discoverer{Root: dir, NginxDump: func(context.Context) ([]byte, error) { return nil, nil }}}
 	if a.Client, err = NewClient(cfg, key, rootCAs, log); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +103,15 @@ func TestProjectInventory(t *testing.T) {
 	beat()
 	waitFor(t, "inventory", func() bool { return len(mock.AppsSnapshot()) == 1 })
 	p := mock.AppsSnapshot()[0]
+	audit := p.Apps[1].Audit
+	if audit == nil || audit.Files == nil || p.Apps[0].Audit != nil {
+		t.Fatalf("checks: %+v", p.Apps)
+	}
+	audit.Files.Since = 0
+	if b, _ := json.Marshal(audit); string(b) != `{"debug":true,"web":{},"core":null,"files":{"since":0,"deploys":false,"packages":{"total":0,"list":[]},"code":{"total":0,"list":[]}},"unchecked":["web"]}` {
+		t.Fatalf("checks: %s", b)
+	}
+	p.Apps[1].Audit = nil
 	b, _ := json.Marshal(p.Apps)
 	want := fmt.Sprintf(`[{"path":%q,"type":"npm","packages":[{"name":"vite","version":"5.0.0"}]},`+
 		`{"path":%q,"type":"laravel","packages":[{"name":"acme/billing","version":"1.0.0"},{"name":"laravel/framework","version":"v10.0.0"}]}]`,
@@ -108,12 +124,18 @@ func TestProjectInventory(t *testing.T) {
 	}
 
 	// An exclusion applies at once, not at the next interval.
-	setPolicy("[apps]\nexclude_packages = [\"acme/*\"]\nexclude_paths = [\"" + root + "blog\"]\n")
+	if entries, _ := os.ReadDir(paths.AppsStateDir()); len(entries) != 1 {
+		t.Fatalf("%d baselines", len(entries))
+	}
+	setPolicy("[apps]\nsettings = false\nfiles = false\nexclude_packages = [\"acme/*\"]\nexclude_paths = [\"" + root + "blog\"]\n")
 	beat()
 	signal(a.wakeApps)
 	waitFor(t, "narrowed inventory", func() bool { return len(mock.AppsSnapshot()) == 2 })
 	b, _ = json.Marshal(mock.AppsSnapshot()[1].Apps)
-	if s := string(b); strings.Contains(s, "acme") || strings.Contains(s, "blog") || !strings.Contains(s, "laravel/framework") {
+	if _, err := os.Stat(paths.AppsStateDir()); !os.IsNotExist(err) {
+		t.Fatal("the checksums are kept although policy.toml switches the watch off")
+	}
+	if s := string(b); strings.Contains(s, "audit") || strings.Contains(s, "acme") || strings.Contains(s, "blog") || !strings.Contains(s, "laravel/framework") {
 		t.Fatalf("excluded entries sent: %s", s)
 	}
 
@@ -126,6 +148,9 @@ func TestProjectInventory(t *testing.T) {
 	}
 	if _, _, hb, _ := mock.Snapshot(); hb[len(hb)-1].Apps.Enabled {
 		t.Fatal("the local switch is not reported in the heartbeat")
+	}
+	if strings.Contains(logged.String(), "SECRET") {
+		t.Fatal("a value from a project file was logged")
 	}
 }
 
@@ -223,6 +248,24 @@ func TestInventoryAroundRefusedProjects(t *testing.T) {
 	}
 }
 
+// syncBuffer is a bytes.Buffer for several goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 func TestSplitApps(t *testing.T) {
 	var list []apps.App
 	for i := range 450 {
@@ -243,8 +286,9 @@ func TestSplitApps(t *testing.T) {
 		long[i] = apps.Package{Name: strings.Repeat("n", 300), Version: "1.0.0", Dev: true}
 	}
 	list = nil
+	changes := apps.Changes{Total: 20, Digest: strings.Repeat("a", 32), List: slices.Repeat([]apps.File{{Path: strings.Repeat("<", 512), Added: true}}, 20)}
 	for range 3 {
-		list = append(list, apps.App{Path: strings.Repeat("<", 1000), Packages: long})
+		list = append(list, apps.App{Path: strings.Repeat("<", 1000), Packages: long, Audit: &apps.Audit{Files: &apps.Files{Packages: changes, Code: changes}}})
 	}
 	for _, p := range splitApps(list) {
 		if b, _ := json.Marshal(p); len(p) != 1 || len(b) > appSize(p[0]) {

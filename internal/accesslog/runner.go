@@ -33,6 +33,7 @@ type Runner struct {
 
 	mu       sync.Mutex
 	agg      *Aggregator
+	ownAgent string // User-Agent of requests that are not counted
 	exclude  []string
 	logs     map[string]*logState
 	discAt   time.Time
@@ -72,6 +73,13 @@ func (r *Runner) OnRequest(fn func(*Request)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.agg.OnRequest = fn
+}
+
+// IgnoreAgent leaves out the requests with exactly this User-Agent ("" = none): the agent's own checks of the sites.
+func (r *Runner) IgnoreAgent(userAgent string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ownAgent = userAgent
 }
 
 func (r *Runner) excluded(domain string) bool {
@@ -276,6 +284,9 @@ func (r *Runner) parsed(l *logState, line []byte, e *Entry) {
 	}
 	if err := l.parser.Parse(line, e); err != nil {
 		l.malformed++
+		return
+	}
+	if r.ownAgent != "" && e.UserAgent == r.ownAgent {
 		return
 	}
 	domain := l.src.Domain

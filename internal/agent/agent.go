@@ -96,6 +96,7 @@ type Agent struct {
 
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
+	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
 
 	mu             sync.Mutex
 	intervals      api.Intervals

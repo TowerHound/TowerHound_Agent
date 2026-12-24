@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"os"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
 // ---- project and package inventory (protocol §19) ----
@@ -73,6 +75,9 @@ func (a *Agent) appsLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		wait := appsCheck
 		interval, pol := time.Duration(a.appsPlan.Load())*time.Second, a.appsPol.Load()
+		if !pol.Enabled || !pol.Files {
+			_ = os.RemoveAll(a.Paths.AppsStateDir())
+		}
 		due := last.IsZero() || time.Since(last) >= interval || pol != lastPolicy
 		if d := a.suspended(); d > 0 {
 			wait = max(wait, d)
@@ -102,7 +107,20 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 		roots = append(roots, t.Path)
 	}
 	s := apps.Scanner{Roots: roots, ExcludePaths: pol.ExcludePaths, ExcludePackages: pol.ExcludePackages, SkipDirs: a.MetricsHost.ForeignMounts(),
-		Turn: rand.IntN(1 << 20)}
+		Turn: rand.IntN(1 << 20), Settings: pol.Settings}
+	if pol.Settings {
+		check := &webCheck{agent: version.UserAgent() + " check/" + ulid.New(time.Now())}
+		s.UserAgent, s.Sites = check.agent, a.webSites(ctx)
+		a.webCheck.Store(check)
+		defer func() { a.webCheck.Store(&webCheck{agent: check.agent, until: time.Now().Add(webCheckGrace)}) }()
+	}
+	if pol.Files {
+		if err := os.MkdirAll(a.Paths.AppsStateDir(), 0o700); err != nil {
+			a.Log.Warn("PHP files are not watched", "err", err)
+		} else {
+			s.StateDir = a.Paths.AppsStateDir()
+		}
+	}
 	started := time.Now()
 	done := make(chan apps.Result, 1)
 	go func() { done <- s.Scan(ctx) }()
@@ -114,6 +132,36 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 			"incomplete", res.Incomplete, "took", time.Since(started).Round(time.Millisecond))
 		return res, ctx.Err() == nil
 	}
+}
+
+// webCheck names the requests the project checks send to this server's own sites, so that the traffic summary and the
+// attack detection leave them out. The name is new for every scan: it is in the access logs, where customers can read it.
+type webCheck struct {
+	agent string
+	until time.Time // zero while the scan runs
+}
+
+// webCheckGrace is how long after a scan its requests may still come out of the access logs.
+const webCheckGrace = 5 * time.Minute
+
+func (a *Agent) webCheckAgent() string {
+	if c := a.webCheck.Load(); c != nil && (c.until.IsZero() || time.Now().Before(c.until)) {
+		return c.agent
+	}
+	return ""
+}
+
+// webSites lists the sites of the web server on this machine.
+func (a *Agent) webSites(ctx context.Context) []apps.Site {
+	var out []apps.Site
+	for _, v := range a.discoverer().VHosts(ctx) {
+		s := apps.Site{Name: v.Name, Root: v.Root}
+		for _, l := range v.Listen {
+			s.Listen = append(s.Listen, apps.Listen{Addr: l.Addr, TLS: l.TLS})
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // errAppsTooLarge: a body over maxAppsBody, which the API would refuse.
@@ -212,6 +260,10 @@ func appSize(app apps.App) int {
 	n := 64 + 6*len(app.Path) // a character of the path can become \u003c
 	for _, p := range app.Packages {
 		n += len(`{"name":"","version":"","dev":true},`) + len(p.Name) + len(p.Version)
+	}
+	if app.Audit != nil {
+		b, _ := json.Marshal(app.Audit)
+		n += len(`"audit":,`) + len(b)
 	}
 	return n
 }

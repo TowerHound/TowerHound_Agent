@@ -108,9 +108,13 @@ enabled = true
 enabled = true
 
 # Projects (Laravel, CodeIgniter, Composer, npm) and the versions of their packages, read from their lock files so the
-# panel can show known vulnerabilities. Only the project's path and type and the package names and versions are sent.
+# panel can show known vulnerabilities. Of the PHP projects the agent also checks some settings and watches the PHP files.
+# Sent are the project's path and type, the package names and versions, the results of the checks and the names of
+# changed files; never a value from .env or the content of a file.
 [apps]
 enabled = true          # false: no project files are read, nothing is sent
+settings = true         # false: .env and other settings are not read, the web server is not asked for private files
+files = true            # false: PHP files are not compared with the official release or with the last deployment
 exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 `
@@ -133,13 +137,15 @@ type Policy struct {
 // Apps is the local restriction on the project and package inventory.
 type Apps struct {
 	Enabled         bool     // false: no project files are read
+	Settings        bool     // false: no settings are read and the web server is not asked for private files
+	Files           bool     // false: PHP files are not watched
 	ExcludePaths    []string // absolute paths or path.Match patterns; never entered
 	ExcludePackages []string // package names or path.Match patterns; never sent
 }
 
 // Equal reports whether both restrict the same.
 func (a Apps) Equal(b Apps) bool {
-	return a.Enabled == b.Enabled && slices.Equal(a.ExcludePaths, b.ExcludePaths) && slices.Equal(a.ExcludePackages, b.ExcludePackages)
+	return a.Enabled == b.Enabled && a.Settings == b.Settings && a.Files == b.Files && slices.Equal(a.ExcludePaths, b.ExcludePaths) && slices.Equal(a.ExcludePackages, b.ExcludePackages)
 }
 
 // Metrics is the local restriction on server health metrics. The monitoring plan from the API decides what is
@@ -192,6 +198,8 @@ type file struct {
 
 type appsFile struct {
 	Enabled         *bool    `toml:"enabled"`
+	Settings        *bool    `toml:"settings"`
+	Files           *bool    `toml:"files"`
 	ExcludePaths    []string `toml:"exclude_paths"`
 	ExcludePackages []string `toml:"exclude_packages"`
 }
@@ -217,7 +225,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true, IPSEnabled: true, Apps: Apps{Enabled: true}}
+			FirewallEnabled: true, IPSEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -295,13 +303,15 @@ func Parse(b []byte) (Policy, error) {
 }
 
 func parseApps(f *appsFile) (Apps, error) {
-	a := Apps{Enabled: true}
+	a := Apps{Enabled: true, Settings: true, Files: true}
 	if f == nil {
 		return a, nil
 	}
 	if f.Enabled != nil {
 		a.Enabled = *f.Enabled
 	}
+	a.Settings = f.Settings == nil || *f.Settings
+	a.Files = f.Files == nil || *f.Files
 	if len(f.ExcludePaths) > MaxExcludeApps || len(f.ExcludePackages) > MaxExcludeApps {
 		return Apps{}, fmt.Errorf("policy.toml apps: at most %d entries per list", MaxExcludeApps)
 	}
