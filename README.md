@@ -240,6 +240,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
+| `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
 | `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
 | `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: addresses that would be blocked now, decisions waiting for delivery, earlier offences (30 days); removed when the scoring is off |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
@@ -375,6 +376,24 @@ with a signed `ips_policy` command (protocol §18); without one it is off.
 - **Limits.** 20,000 scored addresses with 100,000 pieces of evidence together (those seen longest ago make room), 5,000
   running and 1,000 ended decisions; decisions that do not fit are counted as dropped.
 
+## Failed SSH logins
+
+When the plan lists the `ssh` kind (lower bound 60 s, default 300 s), the agent counts failed SSH logins per remote
+address and sends the counts with the metrics (`samples[].ssh`, protocol §19). It only observes: nothing is blocked.
+
+- **Source.** The systemd journal (`journalctl`, only entries logged by root under the names `sshd`, `sshd-session` and
+  `sshd-auth`), else `/var/log/auth.log` (Debian, Ubuntu) or `/var/log/secure` (RHEL, AlmaLinux, Rocky Linux). It is read
+  once a minute from where it stopped; the first time it starts at that moment, the past is not sent. Without root the
+  records are usually not readable; the panel then says so.
+- **What counts.** Every rejected password. A connection that named a user and ended without one, as on servers that
+  only take keys, counts once. The steps of an ordinary login (`Failed none`, `Failed publickey`) do not count.
+- **What is sent.** Per period: the number of attempts and of addresses, and for the 50 busiest addresses the count with
+  the first and last time. **User names, successful logins and log lines never leave the server.** The user name is
+  chosen by whoever connects, so the address is taken only from the place where sshd writes it.
+- **fail2ban.** If fail2ban runs, the agent says so and whether a jail watches SSH (`fail2ban-client status`, read-only).
+- **Switch.** `[ssh] enabled = false` in `policy.toml` stops the reading whatever the panel says; the panel is told only
+  that it is switched off. `[metrics] enabled = false` stops it as well.
+
 ## Command execution
 
 A command that passes every check (§6.2 steps 1–10) is recorded as `started` in `state.json` (fsync) before anything
@@ -454,6 +473,9 @@ sources = true          # false: no visitor addresses are sent (busiest addresse
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
 
+[ssh]
+enabled = true          # false: failed SSH logins are not read (agents before this feature refuse this section)
+
 [firewall]
 enabled = true          # false: the inet towerhound table is removed and no port access rules are loaded
 
@@ -474,6 +496,8 @@ enabled = true          # false: no attack scoring, whatever the panel says (age
 - `[traffic]` works the same way for site traffic: `enabled = false` stops reading the access logs (the stored
   positions are dropped, so switching it on again starts at the end of the logs), `sources = false` removes every
   visitor address from the summary, `exclude_sites` skips sites, `trusted_proxies` names your own proxies.
+- `[ssh]` `enabled = false` stops reading failed SSH logins; nothing read before that is sent any more, except batches
+  that were already waiting for delivery.
 - File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor` and no health metrics,
   with the error reported in the heartbeat.
 

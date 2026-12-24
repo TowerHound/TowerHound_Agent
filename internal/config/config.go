@@ -77,6 +77,9 @@ func (p Paths) MetricsPlanFile() string { return filepath.Join(p.StateDir, "metr
 // TrafficStateFile stores where each access log was read up to (protocol §16.5).
 func (p Paths) TrafficStateFile() string { return filepath.Join(p.StateDir, "access-logs.json") }
 
+// SSHStateFile stores where the SSH login records were read up to (protocol §19.3).
+func (p Paths) SSHStateFile() string { return filepath.Join(p.StateDir, "ssh-logins.json") }
+
 // IPSPolicyFile is the last ips_policy received from the panel (protocol §18).
 func (p Paths) IPSPolicyFile() string { return filepath.Join(p.StateDir, "ips-policy.json") }
 

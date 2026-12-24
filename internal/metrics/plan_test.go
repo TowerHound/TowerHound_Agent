@@ -348,6 +348,22 @@ func TestSamplerLocalRestriction(t *testing.T) {
 	}
 }
 
+func TestSSHKind(t *testing.T) {
+	v := 30
+	for name, c := range map[string]struct {
+		defaults map[string]*int
+		want     int
+	}{
+		"older API without the kind": {map[string]*int{}, 0},
+		"below the lower bound":      {map[string]*int{KindSSH: &v}, 60},
+		"switched off":               {map[string]*int{KindSSH: nil}, 0},
+	} {
+		if n := (&Plan{Defaults: c.defaults}).Schedule().Interval(KindSSH, ""); n != c.want {
+			t.Errorf("%s: %d", name, n)
+		}
+	}
+}
+
 func TestTrafficKind(t *testing.T) {
 	// An older API that does not know traffic: not sampled.
 	if n := (&Plan{Defaults: map[string]*int{}}).Schedule().Interval(KindTraffic, ""); n != 0 {
