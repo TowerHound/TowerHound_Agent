@@ -44,17 +44,17 @@ func (a *Agent) setMetricsPolicy(m policy.Metrics) {
 	if old != nil && old.Enabled == m.Enabled && old.Services == m.Services && old.Ports == m.Ports &&
 		slices.Equal(old.ExcludeServices, m.ExcludeServices) && old.Traffic == m.Traffic &&
 		old.TrafficSources == m.TrafficSources && slices.Equal(old.ExcludeSites, m.ExcludeSites) &&
-		slices.Equal(old.TrustedProxies, m.TrustedProxies) {
+		slices.Equal(old.TrustedProxies, m.TrustedProxies) && old.SSH == m.SSH {
 		return
 	}
 	switch {
 	case !m.Enabled:
 		a.Log.Info("server health metrics are switched off in policy.toml; nothing is sampled or sent")
 	case old != nil || !m.Services || !m.Ports || len(m.ExcludeServices) > 0 || !m.Traffic || !m.TrafficSources ||
-		len(m.ExcludeSites) > 0 || len(m.TrustedProxies) > 0:
+		len(m.ExcludeSites) > 0 || len(m.TrustedProxies) > 0 || !m.SSH:
 		a.Log.Info("server health metrics local restriction", "services", m.Services, "exclude_services", m.ExcludeServices,
 			"ports", m.Ports, "traffic", m.Traffic, "traffic_sources", m.TrafficSources, "exclude_sites", m.ExcludeSites,
-			"trusted_proxies", m.TrustedProxies)
+			"trusted_proxies", m.TrustedProxies, "ssh", m.SSH)
 	}
 }
 
@@ -63,7 +63,7 @@ func (a *Agent) metricsPolicy() policy.Metrics {
 	if m := a.metricsPol.Load(); m != nil {
 		return *m
 	}
-	return policy.Metrics{Enabled: true, Services: true, Ports: true, Traffic: true, TrafficSources: true}
+	return policy.Metrics{Enabled: true, Services: true, Ports: true, Traffic: true, TrafficSources: true, SSH: true}
 }
 
 // metricsInfo is the heartbeat metrics block.
@@ -145,6 +145,7 @@ func (a *Agent) metricsSampleLoop(ctx context.Context) {
 		if local.Traffic {
 			sampler.Traffic, sampler.TrafficLogs = a.trafficSummary, a.trafficLogs
 		}
+		sampler.SSH = a.sshSection
 		plan := a.schedule()
 		if plan.SHA256 != planSHA {
 			planSHA = plan.SHA256

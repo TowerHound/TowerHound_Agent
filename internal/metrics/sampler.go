@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
+	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
 )
 
 // DiscoverEvery is how often the installed service units are listed again.
@@ -36,6 +37,8 @@ type Sampler struct {
 	// section. TrafficLogs returns the access log inventory.
 	Traffic     func(periodSeconds int64) *accesslog.Traffic
 	TrafficLogs func() []accesslog.LogInfo
+	// SSH returns the failed SSH logins since its previous call (nil = not read yet); nil = no ssh section.
+	SSH func(periodSeconds int64) *sshlog.Section
 	// ProcessBudget bounds the process name lookup of listening sockets; 0 = ProcessScanBudget.
 	ProcessBudget time.Duration
 
@@ -204,6 +207,14 @@ func (s *Sampler) Sample(ctx context.Context, t int64, plan *Schedule) *Sample {
 				out.Traffic = tr
 				has = true
 			}
+		}
+	}
+
+	// ssh: the failed logins since the previous ssh instant; an empty section says that there were none
+	if s.SSH != nil && plan.Due(KindSSH, "", t) {
+		if sec := s.SSH(int64(plan.Interval(KindSSH, ""))); sec != nil {
+			out.SSH = sec
+			has = true
 		}
 	}
 
