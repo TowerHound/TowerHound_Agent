@@ -38,7 +38,8 @@ type App struct {
 	Packages []Package `json:"packages"`
 }
 
-// Limits bound one scan. The zero value of a field means its default.
+// Limits bound one scan; of the totals each root can use at most half of what is left. The zero value of a field means
+// its default.
 type Limits struct {
 	Depth       int           // directory levels below a root
 	DirsPerRoot int           // directories read per root, so one customer cannot use up the scan of the others
@@ -108,7 +109,7 @@ func (s Scanner) Scan(ctx context.Context) Result {
 		return cmp.Or(cmp.Compare(strings.Count(b, "/"), strings.Count(a, "/")), cmp.Compare(a, b))
 	})
 	for _, r := range roots {
-		w.root(ctx, r)
+		w.walkRoot(ctx, r)
 	}
 	if ctx.Err() != nil {
 		w.res.Incomplete = true

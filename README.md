@@ -397,8 +397,8 @@ server and the versions of their packages every few hours, so the panel can show
   `node_modules`, `vendor`, WordPress core and `wp-content` (plugins bundle packages the site owner cannot update), mail,
   and mounts without a local disk (network, FUSE).
 - **Limits.** 20,000 directories and 5 minutes per root, 300,000 directories and 30 minutes in total, 16 MiB per file,
-  10,000 packages per project, 2,000 projects and 300,000 packages in total. The walk rests about half of the time. When
-  a limit is reached or a file cannot be read, the snapshot is marked incomplete.
+  10,000 packages per project, 2,000 projects and 300,000 packages in total. One root gets at most half of what is left
+  of the totals, so that one account cannot keep the others out. The walk rests about half of the time. When a limit is reached or a file cannot be read, the snapshot is marked incomplete.
 - **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `exclude_paths`, `exclude_packages`. They apply within
   minutes. Switching the inventory off is reported in the heartbeat, so that the API deletes what it has stored.
 

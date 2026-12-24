@@ -343,10 +343,26 @@ func TestLimits(t *testing.T) {
 	root = tree(t, map[string]string{"a/composer.lock": lock("a/a@1.0.0", "a/b@1.0.0", "a/c@1.0.0"), "b/composer.lock": lock("b/b@1.0.0")})
 	r = Scanner{Roots: []string{root}, Limits: Limits{AppPackages: 2}}.Scan(context.Background())
 	check(t, root, r, true, "a composer a/a@1.0.0 a/b@1.0.0", "b composer b/b@1.0.0")
-	r = Scanner{Roots: []string{root}, Limits: Limits{Apps: 1}}.Scan(context.Background())
+	r = Scanner{Roots: []string{root}, Limits: Limits{Apps: 2}}.Scan(context.Background())
 	check(t, root, r, true, "a composer a/a@1.0.0 a/b@1.0.0 a/c@1.0.0")
-	r = Scanner{Roots: []string{root}, Limits: Limits{Packages: 2}}.Scan(context.Background())
+	r = Scanner{Roots: []string{root}, Limits: Limits{Packages: 4}}.Scan(context.Background())
 	check(t, root, r, true, "b composer b/b@1.0.0")
+
+	// Thousands of made-up projects in one account leave room for the other accounts.
+	parent := t.TempDir()
+	files = map[string]string{"zed/composer.lock": lock("zed/site@1.0.0")}
+	for i := range 30 {
+		files[fmt.Sprintf("amy/%d/composer.lock", i)] = lock("a/a@1.0.0", "a/b@1.0.0")
+		files[fmt.Sprintf("bob/%d/composer.lock", i)] = lock("a/a@1.0.0", "a/b@1.0.0")
+	}
+	addTree(t, parent, files)
+	accounts := []string{parent + "/amy", parent + "/bob", parent + "/zed"}
+	for _, lim := range []Limits{{Apps: 20}, {Packages: 40}, {Dirs: 24}} {
+		r = Scanner{Roots: accounts, Limits: lim}.Scan(context.Background())
+		if got := show(parent, r); !r.Incomplete || got[len(got)-1] != "zed composer zed/site@1.0.0" {
+			t.Errorf("%+v: %v", lim, got)
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

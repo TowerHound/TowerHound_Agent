@@ -22,9 +22,8 @@ const (
 	maxPathBytes = 1024
 	// maxCoreBytes bounds the framework core file the CodeIgniter version is read from.
 	maxCoreBytes = 256 << 10
-	// pauseEvery is how many directories are read before the walk rests for as long as it worked.
-	pauseEvery = 200
-	maxPause   = 250 * time.Millisecond
+	// workSlice is how long the walk works before it rests for the same time.
+	workSlice = 100 * time.Millisecond
 )
 
 // skipNames are directories never entered: installed packages (their versions are in the project's lock file), WordPress
@@ -44,11 +43,18 @@ type inode struct{ dev, ino uint64 }
 type walker struct {
 	Scanner
 	lim      Limits
+	root     rootLimits
 	roots    map[string]bool
 	seen     map[inode]bool // directories already read; bind mounts and overlapping roots
 	res      Result
 	packages int
 }
+
+// rootLimits are the counts at which the walk of the current root ends. Each root gets at most half of what is left, so
+// that one customer with thousands of made-up projects cannot keep those of the others out of the result.
+type rootLimits struct{ dirs, apps, packages int }
+
+func half(used, limit int) int { return used + (limit-used+1)/2 }
 
 // node is a directory to visit: rel is its real place below the root, shown the path to report.
 type node struct {
@@ -56,7 +62,7 @@ type node struct {
 	depth      int
 }
 
-func (w *walker) root(ctx context.Context, root string) {
+func (w *walker) walkRoot(ctx context.Context, root string) {
 	if ctx.Err() != nil || w.excludedPath(root) {
 		return
 	}
@@ -77,18 +83,26 @@ func (w *walker) root(ctx context.Context, root string) {
 	}
 	defer syscall.Close(base)
 
-	ctx, cancel := context.WithTimeout(ctx, w.lim.RootTime)
+	w.root = rootLimits{
+		dirs: min(half(w.res.Dirs, w.lim.Dirs), w.res.Dirs+w.lim.DirsPerRoot),
+		apps: half(len(w.res.Apps), w.lim.Apps), packages: half(w.packages, w.lim.Packages),
+	}
+	budget := w.lim.RootTime
+	if end, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(end)/2)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	queue := []node{{shown: root}}
 	worked := time.Now()
-	for n := 0; len(queue) > 0; n++ {
-		if ctx.Err() != nil || n >= w.lim.DirsPerRoot || w.res.Dirs >= w.lim.Dirs {
+	for len(queue) > 0 {
+		if d := time.Since(worked); d > workSlice {
+			pause(ctx, d)
+			worked = time.Now()
+		}
+		if ctx.Err() != nil || w.res.Dirs >= w.root.dirs {
 			w.res.Incomplete = true
 			return
-		}
-		if n%pauseEvery == pauseEvery-1 {
-			pause(ctx, min(time.Since(worked), maxPause))
-			worked = time.Now()
 		}
 		next := queue[0]
 		queue = queue[1:]
@@ -223,7 +237,7 @@ func (w *walker) add(shown, typ string, set *packageSet) {
 	if set.full {
 		w.res.Incomplete = true
 	}
-	if len(w.res.Apps) >= w.lim.Apps || w.packages+len(pkgs) > w.lim.Packages {
+	if len(w.res.Apps) >= w.root.apps || w.packages+len(pkgs) > w.root.packages {
 		w.res.Incomplete = true
 		return
 	}
