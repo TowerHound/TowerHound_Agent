@@ -37,13 +37,12 @@ type Files struct {
 const (
 	// maxHashed bounds how much of one file is read for its checksum; its size counts as well.
 	maxHashed = 16 << 20
-	// maxFileDepth bounds the directory levels below a project.
+	// maxFileDepth bounds the directory levels below a project; deeper ones are not looked at.
 	maxFileDepth = 40
-	// maxPending bounds the changed files remembered by name.
-	maxPending = 5_000
-	// Baselines of projects that are gone are kept this long, and at most this much of them.
+	// Baselines of projects that are gone are kept this long, and only while all baselines together stay below
+	// baselineBytes. Those in use cannot reach it: Limits.Files bounds the records in them.
 	baselineAge   = 14 * 24 * time.Hour
-	baselineBytes = 128 << 20
+	baselineBytes = 160 << 20
 )
 
 type digest [16]byte
@@ -77,60 +76,105 @@ func keyOf(rel string) (k fileKey) {
 
 // pendingFile is a file that differed in the last scan.
 type pendingFile struct {
-	Hash     string `json:"hash"`
-	Reported bool   `json:"reported,omitempty"`
+	hash     digest
+	reported bool
 }
 
-// baseline is the reference of one project. On disk: one line of JSON, then the records.
+// baseline is the reference of one project. On disk: one line of JSON, then the records of files and pending. Every file
+// takes the same room, whatever its name: the names are chosen by the owner of the project.
 type baseline struct {
-	V       int                    `json:"v"`
-	Path    string                 `json:"path"`
-	Marker  string                 `json:"marker"`
-	Since   int64                  `json:"since"`
-	Pending map[string]pendingFile `json:"pending,omitempty"`
-	// CoreHeld: the framework core differed in the last scan, but files of it were still young.
-	CoreHeld bool `json:"core_held,omitempty"`
+	V      int    `json:"v"`
+	Path   string `json:"path"`
+	Marker string `json:"marker"`
+	Since  int64  `json:"since"`
+	Files  int    `json:"files"` // number of records
+	// Held: a file was so young in the last scan that a deployment could still have been running. It is only waited for
+	// once, or a file that gets a new name before every scan would never be reported.
+	Held bool `json:"held,omitempty"`
+	// CoreHeld is the same for the framework core; CoreFound: a difference in it was reported.
+	CoreHeld  bool `json:"core_held,omitempty"`
+	CoreFound bool `json:"core_found,omitempty"`
+	// CoreOnly: the files are not watched, only the two above are remembered.
+	CoreOnly bool `json:"core_only,omitempty"`
 
-	files map[fileKey]record
+	files   map[fileKey]record
+	pending map[fileKey]pendingFile
 }
 
 const (
-	baselineVersion = 1
-	recordBytes     = 8 + 16 + 16
+	baselineVersion = 2
+	keyBytes        = len(fileKey{})
+	digestBytes     = len(digest{})
+	recordBytes     = keyBytes + 2*digestBytes
+	pendingBytes    = keyBytes + digestBytes + 1
+	// maxBaseline is more than a project within the limits needs.
+	maxBaseline = 16 << 20
 )
 
+// reported tells whether a changed file was reported and has not been undone.
+func (b *baseline) reported() bool {
+	for _, p := range b.pending {
+		if p.reported {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *baseline) save(file string) error {
+	b.Files = len(b.files)
 	head, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, 0, len(head)+1+len(b.files)*recordBytes)
+	buf := make([]byte, 0, len(head)+1+len(b.files)*recordBytes+len(b.pending)*pendingBytes)
 	buf = append(append(buf, head...), '\n')
 	for k, r := range b.files {
 		buf = append(append(append(buf, k[:]...), r.stat[:]...), r.content[:]...)
+	}
+	for k, p := range b.pending {
+		buf = append(append(buf, k[:]...), p.hash[:]...)
+		if p.reported {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
 	}
 	return fsutil.WriteFileAtomic(file, buf, 0o600)
 }
 
 // loadBaseline returns nil when there is none that can be used.
 func loadBaseline(file, project string) *baseline {
+	if st, err := os.Stat(file); err != nil || st.Size() > maxBaseline {
+		return nil
+	}
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return nil
 	}
 	head, rest, ok := bytes.Cut(raw, []byte{'\n'})
 	b := &baseline{}
-	if !ok || json.Unmarshal(head, b) != nil || b.V != baselineVersion || b.Path != project || len(rest)%recordBytes != 0 {
+	if !ok || json.Unmarshal(head, b) != nil || b.V != baselineVersion || b.Path != project ||
+		b.Files < 0 || b.Files > len(rest)/recordBytes || (len(rest)-b.Files*recordBytes)%pendingBytes != 0 {
 		return nil
 	}
-	b.files = make(map[fileKey]record, len(rest)/recordBytes)
-	for ; len(rest) > 0; rest = rest[recordBytes:] {
+	records, rest := rest[:b.Files*recordBytes], rest[b.Files*recordBytes:]
+	b.files = make(map[fileKey]record, b.Files)
+	for ; len(records) > 0; records = records[recordBytes:] {
 		var k fileKey
 		var r record
-		copy(k[:], rest)
-		copy(r.stat[:], rest[8:])
-		copy(r.content[:], rest[24:])
+		copy(k[:], records)
+		copy(r.stat[:], records[keyBytes:])
+		copy(r.content[:], records[keyBytes+digestBytes:])
 		b.files[k] = r
+	}
+	b.pending = make(map[fileKey]pendingFile, len(rest)/pendingBytes)
+	for ; len(rest) > 0; rest = rest[pendingBytes:] {
+		var k fileKey
+		p := pendingFile{reported: rest[pendingBytes-1] == 1}
+		copy(k[:], rest)
+		copy(p.hash[:], rest[keyBytes:])
+		b.pending[k] = p
 	}
 	return b
 }
@@ -148,13 +192,17 @@ func pruneBaselines(dir string, used map[string]bool, now time.Time) {
 		size int64
 	}
 	var list []unused
+	total := int64(0)
 	for _, e := range entries {
-		if i, err := e.Info(); err == nil && !used[e.Name()] {
+		if i, err := e.Info(); err != nil {
+			continue
+		} else if used[e.Name()] {
+			total += i.Size()
+		} else {
 			list = append(list, unused{e.Name(), i.ModTime(), i.Size()})
 		}
 	}
 	slices.SortFunc(list, func(a, b unused) int { return b.at.Compare(a.at) })
-	total := int64(0)
 	for _, u := range list {
 		if total += u.size; now.Sub(u.at) > baselineAge || total > baselineBytes {
 			_ = os.Remove(filepath.Join(dir, u.name))
@@ -170,85 +218,84 @@ func (a *auditor) checkFiles(ctx context.Context, dirFD int, app *App, maxFiles 
 	old := loadBaseline(file, app.Path)
 	now := time.Now()
 
-	marker, deploys := a.deployMark(dirFD, app)
-	next := &baseline{V: baselineVersion, Path: app.Path, Marker: marker, Since: now.Unix(), files: map[fileKey]record{}}
-	var official map[string]bool
+	marker, deploys := a.deployMark(ctx, dirFD, app)
+	next := &baseline{V: baselineVersion, Path: app.Path, Marker: marker, Since: now.Unix(), files: map[fileKey]record{}, pending: map[fileKey]pendingFile{}}
+	var official map[fileKey]bool
 	if app.Type == TypeCodeIgniter3 {
-		var young bool
-		out.Core, official, young = checkCore(ctx, dirFD, a.lim.Settle)
-		if out.Core != nil && out.Core.Changes.Total > 0 && young && (old == nil || !old.CoreHeld) {
-			out.Core, next.CoreHeld = nil, true // being updated right now, or tampered with: the next scan tells
-			out.Unchecked = append(out.Unchecked, CheckCore)
+		official = a.checkCoreAgain(ctx, dirFD, old, next, out)
+	}
+	// unwatched keeps the reference for the next scan.
+	keep := old
+	unwatched := func(unchecked bool) {
+		if unchecked {
+			out.Unchecked = append(out.Unchecked, CheckFiles)
+		}
+		if keep == nil {
+			keep = &baseline{V: baselineVersion, Path: app.Path, CoreOnly: true}
+		}
+		if keep.CoreHeld != next.CoreHeld || keep.CoreFound != next.CoreFound {
+			keep.CoreHeld, keep.CoreFound = next.CoreHeld, next.CoreFound
+			_ = keep.save(file)
 		}
 	}
-	unwatched := func() {
-		out.Unchecked = append(out.Unchecked, CheckFiles)
-		if next.CoreHeld && old != nil {
-			old.CoreHeld = true
-			_ = old.save(file)
-		}
+	if old != nil && old.CoreOnly {
+		old = nil
 	}
 
 	w := &fileWalk{a: a, ctx: ctx, typ: app.Type, project: app.at.path(), shown: app.Path, skip: official, old: old, next: next,
-		left: a.lim.AppFiles, share: maxFiles - a.files, now: now}
-	err := w.dir(dirFD, "", 0)
-	a.files += len(next.files)
+		left: a.lim.AppFiles, dirsLeft: a.lim.AppFiles, share: maxFiles - a.files, now: now, deploys: deploys, deployed: old != nil && old.Marker != marker}
+	err := w.dir(dirFD, "", 0, false)
+	a.files += a.lim.AppFiles - w.left
 	if errors.Is(err, errTooMany) {
-		return // Files stays nil: a project of this size is not watched
-	}
-	if again, _ := a.deployMark(dirFD, app); err != nil || again != marker {
-		unwatched() // no time left, a file that cannot be read, or a deployment in progress
+		// Files stays nil: a project of this size is not watched. Files that were reported do not go away by adding others.
+		unwatched(old != nil && old.reported())
 		return
 	}
-
-	if old == nil {
-		if next.save(file) == nil {
-			out.Files = &Files{Since: next.Since, Deploys: deploys, Packages: newChanges(nil), Code: newChanges(nil)}
-		} else {
-			out.Unchecked = append(out.Unchecked, CheckFiles)
-		}
+	if again, _ := a.deployMark(ctx, dirFD, app); err != nil || again != marker {
+		unwatched(true) // no time left, a file that cannot be read, or a deployment in progress
 		return
 	}
-
-	deployed := old.Marker != marker
-	if !deployed {
+	if old != nil && !w.deployed {
 		next.Since = old.Since
-	}
-	next.Pending = map[string]pendingFile{}
-	var packages, code []changed
-	for _, c := range w.diff {
-		before, known := old.Pending[c.path]
-		group := &code
-		if isPackageFile(c.path, app.Type) {
-			group = &packages
-		}
-		if deployed {
-			// A deployment does not clear what was reported before and is still there unchanged: a file that somebody
-			// planted does not become legitimate because the site was updated.
-			if !known || !before.Reported || before.Hash != c.hash.String() || group == &code && !deploys {
-				continue
-			}
-		}
-		report := known || c.at.After(now) || now.Sub(c.at) >= a.lim.Settle
-		if report {
-			*group = append(*group, c)
-		}
-		// The reference keeps the content from before.
-		k := keyOf(c.path)
-		if r, ok := old.files[k]; ok {
-			next.files[k] = r
-		} else {
-			delete(next.files, k)
-		}
-		if len(next.Pending) < maxPending {
-			next.Pending[c.path] = pendingFile{Hash: c.hash.String(), Reported: report}
-		}
 	}
 	if next.save(file) != nil {
 		out.Unchecked = append(out.Unchecked, CheckFiles)
 		return
 	}
-	out.Files = &Files{Since: next.Since, Deploys: deploys, Packages: newChanges(packages), Code: newChanges(code)}
+	out.Files = &Files{Since: next.Since, Deploys: deploys, Packages: w.packages.changes(), Code: w.code.changes()}
+}
+
+// checkCoreAgain runs checkCore and decides what of its result is reported. It returns the files that need no other check.
+func (a *auditor) checkCoreAgain(ctx context.Context, dirFD int, old, next *baseline, out *Audit) map[fileKey]bool {
+	core, official, young, complete := a.checkCore(ctx, dirFD)
+	held, found := old != nil && old.CoreHeld, old != nil && old.CoreFound
+	unknown := false
+	switch {
+	case core == nil || !core.Known:
+		// Nothing to compare with. Another version number in the file does not undo a difference that was reported.
+		unknown = found && (core != nil || hasDir(dirFD, "system/core"))
+		next.CoreFound = unknown
+	case core.Changes.Total > 0:
+		unknown = young && !held // being updated right now, or tampered with: the next scan tells
+		next.CoreHeld, next.CoreFound = young, found || !unknown
+	case !complete:
+		unknown = true
+		next.CoreHeld, next.CoreFound = held, found
+	}
+	if unknown {
+		core = nil
+		out.Unchecked = append(out.Unchecked, CheckCore)
+	}
+	out.Core = core
+	return official
+}
+
+func hasDir(dirFD int, rel string) bool {
+	fd, err := openBeneath(dirFD, rel)
+	if err == nil {
+		syscall.Close(fd)
+	}
+	return err == nil
 }
 
 var (
@@ -256,21 +303,25 @@ var (
 	errNoShare = errors.New("the files left for this account are used up")
 )
 
-// fileWalk collects the PHP files of one project.
+// fileWalk collects the PHP files of one project. Its memory is bounded by the number of files, not by their names.
 type fileWalk struct {
-	a       *auditor
-	ctx     context.Context
-	typ     string
-	project string          // real path
-	shown   string          // reported path
-	skip    map[string]bool // files checked against the official release
-	old     *baseline       // nil: none
-	next    *baseline
-	diff    []changed
-	entries int
-	left    int // files this project may have
-	share   int // files left for all projects of the account
-	now     time.Time
+	a        *auditor
+	ctx      context.Context
+	typ      string
+	project  string           // real path
+	shown    string           // reported path
+	skip     map[fileKey]bool // files checked against the official release
+	old      *baseline        // nil: none
+	next     *baseline
+	deploys  bool // see Files.Deploys
+	deployed bool // since the last scan
+	packages tally
+	code     tally
+	entries  int
+	left     int // files this project may have
+	dirsLeft int // directories this project may have
+	share    int // files left for all projects of the account
+	now      time.Time
 }
 
 // phpFile matches what a web server may be set up to run as PHP, and files that PHP code usually includes.
@@ -286,43 +337,65 @@ var runtimeDirs = map[string]bool{
 	"session": true, "sessions": true, "templates_c": true, "generated": true, "compiled": true,
 }
 
-func (w *fileWalk) enters(rel, name string) bool {
+// enters reports whether a directory is looked at. inner: it belongs to another project, which has its own baseline. Only
+// files that were found here before are looked at there: they do not go away because somebody puts a lock file next to them.
+func (w *fileWalk) enters(rel, name string) (enter, inner bool) {
 	switch {
 	case strings.HasPrefix(name, "."):
-		return false
+		return false, false
 	case strings.HasPrefix(rel, "vendor/"):
-		return true
+		return true, false
 	case name == "vendor" && rel == "vendor":
-		return true
+		return true, false
 	case skipNames[name], runtimeDirs[strings.ToLower(name)]:
-		return false
+		return false, false
 	case rel == name && (name == "storage" && w.typ == TypeLaravel || name == "writable" && w.typ == TypeCodeIgniter4):
-		return false
+		return false, false
 	}
 	real := path.Join(w.project, rel)
-	return !w.a.php[real] && !w.a.SkipDirs[real] && !w.a.excludedPath(real) && !w.a.excludedPath(path.Join(w.shown, rel))
+	if w.a.SkipDirs[real] || w.a.excludedPath(real) || w.a.excludedPath(path.Join(w.shown, rel)) {
+		return false, false
+	}
+	inner = w.a.php[real]
+	return !inner || w.old != nil && len(w.old.pending) > 0, inner
 }
 
-func (w *fileWalk) dir(fd int, rel string, depth int) error {
-	if depth > maxFileDepth {
-		return errTooMany
+func (w *fileWalk) dir(fd int, rel string, depth int, inner bool) error {
+	type subdir struct {
+		name  string
+		inner bool
 	}
-	var dirs, files []string
+	var dirs []subdir
+	var files []string
 	limit := 10 * w.a.lim.AppFiles
 	complete := eachEntry(fd, "", limit, func(name string, typ entryType) {
-		switch sub := path.Join(rel, name); typ {
+		switch typ {
 		case entryDir:
-			if w.enters(sub, name) {
-				dirs = append(dirs, name)
+			if depth == maxFileDepth || w.dirsLeft < 0 {
+				return
+			}
+			if enter, in := w.enters(path.Join(rel, name), name); enter {
+				w.dirsLeft--
+				dirs = append(dirs, subdir{name, inner || in})
 			}
 		case entryFile:
-			if phpFile.MatchString(name) && !w.skip[sub] && !composerLists.MatchString(sub) {
+			if len(files) > w.left || !phpFile.MatchString(name) {
+				return
+			}
+			sub := path.Join(rel, name)
+			k := keyOf(sub)
+			if inner {
+				if _, known := w.old.pending[k]; !known {
+					return
+				}
+			}
+			if !w.skip[k] && !composerLists.MatchString(sub) {
 				files = append(files, name)
 			}
 		}
 		w.entries++
 	})
-	if !complete || w.entries > limit {
+	if !complete || w.entries > limit || w.dirsLeft < 0 || len(files) > w.left {
 		return errTooMany
 	}
 	for _, name := range files {
@@ -330,28 +403,28 @@ func (w *fileWalk) dir(fd int, rel string, depth int) error {
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
-		if w.left, w.share = w.left-1, w.share-1; w.left < 0 {
-			return errTooMany
-		} else if w.share < 0 {
+		if w.share <= 0 {
 			return errNoShare
 		}
+		w.left, w.share = w.left-1, w.share-1
 		if err := w.file(fd, path.Join(rel, name), name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	for _, name := range dirs {
+	files = nil
+	for _, d := range dirs {
 		w.a.rest(w.ctx)
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
-		sub, err := openDir(fd, name)
+		sub, err := openDir(fd, d.name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, os.ErrPermission) {
 				continue
 			}
 			return err
 		}
-		err = w.dir(sub, path.Join(rel, name), depth+1)
+		err = w.dir(sub, path.Join(rel, d.name), depth+1, d.inner)
 		syscall.Close(sub)
 		if err != nil {
 			return err
@@ -371,38 +444,63 @@ func (w *fileWalk) file(dirFD int, rel, name string) error {
 	defer f.Close()
 	k := keyOf(rel)
 	r := record{stat: statDigest(st)}
-	var before record
-	known := false
+	var reference record
+	existed := false
 	if w.old != nil {
-		before, known = w.old.files[k]
+		reference, existed = w.old.files[k]
 	}
-	if known && before.stat == r.stat {
-		w.next.files[k] = before
+	if existed && reference.stat == r.stat {
+		w.next.files[k] = reference
 		return nil
 	}
-	if r.content, err = w.content(f, st.Size()); err != nil {
+	if r.content, err = w.a.content(w.ctx, f, st.Size()); err != nil {
 		return err
 	}
-	w.next.files[k] = r
-	if w.old != nil && (!known || before.content != r.content) {
-		w.diff = append(w.diff, changed{path: rel, added: !known, hash: r.content, at: changeTime(st)})
+	if w.old == nil || existed && reference.content == r.content {
+		w.next.files[k] = r
+		return nil
 	}
+
+	// The file is new or different.
+	before, known := w.old.pending[k]
+	group := &w.code
+	if isPackageFile(rel, w.typ) {
+		group = &w.packages
+	}
+	if w.deployed && (!before.reported || before.hash != r.content || group == &w.code && !w.deploys) {
+		// A deployment explains it. It does not clear what was reported before and is still there unchanged: a file that
+		// somebody planted does not become legitimate because the site was updated.
+		w.next.files[k] = r
+		return nil
+	}
+	at := changeTime(st)
+	young := !known && !at.After(w.now) && w.now.Sub(at) < w.a.lim.Settle
+	w.next.Held = w.next.Held || young
+	report := !young || w.old.Held
+	if report {
+		group.add(rel, k, !existed, r.content, at)
+	}
+	// The reference keeps the content from before.
+	if existed {
+		w.next.files[k] = reference
+	}
+	w.next.pending[k] = pendingFile{hash: r.content, reported: report}
 	return nil
 }
 
 // content is the checksum of a file.
-func (w *fileWalk) content(f io.Reader, size int64) (digest, error) {
+func (a *auditor) content(ctx context.Context, f io.Reader, size int64) (digest, error) {
 	h := newDigest()
 	_ = binary.Write(h, binary.LittleEndian, size)
 	f = io.LimitReader(f, maxHashed)
 	for {
 		n, err := io.CopyN(h, f, 1<<20)
-		w.a.rest(w.ctx)
+		a.rest(ctx)
 		if err == io.EOF || err == nil && n == 0 {
 			return sum(h), nil
 		}
 		if err == nil {
-			err = w.ctx.Err()
+			err = ctx.Err()
 		}
 		if err != nil {
 			return digest{}, err
@@ -438,7 +536,7 @@ func isPackageFile(rel, typ string) bool {
 }
 
 // deployMark sums up what a deployment changes, and reports whether there is something that every deployment changes.
-func (a *auditor) deployMark(dirFD int, app *App) (mark string, always bool) {
+func (a *auditor) deployMark(ctx context.Context, dirFD int, app *App) (mark string, always bool) {
 	h := newDigest()
 	add := func(name string, b []byte) {
 		d := digestOf(b)
@@ -446,8 +544,12 @@ func (a *auditor) deployMark(dirFD int, app *App) (mark string, always bool) {
 		h.Write(d[:])
 	}
 	for _, f := range []string{"composer.lock", "vendor/composer/installed.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"} {
-		if b, err := readFile(dirFD, f, DefaultLimits.FileBytes); err == nil {
-			add(f, b)
+		if lock, st, err := openFile(dirFD, f); err == nil {
+			d, err := a.content(ctx, lock, st.Size())
+			lock.Close()
+			if err == nil {
+				add(f, d[:])
+			}
 		}
 	}
 	for _, p := range app.Packages {

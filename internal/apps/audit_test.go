@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -176,6 +179,132 @@ func TestWebAccess(t *testing.T) {
 	expect(plain(away...), map[string]string{"plain": `{}web`})
 	expect(plain(), map[string]string{"plain": `{}web`})
 	expect(run(), map[string]string{"plain": `{}web`, "empty": `{}`})
+}
+
+// TestNotReadableNeedsEveryAnswer: "not readable" is only said when every site that might serve the file has said no.
+func TestNotReadableNeedsEveryAnswer(t *testing.T) {
+	root := tree(t, map[string]string{"app/composer.lock": lock("a/b@1.0.0"), "app/.env": "A=" + secret})
+	start := func(h http.HandlerFunc) []Listen { s := httptest.NewServer(h); t.Cleanup(s.Close); return listenOf(s) }
+	no := start(http.NotFound)
+	yes := start(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "A="+secret) })
+	fails := start(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	web := func(asked func(string, string), sites ...Site) string {
+		a := audits(t, Scanner{Roots: []string{root}, Settings: true, Sites: sites, UserAgent: "test/1", Asked: asked})["app"]
+		b, _ := json.Marshal(a.Web)
+		return string(b) + strings.Join(a.Unchecked, "")
+	}
+	site := func(i int, l ...Listen) Site { return Site{fmt.Sprintf("%02d.test", i), root + "/app", l} }
+	many := func(n int, last Site) []Site {
+		var out []Site
+		for i := range n {
+			out = append(out, site(i, no...))
+		}
+		return append(out, last)
+	}
+	for name, tc := range map[string]struct {
+		sites []Site
+		want  string
+	}{
+		"all say no":                {many(5, site(90, no...)), `{".env":false}`},
+		"the last one hands it out": {many(5, site(90, yes...)), `{".env":true}`},
+		"one does not answer":       {many(1, site(90, fails...)), `{}web`},
+		"one port does not answer":  {[]Site{site(1, no[0], fails[0])}, `{}web`},
+		"the second port does":      {[]Site{site(1, no[0], yes[0])}, `{".env":true}`},
+		"more sites than are asked": {many(maxWebSites, site(90, no...)), `{}web`},
+		"the closest is asked first": {append(func() (out []Site) {
+			for i := range maxWebSites + 1 {
+				out = append(out, Site{fmt.Sprintf("%02d.test", i), root, no})
+			}
+			return out
+		}(), site(90, yes...)), `{".env":true}`},
+	} {
+		if got := web(nil, tc.sites...); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
+	}
+
+	var asked []string
+	web(func(host, uri string) { asked = append(asked, host+uri) }, site(1, no...), Site{"up.test", root, no})
+	if got := strings.Join(asked, " "); got != "01.test/.env up.test/app/.env" {
+		t.Errorf("asked %q", got)
+	}
+}
+
+// TestSlowSiteIsAskedOnce: an answer that never ends must not cost its time again for every project.
+func TestSlowSiteIsAskedOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("A"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	p := newWebProbe("test/1", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, ok := p.get(ctx, "a.test", listenOf(srv)[0], "/.env", 10); ok || p.dead["a.test "+srv.Listener.Addr().String()] {
+		t.Error("the time of the project ended: the site is not to blame")
+	}
+	started := time.Now()
+	for range 3 {
+		if _, ok := p.get(context.Background(), "a.test", listenOf(srv)[0], "/.env", 10); ok {
+			t.Error("this is no answer")
+		}
+	}
+	if d := time.Since(started); d > 2*webTimeout {
+		t.Errorf("took %v", d)
+	}
+}
+
+// TestSiteRootLinks: a link of a customer leads only to what is theirs.
+func TestSiteRootLinks(t *testing.T) {
+	root := tree(t, map[string]string{"home/amy/x": "", "home/amy/app/public/x": "", "home/bob/x": "",
+		"home/amy/own": "-> app/public", "home/amy/all": "-> ..", "home/amy/bob": "-> ../bob", "home/amy/chain": "-> own", "home/amy/via": "-> all/bob",
+		"home/amy/byroot": "-> ../bob", "etc/site": "-> ../home/bob", "home/amy/loop": "-> loop", "home/bob/site": "-> ../amy/own"})
+	owner := map[string]uint32{"amy": 1001, "bob": 1002}
+	old := fileOwner
+	defer func() { fileOwner = old }()
+	fileOwner = func(p string, _ *syscall.Stat_t) uint32 {
+		rel, ok := strings.CutPrefix(p, root+"/home/")
+		if !ok || strings.HasSuffix(p, "/byroot") {
+			return 0
+		}
+		user, _, _ := strings.Cut(rel, "/")
+		return owner[user]
+	}
+	for in, want := range map[string]string{
+		"home/amy/app": "home/amy/app true", "home/amy/own": "home/amy/app/public true", "home/amy/chain": "home/amy/app/public true",
+		"home/amy/all": "home false", "home/amy/bob": "home/bob false", "home/amy/via": "home/bob false", "home/amy/byroot": "home/bob false",
+		"home/bob/site": "home/amy/app/public false", "etc/site": "home/bob true", "home/amy/loop": " false error", "home/amy/none": " false error",
+	} {
+		real, sure, err := siteRoot(root + "/" + in)
+		got := fmt.Sprint(strings.TrimPrefix(real, root+"/"), " ", sure)
+		if err != nil {
+			got += " error"
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
+	}
+
+	// Such a site neither answers for a project nor hides that nobody could be asked.
+	addTree(t, root, map[string]string{"home/bob/composer.lock": lock("a/b@1.0.0"), "home/bob/.env": "A=1"})
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Host)
+		if r.Host == "bob.test" {
+			fmt.Fprint(w, "A=1")
+		}
+	}))
+	defer srv.Close()
+	amy, bob := Site{"amy.test", root + "/home/amy/all", listenOf(srv)}, Site{"bob.test", root + "/etc/site", listenOf(srv)}
+	for want, sites := range map[string][]Site{`{".env":true} [] [bob.test]`: {amy, bob}, `{} [web] []`: {amy}} {
+		asked = nil
+		a := audits(t, Scanner{Roots: []string{root + "/home"}, Settings: true, Sites: sites})["bob"]
+		b, _ := json.Marshal(a.Web)
+		if got := fmt.Sprint(string(b), " ", a.Unchecked, " ", asked); got != want {
+			t.Errorf("%s, want %s", got, want)
+		}
+	}
 }
 
 // watch is a project whose files are scanned again and again.
@@ -402,26 +531,213 @@ func TestCodeIgniter3Core(t *testing.T) {
 	if a = get("ci"); a.Core == nil || a.Core.Changes.Total != 1 {
 		t.Errorf("%+v", a)
 	}
+
+	// Nothing but the official files undoes a difference that was reported.
+	kept := func(what string) {
+		t.Helper()
+		for range 2 {
+			if a := get("ci"); a.Core != nil || !slices.Contains(a.Unchecked, CheckCore) {
+				t.Errorf("%s: %+v", what, a)
+			}
+		}
+	}
+	w.write(map[string]string{"ci/system/core/CodeIgniter.php": "<?php const CI_VERSION = '3.9.8';"})
+	kept("a release that does not exist")
+	w.write(map[string]string{"ci/system/core/CodeIgniter.php": core})
+	dirs := map[string]string{}
+	for i := range maxCoreEntries {
+		dirs[fmt.Sprintf("ci/system/a%d/x", i)] = ""
+	}
+	w.write(dirs)
+	os.Remove(filepath.Join(w.root, "ci/system/libraries/x.php"))
+	kept("more directories than are looked at")
+	for i := range maxCoreEntries {
+		os.RemoveAll(filepath.Join(w.root, fmt.Sprintf("ci/system/a%d", i)))
+	}
+	w.write(map[string]string{"ci/system/core/Loader.php": "a\nb\n"})
+	if a = get("ci"); a.Core == nil || a.Core.Changes.Total != 0 {
+		t.Errorf("%+v", a)
+	}
+
+	// Also when the project has too many files to be watched.
+	w.limits.AppFiles = 1
+	w.write(map[string]string{"new/system/core/CodeIgniter.php": core, "new/a.php": "", "new/b.php": "", "new/c.php": "", "new/system/core/Loader.php": "evil"})
+	if a = get("new"); a.Core != nil || a.Files != nil {
+		t.Errorf("%+v", a)
+	}
+	w.write(map[string]string{"new/system/core/Loader.php": "evil 2"})
+	if a = get("new"); a.Core == nil || a.Core.Changes.Total != 1 || a.Files != nil {
+		t.Errorf("%+v", a)
+	}
 }
 
 func TestChangesAreBounded(t *testing.T) {
-	var list []changed
-	for i := range 100 {
-		list = append(list, changed{path: fmt.Sprintf("%s\n\x1b[31m\xff%03d.php", strings.Repeat("é", 400), i), at: time.Unix(int64(i), 0)})
+	sum := func(n int) Changes {
+		var all tally
+		for _, i := range rand.Perm(n) {
+			name := fmt.Sprintf("%s\n\x1b[31m\xff%03d.php", strings.Repeat("é", 400), i)
+			all.add(name, keyOf(name), i%2 == 0, digest{}, time.Unix(int64(i), 0))
+		}
+		return all.changes()
 	}
-	c := newChanges(list)
-	if c.Total != 100 || len(c.List) != maxListed {
+	c := sum(100)
+	if c.Total != 100 || len(c.List) != maxListed || c.Digest != sum(100).Digest {
 		t.Fatalf("%d of %d", len(c.List), c.Total)
 	}
-	if p := c.List[0].Path; len(p) > maxShownPath || strings.ContainsAny(p, "\n\x1b\xff") {
-		t.Errorf("%q", p)
+	for i, f := range c.List {
+		if len(f.Path) > maxShownPath || strings.ContainsAny(f.Path, "\n\x1b\xff") || f.Added != (i%2 == 1) {
+			t.Errorf("%d: %+v", i, f)
+		}
 	}
 	if p := shownPath("a\n\x1b\xffb"); p != "a???b" {
 		t.Errorf("%q", p)
 	}
-	list = list[:99]
-	if newChanges(list).Digest == c.Digest {
+	if sum(99).Digest == c.Digest {
 		t.Error("the digest does not depend on every file")
+	}
+	var names tally
+	for _, n := range []string{"c", "a", "b"} { // written in the same moment
+		names.add(n, keyOf(n), false, digest{}, time.Unix(1, 0))
+	}
+	if got := fmt.Sprint(names.changes().List); got != "[{a false} {b false} {c false}]" {
+		t.Error(got)
+	}
+}
+
+// TestLongNamesTakeNoRoom: the owner of a project chooses the names, so neither the stored reference nor the memory may
+// depend on their length.
+func TestLongNamesTakeNoRoom(t *testing.T) {
+	w := newWatch(t, map[string]string{"app/composer.lock": lock("a/b@1.0.0"), "app/a.php": "1"})
+	w.expect("reference", "app", " |? ")
+	// Directories of 38 levels with 255 characters each; the path is too long for one call.
+	fd, err := syscall.Open(filepath.Join(w.root, "app"), openFlags|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("d", 255)
+	for range 38 {
+		if err := syscall.Mkdirat(fd, name, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		next, err := syscall.Openat(fd, name, openFlags|syscall.O_DIRECTORY, 0)
+		syscall.Close(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd = next
+	}
+	const n = 1500
+	for i := range n {
+		f, err := syscall.Openat(fd, fmt.Sprintf("%0251d.php", i), syscall.O_CREAT|syscall.O_WRONLY|syscall.O_CLOEXEC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syscall.Close(f)
+	}
+	syscall.Close(fd)
+
+	var peak uint64
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			var m runtime.MemStats
+			if runtime.ReadMemStats(&m); m.HeapAlloc > peak {
+				peak = m.HeapAlloc
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	for range 2 {
+		a := audits(t, Scanner{Roots: []string{w.root}, StateDir: w.state, Limits: w.limits})["app"]
+		if a == nil || a.Files == nil || a.Files.Code.Total != n || len(a.Files.Code.List) != maxListed {
+			t.Fatalf("%+v", a)
+		}
+	}
+	close(stop)
+	<-done
+	size := int64(0)
+	entries, _ := os.ReadDir(w.state)
+	for _, e := range entries {
+		i, _ := e.Info()
+		size += i.Size()
+	}
+	t.Logf("heap %d MB, reference %d KB", peak>>20, size>>10)
+	if size > n*int64(pendingBytes)+1024 || peak > 32<<20 {
+		t.Errorf("heap %d bytes, reference %d bytes", peak, size)
+	}
+}
+
+// TestReportedFilesStay: what was reported goes away when the file does, not when somebody changes what is around it.
+func TestReportedFilesStay(t *testing.T) {
+	const evil = " | +web/shell.php"
+	start := func(t *testing.T) *watch {
+		w := newWatch(t, map[string]string{"app/composer.lock": lock("a/b@1.0.0"), "app/.git/HEAD": strings.Repeat("a", 40), "app/x.php": "1", "app/web/y.php": "1"})
+		w.expect("reference", "app", " | ")
+		w.write(map[string]string{"app/web/shell.php": "evil"})
+		w.expect("found", "app", evil)
+		return w
+	}
+	t.Run("a directory that is too deep", func(t *testing.T) {
+		w := start(t)
+		w.write(map[string]string{"app/" + strings.Repeat("d/", maxFileDepth+5) + "a.php": "1"})
+		w.expect("it is left out", "app", evil)
+	})
+	t.Run("a lock file next to it", func(t *testing.T) {
+		w := start(t)
+		w.write(map[string]string{"app/web/composer.lock": lock("a/b@1.0.0"), "app/web/z.php": "1"})
+		w.expect("the outer project keeps it", "app", evil)
+		w.expect("again", "app", evil)
+		os.Remove(filepath.Join(w.root, "app/web/shell.php"))
+		w.expect("removed", "app", " | ")
+	})
+	t.Run("too many files", func(t *testing.T) {
+		w := start(t)
+		w.limits.AppFiles = 5
+		w.write(map[string]string{"app/1.php": "", "app/2.php": "", "app/3.php": "", "app/4.php": ""})
+		w.expect("the earlier result stands", "app", "not watched files")
+		w.limits.AppFiles = 0
+		if got := w.scan("app"); !strings.Contains(got, "+web/shell.php") {
+			t.Error(got)
+		}
+	})
+	t.Run("a name that is not valid text", func(t *testing.T) {
+		w := start(t)
+		w.write(map[string]string{"app/a\xff.php": "evil"})
+		w.expect("found", "app", " | +a?.php +web/shell.php")
+		w.write(map[string]string{"app/.git/HEAD": strings.Repeat("b", 40)})
+		w.expect("deployment", "app", " | +a?.php +web/shell.php")
+	})
+	t.Run("a new name before every scan", func(t *testing.T) {
+		w := newWatch(t, map[string]string{"app/composer.lock": lock("a/b@1.0.0"), "app/.git/HEAD": strings.Repeat("a", 40), "app/x.php": "1"})
+		w.limits.Settle = time.Hour
+		w.expect("reference", "app", " | ")
+		w.write(map[string]string{"app/1.php": "evil"})
+		w.expect("held back once", "app", " | ")
+		os.Rename(filepath.Join(w.root, "app/1.php"), filepath.Join(w.root, "app/2.php"))
+		w.expect("not again", "app", " | +2.php")
+		os.Rename(filepath.Join(w.root, "app/2.php"), filepath.Join(w.root, "app/3.php"))
+		w.expect("nor later", "app", " | +3.php")
+	})
+}
+
+// TestBaselineRoom: references in use count for the room that is left for the others.
+func TestBaselineRoom(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	for name, age := range map[string]time.Duration{"used": 0, "new": time.Hour, "old": 2 * time.Hour} {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, nil, 0o600)
+		os.Truncate(p, baselineBytes*2/5)
+		os.Chtimes(p, now.Add(-age), now.Add(-age))
+	}
+	pruneBaselines(dir, map[string]bool{"used": true}, now)
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 || entries[0].Name() != "new" || entries[1].Name() != "used" {
+		t.Errorf("%v", entries)
 	}
 }
 

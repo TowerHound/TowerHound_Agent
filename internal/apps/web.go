@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -34,9 +35,12 @@ const (
 	webTimeout = 5 * time.Second
 	// webCompare is how much of a file is compared with the answer.
 	webCompare = 4096
-	// maxWebSites and maxWebListen bound the host names tried per project and the addresses per name.
-	maxWebSites  = 3
-	maxWebListen = 4
+	// webProjectTime bounds the time for one project: a site can be slow on purpose.
+	webProjectTime = 30 * time.Second
+	// maxWebSites and maxWebListen bound the host names tried per project and the addresses per name. When there are
+	// more, "not readable" is not certain and is not reported.
+	maxWebSites  = 20
+	maxWebListen = 8
 )
 
 // private are the directories of a framework that must not be readable from the web.
@@ -44,7 +48,8 @@ var private = map[string]string{TypeLaravel: "storage", TypeCodeIgniter4: "writa
 
 // checkWeb asks this machine's own web server for .env and for a file of the framework's private directory, and compares
 // the answer with the file on disk. Only an equal answer counts: many sites answer 200 to every address. The answer is
-// compared and thrown away. It returns false when a file could not be asked for although a site might serve it.
+// compared and thrown away. A file counts as not readable only when every site that might serve it has said so; it
+// returns false when that is not known.
 func (a *auditor) checkWeb(ctx context.Context, dirFD int, app *App, out map[string]bool) bool {
 	type target struct {
 		name, file string
@@ -76,47 +81,130 @@ func (a *auditor) checkWeb(ctx context.Context, dirFD int, app *App, out map[str
 		return true
 	}
 
-	project, known, sites := app.at.path(), false, []Site{}
+	project, known, all := app.at.path(), false, true
+	var sites []Site
 	var prefixes []string
 	for _, s := range a.sites {
 		if rel, ok := below(project, s.Root); ok {
 			known = true
-			if len(sites) < maxWebSites {
-				sites, prefixes = append(sites, s), append(prefixes, rel)
+			if len(sites) == maxWebSites {
+				all = false
+				break
 			}
+			sites, prefixes = append(sites, s), append(prefixes, rel)
 		} else if _, ok := below(s.Root, project); ok {
 			known = true // only a directory of the project is served, such as public/
 		}
 	}
 	if !known {
-		return len(a.sites) > 0 // no site serves the project; without any site the configuration could not be read
-	}
-	complete := true
-	for _, t := range targets {
-		served, answered := false, len(sites) == 0
-		for i, s := range sites {
-			u := (&url.URL{Path: "/" + path.Join(prefixes[i], t.file)}).EscapedPath()
-			for _, l := range s.Listen[:min(len(s.Listen), maxWebListen)] {
-				got, ok := a.web.get(ctx, s.Name, l, u, len(t.want))
-				a.worked = time.Now() // waiting for an answer is no work
-				answered = answered || ok
-				served = ok && bytes.Equal(got, t.want)
-				clear(got)
-				if served {
-					break
-				}
-			}
-			if served {
-				break
+		for _, root := range a.doubt {
+			_, above := below(project, root)
+			_, inside := below(root, project)
+			if above || inside {
+				return false
 			}
 		}
-		if answered {
+		return len(a.sites) > 0 // no site serves the project; without any site the configuration could not be read
+	}
+	ctx, cancel := context.WithTimeout(ctx, webProjectTime)
+	defer cancel()
+	complete := true
+	for _, t := range targets {
+		served, sure := false, all
+		for i := 0; i < len(sites) && !served; i++ {
+			var answered bool
+			served, answered = a.askSite(ctx, sites[i], "/"+path.Join(prefixes[i], t.file), t.want)
+			sure = sure && answered
+		}
+		if served || sure {
 			out[t.name] = served
 		} else {
 			complete = false
 		}
 	}
 	return complete
+}
+
+// askSite reports whether a site hands out a file, and whether it answered on each of its ports. An address of another
+// machine is not asked; where the site has a second one on the same port, that one is enough.
+func (a *auditor) askSite(ctx context.Context, s Site, file string, want []byte) (served, answered bool) {
+	uri := (&url.URL{Path: file}).EscapedPath()
+	ports := map[uint16]bool{}
+	for _, l := range s.Listen[:min(len(s.Listen), maxWebListen)] {
+		got, ok := a.web.get(ctx, s.Name, l, uri, len(want))
+		a.worked = time.Now() // waiting for an answer is no work
+		served = ok && bytes.Equal(got, want)
+		clear(got)
+		if served {
+			return true, true
+		}
+		ports[l.Addr.Port()] = ports[l.Addr.Port()] || ok
+	}
+	answered = len(ports) > 0 && len(s.Listen) <= maxWebListen
+	for _, ok := range ports {
+		answered = answered && ok
+	}
+	return false, answered
+}
+
+// fileOwner is the user ID a path belongs to; a test can replace it.
+var fileOwner = func(_ string, st *syscall.Stat_t) uint32 { return st.Uid }
+
+// siteRoot resolves the links in a document root. sure is false when a customer's link leads to something that is not
+// theirs: an account could otherwise point its site at the directories of others and answer for them. A link belongs to
+// its owner, or to the owner of the directory it is in when root made it, because that one can move it.
+func siteRoot(root string) (real string, sure bool, err error) {
+	links := 0
+	var resolve func(at, rest string) (string, bool, error)
+	resolve = func(at, rest string) (string, bool, error) {
+		sure := true
+		if path.IsAbs(rest) {
+			at = "/"
+		}
+		for name := range strings.SplitSeq(rest, "/") {
+			switch name {
+			case "", ".":
+				continue
+			case "..":
+				at = path.Dir(at) // at has no links
+				continue
+			}
+			var st, dir, end syscall.Stat_t
+			next := path.Join(at, name)
+			if err := syscall.Lstat(next, &st); err != nil {
+				return "", false, err
+			}
+			if st.Mode&syscall.S_IFMT != syscall.S_IFLNK {
+				at = next
+				continue
+			}
+			if links++; links > 40 {
+				return "", false, syscall.ELOOP
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", false, err
+			}
+			if err := syscall.Lstat(at, &dir); err != nil {
+				return "", false, err
+			}
+			to, ok, err := resolve(at, target)
+			if err != nil {
+				return "", false, err
+			}
+			if err := syscall.Lstat(to, &end); err != nil {
+				return "", false, err
+			}
+			owner := fileOwner(next, &st)
+			if owner == 0 {
+				owner = fileOwner(at, &dir)
+			}
+			sure = sure && ok && (owner == 0 || owner == fileOwner(to, &end))
+			at = to
+		}
+		return at, sure, nil
+	}
+	return resolve("/", root)
 }
 
 // below returns the path of p below dir.
@@ -168,18 +256,24 @@ func readStart(dirFD int, rel string) []byte {
 type webProbe struct {
 	agent string
 	own   map[netip.Addr]bool
-	dead  map[string]bool // sites that did not answer in this scan
+	asked func(host, uri string) // may be nil
+	dead  map[string]bool        // sites that did not answer in this scan
 }
 
-func newWebProbe(userAgent string) *webProbe {
-	w := &webProbe{agent: userAgent, own: map[netip.Addr]bool{}, dead: map[string]bool{}}
+func newWebProbe(userAgent string, asked func(host, uri string)) *webProbe {
+	return &webProbe{agent: userAgent, own: OwnAddrs(), asked: asked, dead: map[string]bool{}}
+}
+
+// OwnAddrs are the addresses of this machine's interfaces.
+func OwnAddrs() map[netip.Addr]bool {
+	own := map[netip.Addr]bool{}
 	addrs, _ := net.InterfaceAddrs()
 	for _, a := range addrs {
 		if p, err := netip.ParsePrefix(a.String()); err == nil {
-			w.own[p.Addr().Unmap()] = true
+			own[p.Addr().Unmap()] = true
 		}
 	}
-	return w
+	return own
 }
 
 // get returns the first n bytes of the answer to GET uri; nil when the answer is not a file. It returns false when the
@@ -200,8 +294,14 @@ func (w *webProbe) get(ctx context.Context, host string, l Listen, uri string, n
 	if w.dead[id] || ctx.Err() != nil {
 		return nil, false
 	}
+	project := ctx
 	ctx, cancel := context.WithTimeout(ctx, webTimeout)
 	defer cancel()
+	// A site that does not answer in time is not asked again, unless it was the time of the project that ended.
+	failed := func() ([]byte, bool) {
+		w.dead[id] = project.Err() == nil
+		return nil, false
+	}
 	scheme := "http"
 	if l.TLS {
 		scheme = "https"
@@ -223,19 +323,24 @@ func (w *webProbe) get(ctx context.Context, host string, l Listen, uri string, n
 		MaxResponseHeaderBytes: 64 << 10,
 	}
 	defer tr.CloseIdleConnections()
+	if w.asked != nil {
+		w.asked(host, uri)
+	}
 	res, err := tr.RoundTrip(req) // follows no redirect
 	if err != nil {
-		w.dead[id] = true
-		return nil, false
+		return failed()
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return nil, res.StatusCode < 500
 	}
 	b := make([]byte, n)
-	if got, err := io.ReadFull(res.Body, b); err != nil {
+	if _, err := io.ReadFull(res.Body, b); err != nil {
 		clear(b)
-		return nil, got == 0 || err == io.ErrUnexpectedEOF
+		if err != io.EOF && err != io.ErrUnexpectedEOF { // the file is longer than the answer
+			return failed()
+		}
+		return nil, true
 	}
 	return b, true
 }

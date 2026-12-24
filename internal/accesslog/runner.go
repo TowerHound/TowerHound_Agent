@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path"
 	"sort"
@@ -33,7 +34,8 @@ type Runner struct {
 
 	mu       sync.Mutex
 	agg      *Aggregator
-	ownAgent string // User-Agent of requests that are not counted
+	ownAgent string // see IgnoreAgent
+	ownMade  func(domain string, e *Entry, visitor netip.Addr) bool
 	exclude  []string
 	logs     map[string]*logState
 	discAt   time.Time
@@ -75,11 +77,13 @@ func (r *Runner) OnRequest(fn func(*Request)) {
 	r.agg.OnRequest = fn
 }
 
-// IgnoreAgent leaves out the requests with exactly this User-Agent ("" = none): the agent's own checks of the sites.
-func (r *Runner) IgnoreAgent(userAgent string) {
+// IgnoreAgent leaves out the agent's own checks of the sites: the requests with exactly this User-Agent ("" = none) that
+// made confirms. The name alone proves nothing, everybody who can read a site's log can use it. visitor is invalid when
+// it is not known.
+func (r *Runner) IgnoreAgent(userAgent string, made func(domain string, e *Entry, visitor netip.Addr) bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.ownAgent = userAgent
+	r.ownAgent, r.ownMade = userAgent, made
 }
 
 func (r *Runner) excluded(domain string) bool {
@@ -286,15 +290,15 @@ func (r *Runner) parsed(l *logState, line []byte, e *Entry) {
 		l.malformed++
 		return
 	}
-	if r.ownAgent != "" && e.UserAgent == r.ownAgent {
-		return
-	}
 	domain := l.src.Domain
 	if domain == "" {
 		domain = NormalizeDomain(e.Host)
 		if r.excluded(domain) {
 			return
 		}
+	}
+	if r.ownAgent != "" && e.UserAgent == r.ownAgent && r.ownMade(domain, e, r.agg.Proxies.Resolve(e).Addr) {
+		return
 	}
 	r.agg.Add(domain, e)
 }

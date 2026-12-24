@@ -57,7 +57,9 @@ func (a *Agent) trafficTick(ctx context.Context) {
 	r := a.traffic
 	a.trafficMu.Unlock()
 	r.Configure(pol.ExcludeSites, pol.TrustedProxies)
-	r.IgnoreAgent(a.webCheckAgent())
+	if c := a.webCheck.Load(); c != nil {
+		r.IgnoreAgent(c.agent, c.made)
+	}
 	if a.ipsRunning != "" {
 		r.OnRequest(a.ips.Observe)
 	} else {

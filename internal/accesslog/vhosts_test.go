@@ -3,6 +3,7 @@ package accesslog
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,13 +96,23 @@ stream { server { listen 443; } }
 // TestOwnRequestsAreNotCounted: the requests of the agent's own checks are left out, those that only look alike count.
 func TestOwnRequestsAreNotCounted(t *testing.T) {
 	r := NewRunner(&Discoverer{Root: t.TempDir()}, "", nil)
-	r.IgnoreAgent("towerhound-agent/1 check/ABC")
+	r.Configure(nil, []string{"127.0.0.1"})
+	var asked []string
+	r.IgnoreAgent("towerhound-agent/1 check/ABC", func(domain string, e *Entry, visitor netip.Addr) bool {
+		asked = append(asked, domain+e.Target+" "+visitor.String())
+		return visitor.IsLoopback()
+	})
 	l := &logState{src: LogSource{Domain: "a.example"}, parser: NewParser(NginxDefault())}
 	var e Entry
-	for _, ua := range []string{"towerhound-agent/1 check/ABC", "towerhound-agent/1 check/ABD", "towerhound-agent/1", "-"} {
-		r.parsed(l, []byte(`127.0.0.1 - - [24/Dec/2026:10:00:00 +0000] "GET /.env HTTP/1.1" 200 10 "-" "`+ua+`"`), &e)
+	for _, line := range []string{"::1 check/ABC", "192.0.2.7 check/ABC", "127.0.0.1 check/ABC", "::1 check/ABD", "::1 check/ABC x", "::1 -"} {
+		ip, ua, _ := strings.Cut(line, " ")
+		r.parsed(l, []byte(ip+` - - [24/Dec/2026:10:00:00 +0000] "GET /.env HTTP/1.1" 200 10 "-" "towerhound-agent/1 `+ua+`"`), &e)
 	}
-	if got := r.Flush(300); got == nil || len(got.Sites) != 1 || got.Sites[0].Requests != 3 || l.malformed != 0 {
+	if got := r.Flush(300); got == nil || len(got.Sites) != 1 || got.Sites[0].Requests != 5 || l.malformed != 0 {
 		t.Errorf("%+v", got)
+	}
+	// The address behind a trusted proxy that did not log it is not known.
+	if got := strings.Join(asked, ", "); got != "a.example/.env ::1, a.example/.env 192.0.2.7, a.example/.env invalid IP" {
+		t.Error(got)
 	}
 }

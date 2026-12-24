@@ -33,7 +33,7 @@ func TestInstallService(t *testing.T) {
 	if !bytes.Equal(b, towerhoundagent.SystemdUnit) {
 		t.Fatal("unit differs from the embedded copy")
 	}
-	for _, want := range []string{"ExecStart=/usr/local/bin/towerhound-agent run", "RestartPreventExitStatus=78", "Restart=always",
+	for _, want := range []string{"ExecStart=/usr/local/bin/towerhound-agent run", "RestartPreventExitStatus=78", "Restart=always", "MemoryMax=1G",
 		"ReadWritePaths=/var/lib/towerhound /etc/towerhound /usr/local/bin"} {
 		if !strings.Contains(string(b), want+"\n") {
 			t.Errorf("unit lacks %q", want)

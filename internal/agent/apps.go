@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"net/http"
+	"net/netip"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
@@ -109,10 +113,11 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 	s := apps.Scanner{Roots: roots, ExcludePaths: pol.ExcludePaths, ExcludePackages: pol.ExcludePackages, SkipDirs: a.MetricsHost.ForeignMounts(),
 		Turn: rand.IntN(1 << 20), Settings: pol.Settings}
 	if pol.Settings {
-		check := &webCheck{agent: version.UserAgent() + " check/" + ulid.New(time.Now())}
-		s.UserAgent, s.Sites = check.agent, a.webSites(ctx)
+		s.Sites = a.webSites(ctx)
+		check := newWebCheck(s.Sites)
+		s.UserAgent, s.Asked = check.agent, check.asked
 		a.webCheck.Store(check)
-		defer func() { a.webCheck.Store(&webCheck{agent: check.agent, until: time.Now().Add(webCheckGrace)}) }()
+		defer check.end()
 	}
 	if pol.Files {
 		if err := os.MkdirAll(a.Paths.AppsStateDir(), 0o700); err != nil {
@@ -134,21 +139,67 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 	}
 }
 
-// webCheck names the requests the project checks send to this server's own sites, so that the traffic summary and the
-// attack detection leave them out. The name is new for every scan: it is in the access logs, where customers can read it.
+// webCheck are the requests the project checks of one scan sent to this server's own sites, so that the traffic summary
+// and the attack detection leave them out. The User-Agent is new for every scan, but it is in the access logs, where
+// customers can read it: only a request that was really made, from this machine, is left out.
 type webCheck struct {
 	agent string
-	until time.Time // zero while the scan runs
+	own   map[netip.Addr]bool
+	root  map[string]string // document root by host name: a log may carry another name of the same site
+
+	mu    sync.Mutex
+	left  map[[2]string]int // log lines still expected, by document root and request target
+	until time.Time         // zero while the scan runs
 }
 
-// webCheckGrace is how long after a scan its requests may still come out of the access logs.
-const webCheckGrace = 5 * time.Minute
+const (
+	// webCheckGrace is how long after a scan its requests may still come out of the access logs.
+	webCheckGrace = 5 * time.Minute
+	// webCheckLines are the log lines of one request: nginx and the Apache behind it both write one.
+	webCheckLines = 2
+)
 
-func (a *Agent) webCheckAgent() string {
-	if c := a.webCheck.Load(); c != nil && (c.until.IsZero() || time.Now().Before(c.until)) {
-		return c.agent
+func newWebCheck(sites []apps.Site) *webCheck {
+	c := &webCheck{agent: version.UserAgent() + " check/" + ulid.New(time.Now()), own: apps.OwnAddrs(), root: map[string]string{}, left: map[[2]string]int{}}
+	for _, s := range sites {
+		if c.root[s.Name] == "" {
+			c.root[s.Name] = s.Root
+		}
 	}
-	return ""
+	return c
+}
+
+// asked notes a request that is about to be sent. The entry without a document root is for logs whose site is not in the
+// web server configuration by that name.
+func (c *webCheck) asked(host, uri string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.left[[2]string{c.root[host], uri}] += webCheckLines
+	c.left[[2]string{"", uri}] += webCheckLines
+}
+
+// made reports whether a log line belongs to one of the requests.
+func (c *webCheck) made(domain string, e *accesslog.Entry, visitor netip.Addr) bool {
+	peer, err := netip.ParseAddr(e.Peer)
+	if err != nil || !c.here(peer.Unmap()) || !c.here(visitor) || e.Method != http.MethodGet {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := [2]string{c.root[domain], e.Target}
+	if c.left[k] == 0 || !c.until.IsZero() && time.Now().After(c.until) {
+		return false
+	}
+	c.left[k]--
+	return true
+}
+
+func (c *webCheck) here(a netip.Addr) bool { return a.IsLoopback() || c.own[a] }
+
+func (c *webCheck) end() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.until = time.Now().Add(webCheckGrace)
 }
 
 // webSites lists the sites of the web server on this machine.

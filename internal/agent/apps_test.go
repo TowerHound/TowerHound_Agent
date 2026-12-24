@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -297,5 +298,48 @@ func TestSplitApps(t *testing.T) {
 	}
 	if p := splitApps(nil); len(p) != 1 || p[0] == nil || len(p[0]) != 0 {
 		t.Fatalf("an empty snapshot must be one empty part: %v", p)
+	}
+}
+
+// TestWebCheckRequests: a log line is the agent's own only when it comes from this machine and belongs to a request that
+// was made; customers can read the User-Agent in their logs.
+func TestWebCheckRequests(t *testing.T) {
+	c := newWebCheck([]apps.Site{{Name: "a.example", Root: "/srv/a"}, {Name: "www.a.example", Root: "/srv/a"}, {Name: "b.example", Root: "/srv/b"}})
+	c.own = map[netip.Addr]bool{netip.MustParseAddr("192.0.2.1"): true}
+	c.asked("www.a.example", "/.env")
+	made := func(domain, target, peer, visitor string) bool {
+		return c.made(domain, &accesslog.Entry{Method: "GET", Target: target, Peer: peer}, netip.MustParseAddr(visitor))
+	}
+	for _, l := range [][4]string{
+		{"a.example", "/.env", "203.0.113.5", "203.0.113.5"},
+		{"a.example", "/.env", "127.0.0.1", "203.0.113.5"}, // through a proxy on this machine
+		{"a.example", "/.env", "203.0.113.5", "127.0.0.1"},
+		{"a.example", "/.env?x", "127.0.0.1", "127.0.0.1"},
+		{"b.example", "/.env", "127.0.0.1", "127.0.0.1"},
+	} {
+		if made(l[0], l[1], l[2], l[3]) {
+			t.Errorf("%v was left out", l)
+		}
+	}
+	if c.made("a.example", &accesslog.Entry{Method: "GET", Target: "/.env", Peer: "127.0.0.1"}, netip.Addr{}) {
+		t.Error("an unknown visitor was left out")
+	}
+	// nginx and the Apache behind it write one line each, under the first name of the site. A third one is not ours.
+	for i, want := range []bool{true, true, false} {
+		if got := made("a.example", "/.env", "192.0.2.1", "127.0.0.1"); got != want {
+			t.Errorf("line %d: %v", i, got)
+		}
+	}
+	if !made("name-of-a-log-file", "/.env", "::1", "::1") {
+		t.Error("a log whose site is not in the configuration")
+	}
+	c.asked("b.example", "/x")
+	c.end()
+	if !made("b.example", "/x", "::1", "::1") {
+		t.Error("the log is read a little later")
+	}
+	c.until = time.Now().Add(-time.Second)
+	if made("b.example", "/x", "::1", "::1") {
+		t.Error("too late")
 	}
 }

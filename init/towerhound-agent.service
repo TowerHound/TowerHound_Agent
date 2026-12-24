@@ -15,6 +15,10 @@ RestartSec=10
 # 78: the server was removed from the panel (agent_revoked); reconnecting needs `enroll --reinstall`.
 RestartPreventExitStatus=78
 User=root
+# A second line of defence for the server: the agent needs far less, its own limits come first. Commands of the scanner
+# engine run in units of their own and are not counted.
+Environment=GOMEMLIMIT=768MiB
+MemoryMax=1G
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full

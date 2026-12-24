@@ -1,10 +1,9 @@
 package apps
 
 import (
-	"cmp"
+	"bytes"
 	"context"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -74,6 +73,7 @@ type auditor struct {
 	lim   Limits
 	php   map[string]bool // real paths of all PHP projects: one inside another is checked on its own
 	sites []Site          // Root without links
+	doubt []string        // document roots that are not certain, see siteRoot
 	web   *webProbe
 	files int             // files looked at
 	seen  map[string]bool // baselines in use
@@ -109,13 +109,19 @@ func (s Scanner) audit(ctx context.Context, lim Limits, res *Result) {
 		byRoot[app.at.root] = append(byRoot[app.at.root], app)
 	}
 	if s.Settings {
-		a.web = newWebProbe(s.UserAgent)
+		a.web = newWebProbe(s.UserAgent, s.Asked)
 		for _, site := range s.Sites {
-			if real, err := filepath.EvalSymlinks(site.Root); err == nil && real != "/" {
+			switch real, sure, err := siteRoot(site.Root); {
+			case err != nil || real == "/":
+			case !sure:
+				a.doubt = append(a.doubt, real)
+			default:
 				site.Root = real
 				a.sites = append(a.sites, site)
 			}
 		}
+		// The site closest to a project is asked first.
+		slices.SortStableFunc(a.sites, func(a, b Site) int { return len(b.Root) - len(a.Root) })
 	}
 	for i := range roots {
 		n := len(roots)
@@ -173,30 +179,50 @@ func (a *auditor) rest(ctx context.Context) {
 	}
 }
 
-// changed is a file that differs, before it is put into Changes.
-type changed struct {
-	path  string
-	added bool
-	hash  digest
-	at    time.Time // last change
+// tally collects changed files for Changes. Of all but the newest it keeps only checksums: a project can have tens of
+// thousands of files with names of several kilobytes.
+type tally struct {
+	all    []changedFile
+	newest []newFile // newest first, at most maxListed
 }
 
-func newChanges(list []changed) Changes {
-	out := Changes{Total: len(list), List: []File{}}
-	if len(list) == 0 {
+type changedFile struct {
+	key  fileKey
+	hash digest
+}
+
+type newFile struct {
+	File
+	at time.Time // last change
+}
+
+func (t *tally) add(rel string, key fileKey, added bool, hash digest, at time.Time) {
+	t.all = append(t.all, changedFile{key, hash})
+	i, _ := slices.BinarySearchFunc(t.newest, at, func(f newFile, at time.Time) int { return at.Compare(f.at) })
+	for i < len(t.newest) && t.newest[i].at.Equal(at) && t.newest[i].Path < rel {
+		i++
+	}
+	if i >= maxListed {
+		return
+	}
+	t.newest = slices.Insert(t.newest, i, newFile{File{Path: shownPath(rel), Added: added}, at})
+	t.newest = t.newest[:min(len(t.newest), maxListed)]
+}
+
+func (t *tally) changes() Changes {
+	out := Changes{Total: len(t.all), List: []File{}}
+	if len(t.all) == 0 {
 		return out
 	}
-	slices.SortFunc(list, func(a, b changed) int { return cmp.Compare(a.path, b.path) })
+	slices.SortFunc(t.all, func(a, b changedFile) int { return bytes.Compare(a.key[:], b.key[:]) })
 	h := newDigest()
-	for _, c := range list {
-		h.Write([]byte(c.path))
-		h.Write([]byte{0})
+	for _, c := range t.all {
+		h.Write(c.key[:])
 		h.Write(c.hash[:])
 	}
 	out.Digest = sum(h).String()
-	slices.SortStableFunc(list, func(a, b changed) int { return b.at.Compare(a.at) })
-	for _, c := range list[:min(len(list), maxListed)] {
-		out.List = append(out.List, File{Path: shownPath(c.path), Added: c.added})
+	for _, f := range t.newest {
+		out.List = append(out.List, f.File)
 	}
 	return out
 }

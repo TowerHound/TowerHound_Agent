@@ -98,10 +98,12 @@ type Scanner struct {
 	Turn int
 
 	// Settings switches on the checks of the debug mode and of what the web server hands out (Audit.Debug, Audit.Web).
-	// Sites are the sites of this machine's web server, UserAgent names the requests to it.
+	// Sites are the sites of this machine's web server, UserAgent names the requests to it. Asked, if set, is called
+	// before every request with the host name and the path as it is sent.
 	Settings  bool
 	Sites     []Site
 	UserAgent string
+	Asked     func(host, uri string)
 	// StateDir switches on the watch over PHP files (Audit.Core, Audit.Files) and keeps their checksums between scans.
 	StateDir string
 }

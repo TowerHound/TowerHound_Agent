@@ -428,22 +428,36 @@ After the walk the agent checks every PHP project it found (protocol §19.5). Th
 - **The requests stay on this server.** Host names, document roots and addresses come from the nginx (`nginx -T`) and
   Apache configuration, ports 80 and 443 only. An address that is not one of this server's own is not asked, redirects are
   not followed, and no PHP file is requested. They show up in the access logs as `towerhound-agent/… check/…`; the
-  traffic summary and the attack detection leave them out. In user mode the configuration is not readable, so this
-  check gives no answer.
+  traffic summary and the attack detection leave them out. The name alone is not enough for that: the line must come from
+  one of this server's own addresses and belong to a request the agent really made. In user mode the configuration is not
+  readable, so this check gives no answer.
+- **"Not readable" needs every answer.** One site that hands out the file is enough for "readable". "Not readable" is
+  reported only when every host name whose document root covers the project has said so, on every port. Otherwise the check
+  gives no answer and the earlier result stands: a site that fails or takes longer than 5 seconds, more than 20 host names
+  for one project, or more than 30 seconds in total.
+- **Links in a document root** are followed only to something that belongs to the owner of the link, like
+  `SymLinksIfOwnerMatch` of Apache. An account can otherwise point its site at the directories of the others.
 - **What counts as a deployment.** A change of `composer.lock`, `vendor/composer/installed.json`, a Node.js lock file, the
   framework version, the git commit that is checked out (also of a parent directory), the directory in `releases/`, or
   `REVISION`. The files found then are the new reference. Files that changed in the last 30 minutes wait for the next scan,
-  because the deployment may still be running.
-- **A deployment does not clear a finding.** A file that was reported and is still there unchanged stays in the list.
+  because the deployment may still be running. They wait once: when the scan before has already waited, everything is
+  reported at once.
+- **A deployment does not clear a finding.** A file that was reported and is still there unchanged stays in the list, also
+  when somebody puts a lock file next to it, so that its directory becomes a project of its own. A difference in the
+  CodeIgniter 3 core stays until the files are compared again; a version number that does not exist does not clear it.
 - **Without git, `releases/` or `REVISION`** an upload cannot be told from tampering. Changes in the project's own code are
   then marked as such (`deploys: false`); `vendor/` and `system/` are judged as usual.
 - **Not watched:** directories the application writes to (`storage`, `writable`, `cache`, `logs`, `tmp`, `var`, …),
-  `node_modules`, hidden directories, WordPress, and Composer's class lists. The malware scan covers them.
-- **Limits of the method.** The first scan takes the files as they are. A change that falls between the same two scans as a
-  deployment is not noticed, and somebody who can write to the project can also imitate a deployment. It finds
-  forgotten edits and simple break-ins; it does not replace the malware scan.
-- **Storage.** Checksums are kept in `/var/lib/towerhound/apps/` (mode 0600), up to 60,000 PHP files per project. A file is
-  read again only when its size, times or inode changed. The checks take at most 30 minutes and rest half of the time.
+  `node_modules`, hidden directories, WordPress, Composer's class lists, and what is more than 40 directories deep. The
+  malware scan covers them.
+- **Limits of the method.** The first scan takes the files as they are. A change that falls between the same two scans
+  as a deployment is not noticed, and somebody who can write to the project can also imitate a deployment or change the
+  project so that it is taken for another one. It finds forgotten edits and simple break-ins; it does not replace the
+  malware scan.
+- **Storage.** Checksums are kept in `/var/lib/towerhound/apps/` (mode 0600), up to 60,000 PHP files and directories per
+  project and 2 million files in total. The room does not depend on the file names: at most 4 MB per project and 160 MB
+  for all of them, and one account gets at most half of what is left. A file is read again only when its size, times or
+  inode changed. The checks take at most 30 minutes and rest half of the time.
 
 ## Failed SSH logins
 
