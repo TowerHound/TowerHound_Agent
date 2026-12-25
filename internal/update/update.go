@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
@@ -377,7 +378,7 @@ func (u *Updater) download(ctx context.Context, art release.Artifact, version st
 	// The binary must run on this machine and report the signed version.
 	vctx, vcancel := context.WithTimeout(ctx, 20*time.Second)
 	defer vcancel()
-	out, err := exec.CommandContext(vctx, tmp, "version").Output()
+	out, err := runVersion(vctx, tmp)
 	if err != nil {
 		return fmt.Errorf("new binary does not run: %w", err)
 	}
@@ -385,6 +386,23 @@ func (u *Updater) download(ctx context.Context, art release.Artifact, version st
 		return fmt.Errorf("new binary reports %q, expected version %s", strings.TrimSpace(string(out)), version)
 	}
 	return nil
+}
+
+// runVersion runs `<bin> version` on a binary that was just written. A process the agent starts at the same moment
+// (a scan, a systemctl call) holds a copy of the file's write descriptor between its fork and its exec, and until
+// then the kernel refuses to run the file with ETXTBSY; that clears by itself, so it is tried again until ctx ends.
+func runVersion(ctx context.Context, bin string) ([]byte, error) {
+	for wait := 10 * time.Millisecond; ; wait = min(2*wait, time.Second) {
+		out, err := exec.CommandContext(ctx, bin, "version").Output()
+		if !errors.Is(err, syscall.ETXTBSY) {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
 }
 
 // applyRevocations implements §8.3 step 6: key IDs revoked by a manifest signed with another key are added to the

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -323,6 +325,33 @@ func TestUpdateSkippedAndRetries(t *testing.T) {
 	l.now = l.now.Add(RetryTransient + time.Second)
 	if !u.Offer(context.Background(), env) {
 		t.Fatalf("retry after RetryTransient failed: %+v", l.state().LastAttempt)
+	}
+}
+
+// A new binary that is still open for writing somewhere (a process forked during the download) is tried again.
+func TestRunVersionWaitsForTextFileBusy(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "agent.new")
+	if err := os.WriteFile(bin, script("0.2.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(bin, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := runVersion(ctx, bin); !errors.Is(err, syscall.ETXTBSY) {
+		t.Fatalf("file open for writing: err = %v, want ETXTBSY", err)
+	}
+
+	time.AfterFunc(100*time.Millisecond, func() { f.Close() })
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := runVersion(ctx, bin)
+	if err != nil || !strings.HasPrefix(string(out), "towerhound-agent/0.2.0 ") {
+		t.Fatalf("after the file was closed: %q, %v", out, err)
 	}
 }
 
