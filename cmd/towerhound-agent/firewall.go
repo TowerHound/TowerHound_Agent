@@ -89,7 +89,8 @@ func firewallManager(paths config.Paths, fetch func(ctx context.Context, version
 }
 
 const firewallUsage = `usage: towerhound-agent firewall status [--json]
-       towerhound-agent firewall off     remove the TowerHound rules and keep them off until "firewall on"
+       towerhound-agent firewall off     remove the TowerHound rules and every automatically blocked address, and
+                                        keep both off until "firewall on"
        towerhound-agent firewall on      allow the confirmed rules again (the agent loads them within seconds)
        towerhound-agent firewall guard --revision N --stage auto|user   (internal: run by the rollback timer)`
 
@@ -133,7 +134,7 @@ func cmdFirewall(ctx context.Context, paths config.Paths, args []string, stdout,
 				fmt.Fprintf(stderr, "firewall off failed: %v\n", err)
 				return 1
 			}
-			fmt.Fprintln(stdout, "TowerHound rules removed (table inet towerhound). They stay off until `towerhound-agent firewall on`.")
+			fmt.Fprintln(stdout, "TowerHound rules and automatically blocked addresses removed (tables inet towerhound and inet towerhound_auto). They stay off until `towerhound-agent firewall on`.")
 			return 0
 		}
 		if err := m.On(); err != nil {

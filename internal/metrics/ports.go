@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,26 @@ func (h Host) ProcessNames(wanted map[uint64]bool, budget time.Duration) (found 
 		}
 	}
 	return found, true
+}
+
+// PortOwners returns the names of the programs that listen on the given TCP ports, on any address but loopback. A
+// program that cannot be found is "".
+func (h Host) PortOwners(ports []uint16) map[uint16][]string {
+	inodes := map[uint64]uint16{}
+	wanted := map[uint64]bool{}
+	for _, s := range h.Sockets() {
+		if s.Protocol == "tcp" && s.State == stateListen && !s.Local.Addr().IsLoopback() && slices.Contains(ports, s.Local.Port()) {
+			inodes[s.Inode], wanted[s.Inode] = s.Local.Port(), true
+		}
+	}
+	names, _ := h.ProcessNames(wanted, ProcessScanBudget)
+	out := map[uint16][]string{}
+	for ino, p := range inodes {
+		if !slices.Contains(out[p], names[ino]) {
+			out[p] = append(out[p], names[ino])
+		}
+	}
+	return out
 }
 
 // CleanProcessName trims the comm newline and replaces control characters and invalid UTF-8 with "?".

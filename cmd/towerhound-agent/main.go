@@ -49,7 +49,8 @@ Commands:
                             to the previous binary if version V has not completed a heartbeat
   firewall status [--json]  Port access rules (IP / country) chosen in the panel: state of the nftables table
                             inet towerhound, pending confirmation, host firewalls
-  firewall off | on         Emergency switch: remove the TowerHound rules and keep them off until "firewall on"
+  firewall off | on         Emergency switch: remove the TowerHound rules and every automatically blocked address
+                            and keep them off until "firewall on"
   firewall guard ...        Internal: run by the rollback timer after new rules were loaded
   uninstall --yes           Remove from the panel (deregister), delete agent files, the systemd unit, the installed
          [--keep-scanner]   binary and the scanner engine if the agent installed it (a non-empty quarantine is

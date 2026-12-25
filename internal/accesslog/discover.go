@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,8 @@ type LogSource struct {
 	Server string  // nginx | apache
 	Panel  string  // plesk | cpanel | "" (plain configuration)
 	Format *Format // nil = detect from the file's lines
+	// Direct: the addresses in this log are the ones that connected, and no hosting account can write to it.
+	Direct bool
 }
 
 // LogInfo is the inventory entry of a log (protocol §16.1): what was found and whether it can be read.
@@ -40,6 +43,8 @@ type Discoverer struct {
 	// NginxDump returns `nginx -T`; nil = run it.
 	NginxDump func(ctx context.Context) ([]byte, error)
 	Now       func() time.Time
+	// SystemOwned reports whether no hosting account can change a file; nil = look at the owners (tests cannot be root).
+	SystemOwned func(path string) bool
 }
 
 func (d *Discoverer) path(p string) string { return filepath.Join(d.Root, p) }
@@ -95,6 +100,16 @@ func (d *Discoverer) Discover(ctx context.Context) []LogSource {
 			continue
 		}
 		out = append(out, s)
+	}
+	if !d.UserMode { // without root nothing is blocked
+		owned := d.SystemOwned
+		if owned == nil {
+			owned = systemOwned
+		}
+		prov := d.provenance(ctx)
+		for i := range out {
+			out[i].Direct = prov.direct(out[i], owned)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Domain != out[j].Domain {
@@ -463,6 +478,10 @@ type apacheParser struct {
 	ssl     bool
 	docRoot string
 	sites   []VHost
+	// The addresses mod_remoteip replaces the connecting one for, and the header it takes the new one from.
+	remoteFrom   []string
+	remoteHeader string
+	remoteOther  bool // a directive whose effect is not known here
 }
 
 type apacheLog struct{ path, format string }
@@ -550,6 +569,16 @@ func (p *apacheParser) file(path string, depth int) {
 			if p.vhost && len(args) >= 2 {
 				p.names = append(p.names, args[1:]...)
 			}
+		case "remoteipheader":
+			if h := strings.Join(args[1:], " "); p.remoteHeader == "" || strings.EqualFold(p.remoteHeader, h) {
+				p.remoteHeader = h
+			} else {
+				p.remoteOther = true
+			}
+		case "remoteipinternalproxy", "remoteiptrustedproxy":
+			p.remoteFrom = append(p.remoteFrom, args[1:]...)
+		case "remoteipinternalproxylist", "remoteiptrustedproxylist", "remoteipproxyprotocol", "rpafenable", "rpaf_enable", "cloudflareremoteipheader":
+			p.remoteOther = true
 		case "documentroot":
 			if p.vhost && len(args) >= 2 {
 				p.docRoot = args[1]
@@ -590,6 +619,23 @@ func (p *apacheParser) add(domain string, l apacheLog) {
 		return // the server-wide log of a host with virtual hosts: requests cannot be assigned to a site
 	}
 	p.out = append(p.out, LogSource{Domain: domain, Path: p.d.path(path), Server: "apache", Format: f})
+}
+
+// rewrites reports whether Apache may log another address than the one that connected. Plesk's setting is fine: only a
+// proxy on this server is believed, and only the address that proxy itself added to X-Forwarded-For.
+func (p *apacheParser) rewrites() bool {
+	if p.remoteOther {
+		return true
+	}
+	if p.remoteHeader == "" {
+		return false
+	}
+	for _, from := range p.remoteFrom {
+		if a, err := netip.ParseAddr(from); err != nil || !a.IsLoopback() {
+			return true
+		}
+	}
+	return len(p.remoteFrom) == 0 || !strings.EqualFold(p.remoteHeader, "x-forwarded-for")
 }
 
 // apacheArgs splits a directive into arguments; double-quoted arguments keep their spaces (\" inside is a quote).

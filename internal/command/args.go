@@ -156,6 +156,10 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 		if pol.Mode != ips.ModeOff && !c.Policy.IPSEnabled {
 			return nil, reject(CodePolicyDenied, "policy.toml [ips] enabled = false")
 		}
+		// Blocking changes the firewall: it needs the same local permission as the port access rules.
+		if pol.Mode == ips.ModeBlock && !c.Policy.Permits(policy.FirewallApply) {
+			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
+		}
 		return &Validated{Action: p.Action, Argv: []string{"ips", pol.Mode}, IPS: pol, Args: p.Args}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)

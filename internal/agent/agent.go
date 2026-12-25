@@ -93,6 +93,19 @@ type Agent struct {
 	ipsCleared bool                       // the state file was removed since the scoring went off
 	ipsOwnAt   time.Time
 	ipsSavedAt time.Time
+	// Blocking (§18.7). ipsMayBlock: policy.toml permits firewall changes. contact: start of the last heartbeat the API
+	// answered.
+	ipsMayBlock   atomic.Bool
+	contact       atomic.Pointer[time.Time]
+	ipsLoaded     int64 // version of the list in the firewall; this and the next ones: traffic loop only
+	ipsLoadedAt   time.Time
+	ipsListed     int // addresses in it
+	ipsPorts      []uint16
+	ipsLoadFailed time.Time
+	ipsWokeAt     time.Time
+	webPortsMu    sync.Mutex
+	webPorts      []uint16
+	webPortsAt    time.Time
 
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
@@ -161,10 +174,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	local := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(local.Metrics)
 	a.ipsAllowed.Store(local.IPSEnabled)
+	a.ipsMayBlock.Store(local.Permits(policy.FirewallApply))
 	a.setAppsPolicy(local.Apps)
 	a.loadIPSPolicy()
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
+	a.contact.Store(&a.startedAt)
 	a.revokeOnce = sync.Once{}
 	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 	a.wakeMetrics, a.wakeApps = make(chan struct{}, 1), make(chan struct{}, 1)
@@ -303,6 +318,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	pol := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(pol.Metrics)
 	a.ipsAllowed.Store(pol.IPSEnabled)
+	a.ipsMayBlock.Store(pol.Permits(policy.FirewallApply))
 	a.setAppsPolicy(pol.Apps)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
@@ -329,11 +345,14 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		req.Firewall, fwSeq = a.Firewall.Info(ctx)
 	}
 	var decisions ips.Delivery
-	req.IPS, decisions = a.ipsInfo()
+	req.IPS, decisions = a.ipsInfo(ctx)
 	started := time.Now()
 	resp, err := a.Client.Heartbeat(ctx, req)
 	if err != nil {
 		return err
+	}
+	if resp.CommandsEnabled { // otherwise nobody could unblock an address from the panel (§18.7)
+		a.contact.Store(&started)
 	}
 	a.ips.Ack(decisions)
 	if a.Firewall != nil {

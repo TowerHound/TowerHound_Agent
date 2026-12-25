@@ -214,7 +214,7 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `supervise` | User mode only, run by the crontab entry every minute: rolls back an unconfirmed self-update when due and starts the agent if it is not running. |
 | `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
 | `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found. |
-| `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and keeps it removed (the panel cannot load rules) until `on`. |
+| `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and the automatically blocked addresses (`inet towerhound_auto`) and keeps both removed, whatever the panel says, until `on`. |
 | `firewall guard --revision N --stage auto\|user` | Internal: run by the transient rollback timer; restores the last confirmed rule set if revision N is still unconfirmed. |
 | `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
@@ -243,7 +243,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
 | `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
 | `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
-| `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: addresses that would be blocked now, decisions waiting for delivery, earlier offences (30 days); removed when the scoring is off |
+| `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: the running decisions, those waiting for delivery, earlier offences (30 days), the circuit breaker; removed when the scoring is off. Not a list to load: nobody is blocked after a restart |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -347,11 +347,12 @@ Servers where nginx or Apache already rewrite the address log the visitor direct
 read only to classify the request; they never leave the server. Set `sources = false` under `[traffic]` in
 `policy.toml` to send counts only, without any visitor address, or `enabled = false` to stop reading the logs.
 
-## Attack scoring (observe only)
+## Attack scoring and blocking
 
-The agent can judge from the access logs which visitor addresses attack the server and report which of them **would be
-blocked**. It blocks nothing: this version has no code that acts on a decision. The panel switches it on per server
-with a signed `ips_policy` command (protocol §18); without one it is off.
+The agent can judge from the access logs which visitor addresses attack the server. In the **observe** mode it only
+reports which of them would be blocked. In the **block** mode it closes ports 80 and 443 to them for a limited time.
+The panel switches either on per server with a signed `ips_policy` command (protocol §18); without one it is off. The
+panel offers blocking only after a week of observing, and only for servers in managed mode.
 
 - **Needs site traffic.** The scoring reads the same requests as the traffic summary, so it only runs while the plan
   samples `traffic`, and a site's visitor address must be in its log (see "Visitor address behind a proxy").
@@ -494,12 +495,50 @@ never run twice.
   `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;
   it is not written to the agent log.
 
+### Who is blocked
+
+Reaching the threshold is not enough. A line in an access log can carry an address that was never there, and a visitor
+can send requests they know nothing about, so an address is only blocked for evidence that shows both:
+
+- **The address connected itself.** The web server must log the address of the connection. As soon as it takes the
+  visitor's address from a header (`set_real_ip_from` in nginx, `mod_remoteip` in Apache for anything but a proxy on
+  this server), whoever connects from a trusted network chooses the address in the log, and Cloudflare's networks are
+  open to everybody. Such decisions are listed as `held_by: proxy`. The same goes for a log a hosting account can write
+  to, and for Apache or LiteSpeed logs behind another web server.
+- **It wanted the request.** An image, a link or a form on another site can make its visitor's browser request any
+  address here. Only requests such a page cannot cause count: from attack tools and scripts, without a User-Agent, with
+  a request target no browser sends (`../` in the path, raw quotes or angle brackets), and logins sent from the site's
+  own login page. Everything else is listed as `held_by: page`.
+
+This lets some attackers through, on purpose: blocking a visitor who did nothing is worse. Observing decides alike, so
+the list shows beforehand who would be blocked. An address that is a proxy or a load balancer in front of the server
+belongs into the allow list or into `trusted_proxies`: all its visitors share it.
+
+### How they are blocked
+
+- **A table of its own**, `inet towerhound_auto`, that has nothing to do with the port access rules and their revisions.
+  It can close TCP 80 and 443 and UDP 443 and nothing else. A port of these on which something else than a web server
+  answers (SSH, a hosting panel, a program the agent cannot name) is left out. Connections that are already open are cut
+  too.
+- **Time.** While blocking is on, the logs are read every 5 seconds. The entries end by themselves in the kernel, and
+  every entry has to be confirmed by the agent at least every 15 minutes: if the agent hangs or is killed, everybody is
+  let in again.
+- **Circuit breaker.** After 50 new addresses in 10 minutes, or 1,000 at once, no further address is blocked until
+  somebody starts blocking again in the panel. The addresses blocked until then stay blocked for their time. The numbers
+  come with the policy.
+- **No API, no blocking.** If the API did not answer for 5 minutes the list is emptied, and nobody is blocked until it
+  answers again.
+- **Restarts.** The list is empty when the agent starts and when it stops. Only a new attack blocks an address again.
+- **Switches.** `towerhound-agent firewall off` lets everybody in at once. Blocking also needs the permission
+  `firewall_apply` in `policy.toml` and `[firewall] enabled`; see [Port access rules](#port-access-rules-firewall) for the
+  requirements.
+
 ## Port access rules (firewall)
 
 The panel can allow or block an IP address, a CIDR block or a country per port (TCP, UDP or both). Rule sets arrive
 as signed `firewall_apply` commands; the agent never opens a port and never touches another tool's rules.
 
-- **Own table only.** The agent manages exactly one nftables table, `inet towerhound`. Its input chain runs at
+- **Own table only.** The rules live in one nftables table, `inet towerhound`. Its input chain runs at
   priority -5, in front of the iptables-nft filter chains (Plesk Firewall, ufw, firewalld, CSF, fail2ban and Docker keep
   their own tables and chains). A packet must be accepted by every base chain on the hook, so these rules can only
   restrict further: a port the host firewall closes stays closed. The table is replaced in a single `nft -f` transaction.
@@ -560,7 +599,7 @@ trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.
 enabled = true          # false: failed SSH logins are not read (agents before this feature refuse this section)
 
 [firewall]
-enabled = true          # false: the inet towerhound table is removed and no port access rules are loaded
+enabled = true          # false: no port access rules are loaded and no address is blocked; the TowerHound tables are removed
 
 [ips]
 enabled = true          # false: no attack scoring, whatever the panel says (agents before the scoring refuse this section)
@@ -574,7 +613,7 @@ exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
-- `firewall_apply` (port access rules) is treated like the file-changing actions: not in monitor mode, and not when an
+- `firewall_apply` (port access rules, and blocking attacking addresses) is treated like the file-changing actions: not in monitor mode, and not when an
   `allow` list leaves it out (a file written before port access rules existed lists six actions, so they stay off
   until it is added). Rolling back pending rules is always allowed.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
@@ -636,7 +675,8 @@ already had it enabled keeps it).
 | `internal/policy` | `policy.toml` |
 | `internal/accesslog` | Access log discovery, follower (rotation, truncation), nginx/Apache formats, per-site aggregation, attack rules, Cloudflare visitor address |
 | `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
-| `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection |
+| `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the table of the automatically blocked addresses |
+| `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |

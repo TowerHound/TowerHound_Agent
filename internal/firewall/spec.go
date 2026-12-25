@@ -1,6 +1,7 @@
-// Package firewall applies the port access rules chosen in the panel (agent protocol §17).
+// Package firewall applies the port access rules chosen in the panel (agent protocol §17) and keeps the list of
+// automatically blocked addresses (§18.7, auto.go).
 //
-// The agent owns exactly one nftables table, `inet towerhound`, and never touches anything else. Its input chain
+// The agent owns two nftables tables and never touches anything else. The rules live in `inet towerhound`; its input chain
 // runs before the iptables-nft filter chains (priority -5); since a packet has to be accepted by every base chain
 // on the hook, these rules can only restrict further: a port closed by the host firewall (Plesk, ufw, firewalld)
 // stays closed. The table is always replaced in one `nft -f` transaction.
