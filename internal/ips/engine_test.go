@@ -50,8 +50,10 @@ func (b *bench) get(addr, target, ua string) {
 		Direct: !b.proxied, Deliberate: !b.caused, Target: target, Matches: accesslog.DetectAttacks(target, ua, class, family, nil)})
 }
 
-func (b *bench) login(addr string) {
-	b.e.Observe(&accesslog.Request{Addr: netip.MustParseAddr(addr), At: b.now, Site: "shop.example", Path: "/wp-login.php", Target: "/wp-login.php", Login: true,
+func (b *bench) login(addr string) { b.loginAt(addr, "shop.example") }
+
+func (b *bench) loginAt(addr, site string) {
+	b.e.Observe(&accesslog.Request{Addr: netip.MustParseAddr(addr), At: b.now, Site: site, Path: "/wp-login.php", Target: "/wp-login.php", Login: true,
 		Direct: !b.proxied, Deliberate: !b.caused})
 }
 

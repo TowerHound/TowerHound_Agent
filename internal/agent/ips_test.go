@@ -22,7 +22,7 @@ import (
 func ipsArgs(mode string) string {
 	blocking := ""
 	if mode == ips.ModeBlock {
-		blocking = `,"blocking":{"since":1798000000,"max_new":50,"new_window":600,"max_total":1000,"api_timeout":300}`
+		blocking = `,"blocking":{"since":1798000000,"max_new":50,"new_window":600,"max_total":1000,"login_max_new_per_site":10,"login_max_new":50,"login_max_total":500,"api_timeout":300}`
 	}
 	return `{"version":"` + strings.Repeat("e", 64) + `","mode":"` + mode + `","scoring":{"window":600,"threshold":100,"min_requests":3,
 "login_attempts":20,"points_high":40,"points_medium":25,"points_low":10},"durations":[3600,86400,604800],

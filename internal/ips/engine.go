@@ -19,16 +19,17 @@ import (
 
 // Memory bounds.
 const (
-	maxSuspects  = 20000  // addresses with evidence inside the window
-	maxBlocks    = 5000   // addresses that would be blocked now
-	maxOffences  = 20000  // addresses whose earlier decisions are remembered
-	maxDone      = 1000   // ended decisions waiting for delivery
-	maxEvidence  = 100000 // pieces of evidence of all suspects together
-	maxReported  = 10     // evidence entries of a decision that are sent
-	maxSites     = 5
-	offenceDays  = 30              // after this long without a new decision an address starts at the first duration again
-	futureLimit  = 5 * time.Minute // log times further ahead are not used
-	counterSlots = 10
+	maxSuspects   = 20000  // addresses with evidence inside the window
+	maxBlocks     = 5000   // addresses that would be blocked now
+	maxOffences   = 20000  // addresses whose earlier decisions are remembered
+	maxDone       = 1000   // ended decisions waiting for delivery
+	maxEvidence   = 100000 // pieces of evidence of all suspects together
+	maxReported   = 10     // evidence entries of a decision that are sent
+	maxSites      = 5
+	maxLoginSites = 50              // sites one address is known to have logged in to; all others share one entry
+	offenceDays   = 30              // after this long without a new decision an address starts at the first duration again
+	futureLimit   = 5 * time.Minute // log times further ahead are not used
+	counterSlots  = 10
 
 	// Per rule only this many different paths count, and only so many are kept (the latest): a rule that misreads a
 	// site's own URLs cannot reach the threshold by itself, except for the high group, whose rules hardly ever match by
@@ -85,6 +86,7 @@ const (
 	HeldPage     = "page"     // a page on another site can make a visitor's browser send these requests
 	HeldBreaker  = "breaker"  // the circuit breaker is open
 	HeldFirewall = "firewall" // the server's firewall cannot be used now
+	HeldLogins   = "logins"   // only password guessing, and a limit for such blocks is reached
 )
 
 // Why a decision ended before its time (Decision.EndedBy), besides the reasons given to Hold.
@@ -174,6 +176,7 @@ type suspect struct {
 	all    track
 	proven track // only what the address did itself and wanted to do: this alone can block it
 	others counter
+	sites  map[string]*counter // the logins in proven, by site
 	// What is missing in proven, by reason.
 	proxied, caused int64
 }
@@ -187,9 +190,16 @@ func (s *suspect) heldBy() string {
 
 type record struct {
 	Decision
+	login  bool  // decided for password guessing alone
 	seq    int64 // changes with every update
 	sent   int64 // seq of the last accepted delivery
 	sentAt int64
+}
+
+// loginBlock is an address blocked for password guessing alone.
+type loginBlock struct {
+	At    int64    `json:"at"`
+	Sites []string `json:"sites"` // whose logins it took
 }
 
 type offence struct {
@@ -215,8 +225,9 @@ type Engine struct {
 	// Block mode only.
 	recent    map[netip.Addr]int64 // networks with a new block inside the window of the circuit breaker → when
 	breakerAt int64
-	hold      string // see Hold
-	version   int64  // changes with the list of blocked addresses
+	logins    []loginBlock // inside the same window
+	hold      string       // see Hold
+	version   int64        // changes with the list of blocked addresses
 	seed      maphash.Seed
 	changed   bool // not saved yet
 	urgent    bool // a new decision is not saved yet
@@ -235,7 +246,7 @@ func (e *Engine) reset() {
 	e.offences = map[netip.Addr]offence{}
 	e.done = nil
 	e.dropped = 0
-	e.recent, e.breakerAt = nil, 0
+	e.recent, e.breakerAt, e.logins = nil, 0, nil
 	e.version++
 	e.changed, e.urgent = false, false
 }
@@ -283,7 +294,7 @@ func (e *Engine) restart() {
 	}
 	e.suspects, e.evidence = map[netip.Addr]*suspect{}, 0
 	e.offences = map[netip.Addr]offence{}
-	e.recent, e.breakerAt = nil, 0
+	e.recent, e.breakerAt, e.logins = nil, 0, nil
 	e.changed, e.urgent = true, true
 }
 
@@ -369,7 +380,7 @@ func (e *Engine) dropExempt() {
 // forget drops the evidence against an address.
 func (e *Engine) forget(a netip.Addr) {
 	if s := e.suspects[a]; s != nil {
-		e.evidence -= len(s.all.evidence) + len(s.proven.evidence)
+		e.evidence -= len(s.all.evidence) + len(s.proven.evidence) + len(s.sites)
 		delete(e.suspects, a)
 	}
 }
@@ -419,7 +430,7 @@ func (e *Engine) Observe(r *accesslog.Request) {
 			b.seq++
 			e.changed = true
 		}
-		if b.HeldBy != HeldProxy && b.HeldBy != HeldPage {
+		if b.HeldBy != HeldProxy && b.HeldBy != HeldPage && b.HeldBy != HeldLogins {
 			return
 		}
 	}
@@ -435,7 +446,7 @@ func (e *Engine) Observe(r *accesslog.Request) {
 	if sus == nil && e.exemptReason(r.Addr) != "" {
 		return
 	}
-	if (sus == nil && len(e.suspects) >= maxSuspects) || e.evidence+2*len(r.Matches)+2 >= maxEvidence {
+	if (sus == nil && len(e.suspects) >= maxSuspects) || e.evidence+2*len(r.Matches)+3 >= maxEvidence {
 		e.evictSuspects(now)
 		sus = e.suspects[addr]
 	}
@@ -450,34 +461,98 @@ func (e *Engine) Observe(r *accesslog.Request) {
 	switch {
 	case proven:
 		e.add(&sus.proven, r, at, now)
+		if r.Login {
+			e.addSite(sus, r.Site, at)
+		}
 	case !r.Direct:
 		sus.proxied++
 	default:
 		sus.caused++
 	}
-	if score, ok := e.score(&sus.proven, now); ok {
+	if v := e.score(&sus.proven, now); v.ok {
+		held := e.heldNow(addr, sus, v.login, now)
 		if b != nil {
+			if held != "" {
+				return // listed already
+			}
 			e.end(addr, b, EndedProven)
 		}
-		e.decide(addr, sus, &sus.proven, score, now, e.heldNow(addr))
+		e.decide(addr, sus, &sus.proven, v, now, held)
 	} else if b == nil {
-		if score, ok := e.score(&sus.all, now); ok {
-			e.decide(addr, sus, &sus.all, score, now, sus.heldBy())
+		if v := e.score(&sus.all, now); v.ok {
+			e.decide(addr, sus, &sus.all, v, now, sus.heldBy())
 		}
 	}
 }
 
-// heldNow returns why not even a proven attacker is blocked now ("" = it is).
-func (e *Engine) heldNow(a netip.Addr) string {
+// addSite counts a login by site. The sites of an address are bounded, but none of its logins is lost.
+func (e *Engine) addSite(s *suspect, site string, at int64) {
+	if s.sites[site] == nil {
+		if len(s.sites) >= maxLoginSites {
+			site = ""
+		}
+		if s.sites == nil {
+			s.sites = map[string]*counter{}
+		}
+		if s.sites[site] == nil {
+			s.sites[site] = &counter{}
+			e.evidence++
+		}
+	}
+	s.sites[site].add(at, e.slotWidth())
+}
+
+// heldNow returns why not even a proven attacker is blocked now ("" = it is). login: for password guessing alone.
+func (e *Engine) heldNow(a netip.Addr, s *suspect, login bool, now int64) string {
 	switch {
 	case e.pol.Mode != ModeBlock:
 		return ""
 	case e.hold != "":
 		return HeldFirewall
-	case e.breakerAt != 0 || e.crowded(a):
+	case e.breakerAt != 0 || !login && e.crowded(a):
 		return HeldBreaker
+	case login && len(e.loginSites(s, now)) == 0:
+		return HeldLogins
 	}
 	return ""
+}
+
+// loginSites returns the sites a block for password guessing would count for; none if the address must not be blocked.
+// The owner of a site, or whoever can put a script on it, can make its visitors log in to it over and over. So the
+// logins on a site that had its share of blocks do not count any more, and all sites together have a limit.
+func (e *Engine) loginSites(s *suspect, now int64) []string {
+	b := e.pol.Blocking
+	e.logins = slices.DeleteFunc(e.logins, func(l loginBlock) bool { return l.At <= now-b.NewWindow })
+	if len(e.logins) >= b.LoginMaxNew {
+		return nil
+	}
+	blocks := map[string]int{}
+	for _, l := range e.logins {
+		for _, site := range l.Sites {
+			blocks[site]++
+		}
+	}
+	var sites []string
+	attempts := int64(0)
+	for site, c := range s.sites {
+		if n := c.sum(now, e.slotWidth()); n > 0 && blocks[site] < b.LoginMaxNewPerSite {
+			attempts += n
+			sites = append(sites, site)
+		}
+	}
+	if attempts < e.pol.Scoring.LoginAttempts {
+		return nil
+	}
+	total := 0
+	for _, r := range e.blocks {
+		if r.Blocked && r.login {
+			total++
+		}
+	}
+	if total >= b.LoginMaxTotal {
+		return nil
+	}
+	return sites
 }
 
 // crowded reports whether as many addresses of an IPv6 /48 are blocked as the circuit breaker allows together. It stops
@@ -488,7 +563,7 @@ func (e *Engine) crowded(a netip.Addr) bool {
 	}
 	n, net := 0, network(a)
 	for b, r := range e.blocks {
-		if r.Blocked && network(b) == net {
+		if r.Blocked && !r.login && network(b) == net {
 			n++
 		}
 	}
@@ -577,11 +652,17 @@ func (e *Engine) addEvidence(s *track, k evidenceKey, at, now int64) {
 	s.evidence[k] = ev
 }
 
+type verdict struct {
+	score int
+	ok    bool // enough to block the address
+	login bool // but only because of password guessing
+}
+
 // score adds up the evidence inside the window and reports whether the address would be blocked. Repeating the same
 // request adds nothing: every rule counts once per site and path, for a limited number of paths, and at least
 // MinRequests different requests are needed. Looking for configuration and backup files alone never reaches the
 // threshold. Password guessing is judged by its count.
-func (e *Engine) score(s *track, now int64) (int, bool) {
+func (e *Engine) score(s *track, now int64) verdict {
 	sc := e.pol.Scoring
 	oldest := now - sc.Window
 	total, low := 0, 0
@@ -608,16 +689,20 @@ func (e *Engine) score(s *track, now int64) (int, bool) {
 	if guessing {
 		total += sc.Threshold
 	}
-	return total, ok || guessing
+	return verdict{total, ok || guessing, guessing && !ok}
 }
 
 // decide puts an address on the list because of the evidence in t.
-func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, score int, now int64, heldBy string) {
+func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, v verdict, now int64, heldBy string) {
+	var sites []string
+	if v.login && heldBy == "" && e.pol.Mode == ModeBlock {
+		sites = e.loginSites(sus, now)
+	}
 	e.forget(a)
-	if t == &sus.all && sus.proven.evidence != nil {
+	if (t == &sus.all || heldBy == HeldLogins) && sus.proven.evidence != nil {
 		// Listed only; what is proven goes on adding up.
-		e.suspects[a] = &suspect{last: sus.last, proven: sus.proven, others: sus.others}
-		e.evidence += len(sus.proven.evidence)
+		e.suspects[a] = &suspect{last: sus.last, proven: sus.proven, sites: sus.sites, others: sus.others}
+		e.evidence += len(sus.proven.evidence) + len(sus.sites)
 	}
 	if len(e.blocks) >= maxBlocks {
 		if e.sweptAt != now { // a full list is not searched again for every request
@@ -628,6 +713,10 @@ func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, score int, now int
 		}
 		if len(e.blocks) >= maxBlocks {
 			e.dropped++
+			if heldBy == "" && e.pol.Mode == ModeBlock && !v.login {
+				e.breakerAt = now // full of blocked addresses: somebody has to look
+				e.changed, e.urgent = true, true
+			}
 			return
 		}
 	}
@@ -647,7 +736,7 @@ func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, score int, now int
 
 	w := e.slotWidth()
 	d := Decision{ID: ulid.New(time.Unix(now, 0)), Address: sourceText(a), DecidedAt: now, Until: o.Until, Offence: o.Count,
-		Score: score, AttackRequests: t.attacks.sum(now, w), LoginAttempts: t.logins.sum(now, w),
+		Score: v.score, AttackRequests: t.attacks.sum(now, w), LoginAttempts: t.logins.sum(now, w),
 		OtherRequests: sus.others.sum(now, w), LastSeenAt: sus.last, Sites: []string{}, Evidence: []Evidence{},
 		HeldBy: heldBy, Blocked: heldBy == "" && e.pol.Mode == ModeBlock}
 	guessing := d.LoginAttempts >= e.pol.Scoring.LoginAttempts
@@ -675,15 +764,20 @@ func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, score int, now int
 	if len(d.Evidence) > maxReported {
 		d.Evidence = d.Evidence[:maxReported]
 	}
-	e.blocks[a] = &record{Decision: d, seq: 1}
+	e.blocks[a] = &record{Decision: d, login: v.login, seq: 1}
 	e.changed, e.urgent = true, true
 	if d.Blocked {
 		e.version++
-		e.trip(a, now)
+		if v.login {
+			e.logins = append(e.logins, loginBlock{At: now, Sites: sites})
+		} else {
+			e.trip(a, now)
+		}
 	}
 }
 
-// trip opens the circuit breaker when the address just blocked was the last one the policy allows.
+// trip opens the circuit breaker when the address just blocked was the last one the policy allows. Blocks for password
+// guessing do not count, see loginSites.
 func (e *Engine) trip(a netip.Addr, now int64) {
 	b := e.pol.Blocking
 	maps.DeleteFunc(e.recent, func(_ netip.Addr, at int64) bool { return at <= now-b.NewWindow })
@@ -693,7 +787,7 @@ func (e *Engine) trip(a netip.Addr, now int64) {
 	e.recent[network(a)] = now
 	total := map[netip.Addr]bool{}
 	for a, r := range e.blocks {
-		if r.Blocked {
+		if r.Blocked && !r.login {
 			total[network(a)] = true
 		}
 	}
@@ -892,6 +986,7 @@ type stateFile struct {
 	Since     int64                  `json:"since,omitempty"`
 	BreakerAt int64                  `json:"breaker_at,omitempty"`
 	Recent    map[netip.Addr]int64   `json:"recent,omitempty"`
+	Logins    []loginBlock           `json:"logins,omitempty"`
 	Blocks    []savedRecord          `json:"blocks"`
 	Done      []savedRecord          `json:"done"`
 	Offences  map[netip.Addr]offence `json:"offences"`
@@ -909,7 +1004,7 @@ func (e *Engine) Save(path string, force bool) error {
 		e.mu.Unlock()
 		return nil
 	}
-	f := stateFile{Mode: e.pol.Mode, Since: e.pol.since(), BreakerAt: e.breakerAt, Recent: maps.Clone(e.recent), Blocks: []savedRecord{}, Done: []savedRecord{}, Offences: maps.Clone(e.offences)}
+	f := stateFile{Mode: e.pol.Mode, Since: e.pol.since(), BreakerAt: e.breakerAt, Recent: maps.Clone(e.recent), Logins: slices.Clone(e.logins), Blocks: []savedRecord{}, Done: []savedRecord{}, Offences: maps.Clone(e.offences)}
 	for _, r := range e.blocks {
 		f.Blocks = append(f.Blocks, savedRecord{r.Decision, r.sent == r.seq})
 	}
@@ -977,7 +1072,7 @@ func (e *Engine) Load(path string) error {
 		}
 	}
 	if same {
-		e.breakerAt, e.recent = f.BreakerAt, f.Recent
+		e.breakerAt, e.recent, e.logins = f.BreakerAt, f.Recent, f.Logins
 	}
 	for a, o := range f.Offences {
 		if same && len(e.offences) < maxOffences {

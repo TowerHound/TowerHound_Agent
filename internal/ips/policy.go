@@ -56,6 +56,11 @@ type Blocking struct {
 	MaxNew    int   `json:"max_new"`
 	NewWindow int64 `json:"new_window"`
 	MaxTotal  int   `json:"max_total"`
+	// Blocks for password guessing alone have limits of their own and do not count for the circuit breaker: a site can
+	// make its own visitors log in to itself. At a limit, more such addresses are only listed (HeldLogins).
+	LoginMaxNewPerSite int `json:"login_max_new_per_site"` // in NewWindow seconds, because of attempts on one site
+	LoginMaxNew        int `json:"login_max_new"`          // in NewWindow seconds, on the whole server
+	LoginMaxTotal      int `json:"login_max_total"`        // at once
 	// APITimeout is after how many seconds without the API every address is let in again.
 	APITimeout int64 `json:"api_timeout"`
 }
@@ -113,6 +118,10 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 			{"max_new", int64(b.MaxNew), 1, 500},
 			{"new_window", b.NewWindow, 60, 3600},
 			{"max_total", int64(b.MaxTotal), 1, maxBlocks},
+			// 0: nobody is blocked for password guessing alone.
+			{"login_max_new_per_site", int64(b.LoginMaxNewPerSite), 0, 500},
+			{"login_max_new", int64(b.LoginMaxNew), 0, 500},
+			{"login_max_total", int64(b.LoginMaxTotal), 0, maxBlocks / 2},
 			{"api_timeout", b.APITimeout, 60, 3600},
 		} {
 			if c.v < c.lo || c.v > c.hi {

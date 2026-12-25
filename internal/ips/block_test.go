@@ -12,7 +12,8 @@ import (
 func blockPolicy(change func(*Policy)) func(*Policy) {
 	return func(p *Policy) {
 		p.Mode = ModeBlock
-		p.Blocking = &Blocking{Since: start.Unix(), MaxNew: 50, NewWindow: 600, MaxTotal: 1000, APITimeout: 300}
+		p.Blocking = &Blocking{Since: start.Unix(), MaxNew: 50, NewWindow: 600, MaxTotal: 1000,
+			LoginMaxNewPerSite: 10, LoginMaxNew: 50, LoginMaxTotal: 500, APITimeout: 300}
 		if change != nil {
 			change(p)
 		}
@@ -201,6 +202,172 @@ func TestOneIPv6NetworkDoesNotOpenTheBreaker(t *testing.T) {
 	}
 }
 
+// guess sends n logins, spread evenly over the sites.
+func (b *bench) guess(addr string, n int, sites ...string) {
+	for i := range n {
+		b.loginAt(addr, sites[i%len(sites)])
+	}
+}
+
+func subdomains(n int) (out []string) {
+	for i := range n {
+		out = append(out, fmt.Sprintf("s%d.evil.example", i))
+	}
+	return out
+}
+
+// protected checks that the circuit breaker is closed and somebody who attacks another site is blocked.
+func (b *bench) protected() {
+	b.t.Helper()
+	if st := b.e.Status(); st.BreakerAt != 0 {
+		b.t.Fatalf("the circuit breaker opened: %+v", st)
+	}
+	before, _ := b.e.Blocked()
+	b.attack("203.0.113.200")
+	b.blocked(len(before)+1, "an attacker on another site")
+}
+
+func (b *bench) heldFor(reason string) (n int) {
+	for _, d := range b.e.Pending(10000).Decisions {
+		if d.HeldBy == reason && !d.Blocked && d.EndedBy == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestASiteCannotStopTheProtection: its owner can make every visitor log in to it, from its own page.
+func TestASiteCannotStopTheProtection(t *testing.T) {
+	for _, c := range []struct{ sites, visitors, blocked int }{{1, 50, 10}, {5, 50, 50}, {5, 200, 50}, {50, 500, 50}} {
+		t.Run(fmt.Sprintf("%d sites, %d visitors", c.sites, c.visitors), func(t *testing.T) {
+			b := newBench(t, blockPolicy(nil))
+			sites := subdomains(c.sites)
+			for i := range c.visitors {
+				b.guess(addrN(i), 20, sites[i%c.sites])
+			}
+			b.blocked(c.blocked, "visitors")
+			if n := b.heldFor(HeldLogins); n != c.visitors-c.blocked {
+				t.Fatalf("%d visitors listed only", n)
+			}
+			b.protected()
+		})
+	}
+}
+
+func TestLoginsSpreadOverSites(t *testing.T) {
+	b := newBench(t, blockPolicy(nil))
+	for i := range 50 {
+		b.guess(addrN(i), 20, subdomains(4)...)
+	}
+	b.blocked(10, "every visitor counts for each of the sites")
+	b.guess("203.0.113.1", 19, "s0.evil.example")
+	b.guess("203.0.113.1", 1, "shop.example")
+	b.blocked(10, "19 of 20 on a site that had its share")
+	b.guess("203.0.113.1", 18, "shop.example")
+	b.blocked(10, "19 on another site")
+	b.guess("203.0.113.1", 1, "shop.example")
+	b.blocked(11, "20 on another site")
+	b.protected()
+
+	// 20 sites, 20 more, then the 10 last ones that are told apart and all others together.
+	b = newBench(t, blockPolicy(func(p *Policy) { p.Blocking.LoginMaxNewPerSite = 1 }))
+	for i := range 15 {
+		b.guess(addrN(i), 100, subdomains(100)...)
+	}
+	b.blocked(3, "more sites than are told apart")
+}
+
+func TestLoginBlocksHaveATotal(t *testing.T) {
+	b := newBench(t, blockPolicy(func(p *Policy) { p.Blocking.LoginMaxTotal = 25; p.Durations = []int64{86400} }))
+	for i := range 40 {
+		b.guess(addrN(i), 20, "shop.example")
+		b.now = b.now.Add(2 * time.Minute)
+	}
+	b.blocked(25, "never too many at a time, too many together")
+	b.protected()
+
+	b = newBench(t, blockPolicy(func(p *Policy) { p.Blocking.LoginMaxNew = 0 }))
+	b.guess("203.0.113.1", 100, "shop.example")
+	b.blocked(0, "switched off by the policy")
+	b.protected()
+}
+
+func TestOtherEvidenceIsNotLimitedByLogins(t *testing.T) {
+	b := newBench(t, blockPolicy(nil))
+	for i := range 11 {
+		b.guess(addrN(i), 20, "shop.example")
+	}
+	b.blocked(10, "the share of the site")
+	b.attack(addrN(10)) // listed for its logins
+	b.guess("203.0.113.1", 19, "shop.example")
+	b.attack("203.0.113.1")
+	b.blocked(12, "attacks besides the logins")
+	for _, d := range b.decisions() {
+		if d.HeldBy == HeldLogins && d.EndedBy != EndedProven {
+			t.Fatalf("%+v", d)
+		}
+	}
+}
+
+func TestGuessingGoesOnUntilThereIsRoom(t *testing.T) {
+	b := newBench(t, blockPolicy(nil))
+	for i := range 11 {
+		b.guess(addrN(i), 20, "shop.example")
+	}
+	for range 11 {
+		b.now = b.now.Add(time.Minute)
+		b.guess(addrN(10), 3, "shop.example")
+	}
+	b.blocked(11, "ten minutes later")
+	if n := len(b.decisions()); n != 12 {
+		t.Fatalf("%d decisions", n)
+	}
+}
+
+func TestARestartKeepsTheShareOfASite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ips-state.json")
+	b := newBench(t, blockPolicy(nil))
+	for i := range 10 {
+		b.guess(addrN(i), 20, "shop.example")
+	}
+	if err := b.e.Save(path, false); err != nil {
+		t.Fatal(err)
+	}
+	r := newBench(t, blockPolicy(nil))
+	r.now = b.now.Add(time.Minute)
+	if err := r.e.Load(path); err != nil {
+		t.Fatal(err)
+	}
+	r.guess("203.0.113.1", 20, "shop.example")
+	r.blocked(0, "after a restart")
+	r.guess("203.0.113.2", 20, "other.example")
+	r.blocked(1, "another site")
+	r.protected()
+}
+
+// TestAFullListOpensTheBreaker: 100 networks of 50 addresses stay below its other limits.
+func TestAFullListOpensTheBreaker(t *testing.T) {
+	b := newBench(t, blockPolicy(func(p *Policy) { p.Durations = []int64{86400} }))
+	for i := range maxBlocks {
+		b.attack(fmt.Sprintf("2001:db8:%x:%x::1", i/50, i%50))
+		if i%50 == 49 {
+			b.now = b.now.Add(20 * time.Second)
+		}
+	}
+	b.blocked(maxBlocks, "full")
+	if st := b.e.Status(); st.BreakerAt != 0 {
+		t.Fatalf("%+v", st)
+	}
+	b.guess("203.0.113.1", 20, "shop.example")
+	if st := b.e.Status(); st.BreakerAt != 0 {
+		t.Fatalf("opened by logins: %+v", st)
+	}
+	b.attack("203.0.113.2")
+	if st := b.e.Status(); st.BreakerAt != b.now.Unix() {
+		t.Fatalf("nobody is told: %+v", st)
+	}
+}
+
 func TestHoldLetsEverybodyIn(t *testing.T) {
 	b := newBench(t, blockPolicy(nil))
 	b.attack("203.0.113.1")
@@ -289,6 +456,9 @@ func TestParseBlockPolicy(t *testing.T) {
 		"no start":               func(p *Policy) { p.Blocking.Since = 0 },
 		"no breaker":             func(p *Policy) { p.Blocking.MaxNew = 100000 },
 		"no total":               func(p *Policy) { p.Blocking.MaxTotal = 1000000 },
+		"logins of a site":       func(p *Policy) { p.Blocking.LoginMaxNewPerSite = -1 },
+		"logins":                 func(p *Policy) { p.Blocking.LoginMaxNew = 501 },
+		"logins at once":         func(p *Policy) { p.Blocking.LoginMaxTotal = 5000 },
 		"no timeout":             func(p *Policy) { p.Blocking.APITimeout = 0 },
 		"longer than a week":     func(p *Policy) { p.Durations = []int64{3600, 8 * 86400} },
 	} {

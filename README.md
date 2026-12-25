@@ -512,9 +512,10 @@ can send requests they know nothing about, so an address is only blocked for evi
 
 This lets many attackers through, on purpose: blocking a visitor who did nothing is worse. Two things it cannot tell: a
 service that requests addresses for others (web hooks, monitoring) and does not clean them up can be made to look like an
-attacker, and a site can make its own visitors log in to itself over and over. Observing decides alike, so the
-list shows beforehand who would be blocked. An address that is a proxy or a load balancer in front of the server belongs
-into the allow list or into `trusted_proxies`: all its visitors share it.
+attacker, and a site can make its own visitors log in to itself over and over, which is why blocks for logins alone have
+limits (see below). Observing decides alike, so the list shows beforehand who would be blocked. An address that is a proxy
+or a load balancer in front of the server belongs into the allow list or into `trusted_proxies`: all its visitors share
+it.
 
 ### How they are blocked
 
@@ -528,6 +529,9 @@ into the allow list or into `trusted_proxies`: all its visitors share it.
 - **Circuit breaker.** After 50 new addresses in 10 minutes, or 1,000 at once, no further address is blocked until
   somebody starts blocking again in the panel. The addresses blocked until then stay blocked for their time. An IPv6
   /48 counts as one address, and no more than 50 of its /64 are blocked. The numbers come with the policy.
+- **Limits for logins.** Addresses blocked for logins alone do not count for the circuit breaker, so that no site can open
+  it with its own visitors. They have limits of their own: 10 new ones in 10 minutes because of one site, 50 because of
+  all sites, and 500 at once. Above that they are listed as `held_by: logins`, and everything else goes on.
 - **No API, no blocking.** If the API did not answer for 5 minutes the list is emptied, and nobody is blocked until it
   answers again.
 - **Restarts.** The list is empty when the agent starts and when it stops. Only a new attack blocks an address again.
