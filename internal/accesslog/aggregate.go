@@ -339,7 +339,7 @@ func (a *Aggregator) Add(domain string, e *Entry) {
 		a.req = Request{Addr: c.Addr, At: at, Site: domain, Path: path, Target: e.Target, Matches: a.matches, Login: login}
 		if login || len(a.matches) > 0 {
 			a.req.Direct = e.direct && !c.Proxied
-			a.req.Deliberate = deliberate(e, ua, login, domain)
+			a.req.Deliberate = deliberate(e, login, domain)
 		}
 		a.OnRequest(&a.req)
 	}

@@ -336,24 +336,22 @@ func (h Host) ProcessNames(wanted map[uint64]bool, budget time.Duration) (found 
 	return found, true
 }
 
-// PortOwners returns the names of the programs that listen on the given TCP ports, on any address but loopback. A
-// program that cannot be found is "".
-func (h Host) PortOwners(ports []uint16) map[uint16][]string {
-	inodes := map[uint64]uint16{}
+// PortOwners returns the names of the programs that answer on a TCP or UDP port, on any address but loopback, sorted. A
+// program that cannot be found (the kernel itself, for a VPN) is "".
+func (h Host) PortOwners(protocol string, port uint16) []string {
 	wanted := map[uint64]bool{}
 	for _, s := range h.Sockets() {
-		if s.Protocol == "tcp" && s.State == stateListen && !s.Local.Addr().IsLoopback() && slices.Contains(ports, s.Local.Port()) {
-			inodes[s.Inode], wanted[s.Inode] = s.Local.Port(), true
+		if s.Protocol == protocol && (protocol == "udp" || s.State == stateListen) && !s.Local.Addr().IsLoopback() && s.Local.Port() == port {
+			wanted[s.Inode] = true
 		}
 	}
 	names, _ := h.ProcessNames(wanted, ProcessScanBudget)
-	out := map[uint16][]string{}
-	for ino, p := range inodes {
-		if !slices.Contains(out[p], names[ino]) {
-			out[p] = append(out[p], names[ino])
-		}
+	var out []string
+	for ino := range wanted {
+		out = append(out, names[ino])
 	}
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // CleanProcessName trims the comm newline and replaces control characters and invalid UTF-8 with "?".

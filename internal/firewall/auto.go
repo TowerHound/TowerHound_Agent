@@ -24,8 +24,14 @@ const (
 	MaxAuto = 5000
 )
 
-// AutoPorts are the only ports the table can close.
-var AutoPorts = []uint16{80, 443}
+// AutoPort is a port of the web servers.
+type AutoPort struct {
+	Protocol string // tcp | udp
+	Port     uint16
+}
+
+// AutoPorts are the only ports the table can close. UDP 443 is HTTP/3.
+var AutoPorts = []AutoPort{{"tcp", 80}, {"tcp", 443}, {"udp", 443}}
 
 // AutoEntry is a blocked source: an IPv4 address or an IPv6 /64.
 type AutoEntry struct {
@@ -35,7 +41,7 @@ type AutoEntry struct {
 
 // CompileAuto renders the list as one nft transaction that replaces the table. Entries that are over are left out; an
 // empty list only removes the table.
-func CompileAuto(entries []AutoEntry, ports []uint16, now time.Time) (string, error) {
+func CompileAuto(entries []AutoEntry, ports []AutoPort, now time.Time) (string, error) {
 	var sets [2][]string
 	for _, e := range entries {
 		left := min(e.Until.Sub(now), AutoLease)
@@ -57,7 +63,7 @@ func CompileAuto(entries []AutoEntry, ports []uint16, now time.Time) (string, er
 	}
 	for _, p := range ports {
 		if !slices.Contains(AutoPorts, p) {
-			return "", fmt.Errorf("port %d must not be closed automatically", p)
+			return "", fmt.Errorf("%s port %d must not be closed automatically", p.Protocol, p.Port)
 		}
 	}
 	var b strings.Builder
@@ -67,9 +73,9 @@ func CompileAuto(entries []AutoEntry, ports []uint16, now time.Time) (string, er
 	}
 	fmt.Fprintf(&b, "table %s %s {\n", TableFamily, AutoTableName)
 	var rules strings.Builder
-	list := make([]PortRange, len(ports))
-	for i, p := range ports {
-		list[i] = PortRange{p, p}
+	list := map[string][]PortRange{}
+	for _, p := range ports {
+		list[p.Protocol] = append(list[p.Protocol], PortRange{p.Port, p.Port})
 	}
 	for i, f := range []struct{ name, typ, match string }{
 		{"block4", "ipv4_addr", "ip saddr"},
@@ -81,9 +87,10 @@ func CompileAuto(entries []AutoEntry, ports []uint16, now time.Time) (string, er
 			continue
 		}
 		fmt.Fprintf(&b, "\tset %s {\n\t\ttype %s\n\t\tflags timeout\n\t\telements = {\n\t\t\t%s\n\t\t}\n\t}\n", f.name, f.typ, strings.Join(sets[i], ",\n\t\t\t"))
-		fmt.Fprintf(&rules, "\t\ttcp dport %s %s @%s drop\n", portSet(list), f.match, f.name)
-		if slices.Contains(ports, 443) {
-			fmt.Fprintf(&rules, "\t\tudp dport 443 %s @%s drop\n", f.match, f.name) // HTTP/3
+		for _, proto := range []string{"tcp", "udp"} {
+			if len(list[proto]) > 0 {
+				fmt.Fprintf(&rules, "\t\t%s dport %s %s @%s drop\n", proto, portSet(list[proto]), f.match, f.name)
+			}
 		}
 	}
 	fmt.Fprintf(&b, "\tchain input {\n\t\ttype filter hook input priority %d; policy accept;\n\t\tiifname \"lo\" accept\n%s\t}\n}\n", AutoChainPriority, rules.String())
@@ -91,7 +98,7 @@ func CompileAuto(entries []AutoEntry, ports []uint16, now time.Time) (string, er
 }
 
 // LoadAuto replaces the list of automatically blocked addresses. It is refused while the firewall is switched off here.
-func (m *Manager) LoadAuto(ctx context.Context, entries []AutoEntry, ports []uint16) *Error {
+func (m *Manager) LoadAuto(ctx context.Context, entries []AutoEntry, ports []AutoPort) *Error {
 	unlock, err := m.lock()
 	if err != nil {
 		return fail(CodeNft, "firewall state is not available: %v", err)

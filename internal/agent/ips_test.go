@@ -54,7 +54,7 @@ func TestAttackScoring(t *testing.T) {
 		stamp := time.Now().UTC().Format("02/Jan/2006:15:04:05 +0000")
 		for i := range 30 {
 			for _, ip := range []string{"203.0.113.5", "203.0.113.9"} { // .9 is a panel user
-				lines = append(lines, fmt.Sprintf(`%s - - [%s] "GET /p%d?id=1%%27%%20or%%20%%271%%27=%%271 HTTP/1.1" 403 10 "-" "sqlmap/1.8"`, ip, stamp, i))
+				lines = append(lines, fmt.Sprintf(`%s - - [%s] "GET /../p%d?id=1%%27%%20or%%20%%271%%27=%%271 HTTP/1.1" 403 10 "-" "sqlmap/1.8"`, ip, stamp, i))
 			}
 		}
 		appendLog(t, logPath, lines...)

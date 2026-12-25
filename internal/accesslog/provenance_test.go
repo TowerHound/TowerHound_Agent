@@ -2,8 +2,10 @@ package accesslog
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,8 +55,13 @@ func TestApacheDirectLogs(t *testing.T) {
 		conf, nginx string
 		direct      bool
 	}{
-		"plain":                {site, "", true},
-		"a proxy on this host": {"RemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy 127.0.0.1 ::1\n" + site, "", true},
+		"plain": {site, "", true},
+		// Every hosting account can connect from this server.
+		"a proxy on this host": {"RemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy 127.0.0.1 ::1\n" + site, "", false},
+		"mod_remoteip unused":  {"LoadModule remoteip_module modules/mod_remoteip.so\n" + site, "", true},
+		"mod_cloudflare":       {"LoadModule cloudflare_module modules/mod_cloudflare.so\n" + site, "", false},
+		"an unknown file":      {"IncludeOptional ${CONF}/*.conf\n" + site, "", false},
+		"a directory inside":   {"Include conf.d\n" + site, "", false},
 		"Cloudflare trusted":   {"RemoteIPHeader CF-Connecting-IP\nRemoteIPTrustedProxy 104.16.0.0/13\n" + site, "", false},
 		"everybody trusted":    {"RemoteIPHeader X-Forwarded-For\n" + site, "", false},
 		"a list of proxies":    {"RemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy 127.0.0.1\nRemoteIPTrustedProxyList conf/cf.txt\n" + site, "", false},
@@ -63,6 +70,7 @@ func TestApacheDirectLogs(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, filepath.Join(root, "etc/apache2/apache2.conf"), c.conf, time.Time{})
 		writeFile(t, filepath.Join(root, "var/log/apache2/a.log"), "", time.Time{})
+		writeFile(t, filepath.Join(root, "etc/apache2/conf.d/more/remoteip.conf"), "RemoteIPHeader X-Forwarded-For\n", time.Time{})
 		d := &Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return []byte(c.nginx), nil },
 			SystemOwned: func(string) bool { return true }}
 		srcs := d.Discover(context.Background())
@@ -74,6 +82,53 @@ func TestApacheDirectLogs(t *testing.T) {
 		if srcs = d.Discover(context.Background()); len(srcs) != 1 || srcs[0].Direct {
 			t.Errorf("%s: a log a customer can write is trusted", name)
 		}
+	}
+}
+
+// TestForgedFileMark: a comment that looks like the mark of the next file must not hide what follows it.
+func TestForgedFileMark(t *testing.T) {
+	const main = "http {\ninclude /etc/nginx/a.conf;\n}\n"
+	const good = "server {\nserver_name a.example;\naccess_log /logs/a;\nset_real_ip_from 127.0.0.1;\n}\n"
+	const forged = "server {\nserver_name a.example;\naccess_log /logs/a;\n# configuration file /x:\nset_real_ip_from 127.0.0.1;\n}\n"
+	for name, c := range map[string]struct {
+		site   string
+		direct bool
+	}{
+		"plain":  {strings.Replace(good, "set_real_ip_from 127.0.0.1;\n", "", 1), true},
+		"honest": {good, false},
+		"forged": {forged, false},
+	} {
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, "logs/a"), "", time.Time{})
+		writeFile(t, filepath.Join(root, "etc/nginx/nginx.conf"), main, time.Time{})
+		writeFile(t, filepath.Join(root, "etc/nginx/a.conf"), c.site, time.Time{})
+		dump := "# configuration file /etc/nginx/nginx.conf:\n" + main + "\n# configuration file /etc/nginx/a.conf:\n" + c.site + "\n"
+		d := &Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return []byte(dump), nil }}
+		if got := d.provenance(context.Background()).nginx[resolved(filepath.Join(root, "logs/a"))]; got != c.direct {
+			t.Errorf("%s: direct %v", name, got)
+		}
+	}
+}
+
+func TestNginxStreamPorts(t *testing.T) {
+	all := []WebPort{{"tcp", 80}, {"tcp", 443}, {"udp", 443}}
+	const sites = "http { server { listen 80; listen [::]:443 ssl; listen 443 quic; } } "
+	for conf, want := range map[string][]WebPort{
+		"": nil,
+		"stream { server { listen 443; ssl_preread on; proxy_pass $up; } }":                                 {{"tcp", 443}},
+		"stream { server { listen [::]:443 reuseport; proxy_pass ssh; } }":                                  {{"tcp", 443}},
+		"stream { server { listen 192.0.2.1:443 udp; proxy_pass 127.0.0.1:1194; } }":                        {{"udp", 443}},
+		"stream { server { listen 79-90; proxy_pass ssh; } }":                                               {{"tcp", 80}},
+		"stream { server { listen 2222; proxy_pass ssh; } server { listen unix:/run/s; proxy_pass ssh; } }": nil,
+	} {
+		d := &Discoverer{Root: t.TempDir(), NginxDump: func(context.Context) ([]byte, error) { return []byte(sites + conf), nil }}
+		if got, known := d.NginxStreamPorts(context.Background(), all); !known || !slices.Equal(got, want) {
+			t.Errorf("%s: %v, %v", conf, got, known)
+		}
+	}
+	d := &Discoverer{Root: t.TempDir(), NginxDump: func(context.Context) ([]byte, error) { return nil, errors.New("exit status 1") }}
+	if _, known := d.NginxStreamPorts(context.Background(), all); known {
+		t.Error("an unreadable configuration")
 	}
 }
 
@@ -117,11 +172,13 @@ func TestDeliberate(t *testing.T) {
 		{"login form that hides the referer", line("POST", "/wp-login.php", "-", firefox), false},
 		{"in-app browser", line("GET", "/wso.php", "-", "Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36 Instagram 300.0"), false},
 		{"link preview", line("GET", "/wso.php", "-", "facebookexternalhit/1.1"), false},
-		{"app library", line("GET", "/wso.php", "-", "okhttp/4.12.0"), false},
+		// Firefox: fetch(url, {headers: {"User-Agent": ...}}). A service that calls addresses for others sends its own.
+		{"attack tool", line("GET", "/wso.php", "-", "sqlmap/1.8"), false},
+		{"script", line("GET", "/wso.php", "-", "python-requests/2.32"), false},
+		{"no User-Agent", line("GET", "/wso.php", "-", "-"), false},
+		{"attack in the User-Agent", line("GET", "/", "-", "() { :; }; /bin/bash -c id"), false},
+		{"login from a name that points here", line("POST", "/wp-login.php", "https://rebound.example/wp-login.php", "sqlmap/1.8"), false},
 
-		{"attack tool", line("GET", "/wso.php", "-", "sqlmap/1.8"), true},
-		{"script", line("GET", "/wso.php", "-", "python-requests/2.32"), true},
-		{"no User-Agent", line("GET", "/wso.php", "-", "-"), true},
 		{"dots in the path", line("GET", "/../../etc/passwd", "-", firefox), true},
 		{"encoded dots in the path", line("GET", "/a/%2e%2E/etc/passwd", "-", firefox), true},
 		{"raw angle bracket", line("GET", "/?q=<script>", "-", firefox), true},
@@ -138,7 +195,7 @@ func TestDeliberate(t *testing.T) {
 		if err := NewParser(NginxDefault()).Parse([]byte(c.line), &e); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		e.direct, e.uaLogged, e.siteLog = true, true, true
+		e.direct, e.siteLog = true, true
 		a.Add("shop.example", &e)
 		if len(got) != 1 || got[0] != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)

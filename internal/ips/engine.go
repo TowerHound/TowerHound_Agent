@@ -40,7 +40,17 @@ const (
 
 	// sourceBits is what stands for one visitor in IPv6: whoever has one address of a /64 has all of it.
 	sourceBits = 64
+	// networkBits is what the circuit breaker counts as one: a /48 is what a single customer gets, and it has 65,536 /64.
+	networkBits = 48
 )
+
+// network returns what an address counts as for the circuit breaker: itself, for IPv6 the first address of its /48.
+func network(a netip.Addr) netip.Addr {
+	if p, err := a.Prefix(networkBits); err == nil && a.Is6() {
+		return p.Addr()
+	}
+	return a
+}
 
 // source returns what an address is judged as: itself, for IPv6 the first address of its /64.
 func source(a netip.Addr) netip.Addr {
@@ -203,7 +213,7 @@ type Engine struct {
 	sweptAt  int64
 	dropped  int64
 	// Block mode only.
-	recent    []int64 // when addresses were blocked, inside the window of the circuit breaker
+	recent    map[netip.Addr]int64 // networks with a new block inside the window of the circuit breaker → when
 	breakerAt int64
 	hold      string // see Hold
 	version   int64  // changes with the list of blocked addresses
@@ -449,7 +459,7 @@ func (e *Engine) Observe(r *accesslog.Request) {
 		if b != nil {
 			e.end(addr, b, EndedProven)
 		}
-		e.decide(addr, sus, &sus.proven, score, now, e.heldNow())
+		e.decide(addr, sus, &sus.proven, score, now, e.heldNow(addr))
 	} else if b == nil {
 		if score, ok := e.score(&sus.all, now); ok {
 			e.decide(addr, sus, &sus.all, score, now, sus.heldBy())
@@ -458,16 +468,31 @@ func (e *Engine) Observe(r *accesslog.Request) {
 }
 
 // heldNow returns why not even a proven attacker is blocked now ("" = it is).
-func (e *Engine) heldNow() string {
+func (e *Engine) heldNow(a netip.Addr) string {
 	switch {
 	case e.pol.Mode != ModeBlock:
 		return ""
 	case e.hold != "":
 		return HeldFirewall
-	case e.breakerAt != 0:
+	case e.breakerAt != 0 || e.crowded(a):
 		return HeldBreaker
 	}
 	return ""
+}
+
+// crowded reports whether as many addresses of an IPv6 /48 are blocked as the circuit breaker allows together. It stops
+// for this network only: whoever owns one could otherwise fill the list, or open the circuit breaker for everybody.
+func (e *Engine) crowded(a netip.Addr) bool {
+	if !a.Is6() {
+		return false
+	}
+	n, net := 0, network(a)
+	for b, r := range e.blocks {
+		if r.Blocked && network(b) == net {
+			n++
+		}
+	}
+	return n >= e.pol.Blocking.MaxNew
 }
 
 // add puts a request into a track.
@@ -654,22 +679,25 @@ func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, score int, now int
 	e.changed, e.urgent = true, true
 	if d.Blocked {
 		e.version++
-		e.trip(now)
+		e.trip(a, now)
 	}
 }
 
 // trip opens the circuit breaker when the address just blocked was the last one the policy allows.
-func (e *Engine) trip(now int64) {
+func (e *Engine) trip(a netip.Addr, now int64) {
 	b := e.pol.Blocking
-	e.recent = slices.DeleteFunc(e.recent, func(at int64) bool { return at <= now-b.NewWindow })
-	e.recent = append(e.recent, now)
-	total := 0
-	for _, r := range e.blocks {
+	maps.DeleteFunc(e.recent, func(_ netip.Addr, at int64) bool { return at <= now-b.NewWindow })
+	if e.recent == nil {
+		e.recent = map[netip.Addr]int64{}
+	}
+	e.recent[network(a)] = now
+	total := map[netip.Addr]bool{}
+	for a, r := range e.blocks {
 		if r.Blocked {
-			total++
+			total[network(a)] = true
 		}
 	}
-	if len(e.recent) >= b.MaxNew || total >= b.MaxTotal {
+	if len(e.recent) >= b.MaxNew || len(total) >= b.MaxTotal {
 		e.breakerAt = now
 	}
 }
@@ -863,7 +891,7 @@ type stateFile struct {
 	Mode      string                 `json:"mode"` // "" = written by a version that only observed
 	Since     int64                  `json:"since,omitempty"`
 	BreakerAt int64                  `json:"breaker_at,omitempty"`
-	Recent    []int64                `json:"recent,omitempty"`
+	Recent    map[netip.Addr]int64   `json:"recent,omitempty"`
 	Blocks    []savedRecord          `json:"blocks"`
 	Done      []savedRecord          `json:"done"`
 	Offences  map[netip.Addr]offence `json:"offences"`
@@ -881,7 +909,7 @@ func (e *Engine) Save(path string, force bool) error {
 		e.mu.Unlock()
 		return nil
 	}
-	f := stateFile{Mode: e.pol.Mode, Since: e.pol.since(), BreakerAt: e.breakerAt, Recent: slices.Clone(e.recent), Blocks: []savedRecord{}, Done: []savedRecord{}, Offences: maps.Clone(e.offences)}
+	f := stateFile{Mode: e.pol.Mode, Since: e.pol.since(), BreakerAt: e.breakerAt, Recent: maps.Clone(e.recent), Blocks: []savedRecord{}, Done: []savedRecord{}, Offences: maps.Clone(e.offences)}
 	for _, r := range e.blocks {
 		f.Blocks = append(f.Blocks, savedRecord{r.Decision, r.sent == r.seq})
 	}

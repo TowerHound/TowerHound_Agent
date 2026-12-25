@@ -2,6 +2,7 @@ package ips
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"path/filepath"
 	"testing"
@@ -177,6 +178,27 @@ func TestCircuitBreakerCountsAWindowAndATotal(t *testing.T) {
 		b.now = b.now.Add(13 * time.Second) // 47 in ten minutes
 	}
 	b.blocked(120, "never too many at a time, too many together")
+}
+
+// TestOneIPv6NetworkDoesNotOpenTheBreaker: whoever has a /48 has 65,536 /64 to attack from.
+func TestOneIPv6NetworkDoesNotOpenTheBreaker(t *testing.T) {
+	b := newBench(t, blockPolicy(nil))
+	for i := range 200 {
+		b.attack(fmt.Sprintf("2001:db8:1:%x::1", i))
+	}
+	b.blocked(50, "one /48")
+	if st := b.e.Status(); st.BreakerAt != 0 {
+		t.Fatalf("%+v", st)
+	}
+	b.attack("203.0.113.1")
+	b.attack("2001:db8:2::1")
+	b.blocked(52, "other attackers")
+	for i := range 48 {
+		b.attack(fmt.Sprintf("2001:db8:%x::1", 0x100+i))
+	}
+	if st := b.e.Status(); st.BreakerAt == 0 {
+		t.Fatal("51 networks did not open it")
+	}
 }
 
 func TestHoldLetsEverybodyIn(t *testing.T) {

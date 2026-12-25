@@ -763,13 +763,17 @@ func (m *Manager) Off(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
+	m.autoLoaded = true // loaded by the agent, this is another process
 	s, err := m.load()
 	if err != nil {
-		return err
+		// Both tables can go all the same. The agent loads neither again without a readable state.
+		if gone := errors.Join(m.dropAuto(ctx), m.NFT.Delete(ctx)); gone != nil {
+			return errors.Join(err, gone)
+		}
+		return fmt.Errorf("the rules and the blocked addresses were removed, but the switch cannot be stored: %w", err)
 	}
 	s.LocalOff = true
 	s.Suspended = ""
-	m.autoLoaded = true // loaded by the agent, this is another process
 	m.suspend(ctx, s, ReasonLocal)
 	if s.Suspended != ReasonLocal {
 		_ = m.save(s)

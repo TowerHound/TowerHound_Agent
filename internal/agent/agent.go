@@ -100,12 +100,14 @@ type Agent struct {
 	ipsLoaded     int64 // version of the list in the firewall; this and the next ones: traffic loop only
 	ipsLoadedAt   time.Time
 	ipsListed     int // addresses in it
-	ipsPorts      []uint16
+	ipsPorts      []firewall.AutoPort
 	ipsLoadFailed time.Time
 	ipsWokeAt     time.Time
 	webPortsMu    sync.Mutex
-	webPorts      []uint16
+	webPorts      []firewall.AutoPort
 	webPortsAt    time.Time
+	streamPorts   []accesslog.WebPort // passed on by nginx to something else; see nginxPasses
+	streamAt      time.Time           // zero = not known
 
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one

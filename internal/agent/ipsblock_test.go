@@ -90,11 +90,12 @@ func (b *blockBench) contact(ago time.Duration) {
 	b.a.contact.Store(&at)
 }
 
-func (b *blockBench) send(ip, ua string) {
+// send logs an attack: with the path no browser sends that is proof, else a page elsewhere may have caused it.
+func (b *blockBench) send(ip, dir, ua string) {
 	b.t.Helper()
 	stamp := time.Now().UTC().Format("02/Jan/2006:15:04:05 +0000")
 	for _, shell := range []string{"wso", "alfa", "c99", "r57"} {
-		appendLog(b.t, b.log, fmt.Sprintf(`%s - - [%s] "GET /%s.php HTTP/1.1" 404 10 "-" "%s"`, ip, stamp, shell, ua))
+		appendLog(b.t, b.log, fmt.Sprintf(`%s - - [%s] "GET %s%s.php HTTP/1.1" 404 10 "-" "%s"`, ip, stamp, dir, shell, ua))
 	}
 	b.a.trafficTick(context.Background())
 }
@@ -119,13 +120,14 @@ func (b *blockBench) heldBy(ip string) string {
 }
 
 const (
+	byHand     = "/../"
 	attackTool = "sqlmap/1.8"
 	aBrowser   = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 )
 
 func TestAttackerIsBlocked(t *testing.T) {
 	b := newBlockBench(t, pleskSite(""))
-	b.send("203.0.113.5", attackTool)
+	b.send("203.0.113.5", byHand, attackTool)
 	b.blocked("203.0.113.5", true, "an attack tool")
 	info, _ := b.a.ipsInfo(context.Background())
 	if info.Mode != ips.ModeBlock || info.Blocking.OffBy != "" || info.Blocking.Listed != 1 || !info.Decisions[0].Blocked {
@@ -136,7 +138,7 @@ func TestAttackerIsBlocked(t *testing.T) {
 	default:
 		t.Fatal("the panel is not told at once")
 	}
-	b.send("203.0.113.9", attackTool)
+	b.send("203.0.113.9", byHand, attackTool)
 	b.blocked("203.0.113.9", false, "a panel user")
 	b.a.unblockAll()
 	b.blocked("203.0.113.5", false, "the agent stops")
@@ -146,7 +148,7 @@ func TestAttackerIsBlocked(t *testing.T) {
 // themselves. Cloudflare's networks are open to everybody.
 func TestForgedAddressIsNotBlocked(t *testing.T) {
 	b := newBlockBench(t, pleskSite("set_real_ip_from 104.16.0.0/13; real_ip_header CF-Connecting-IP;"))
-	b.send("203.0.113.5", attackTool)
+	b.send("203.0.113.5", byHand, attackTool)
 	b.blocked("203.0.113.5", false, "the address in a header")
 	if by := b.heldBy("203.0.113.5"); by != ips.HeldProxy {
 		t.Fatalf("held by %q", by)
@@ -156,31 +158,33 @@ func TestForgedAddressIsNotBlocked(t *testing.T) {
 // TestVisitorOfAnotherSiteIsNotBlocked: images on a page elsewhere make its visitor's browser request web shells.
 func TestVisitorOfAnotherSiteIsNotBlocked(t *testing.T) {
 	b := newBlockBench(t, pleskSite(""))
-	b.send("203.0.113.5", aBrowser)
-	b.blocked("203.0.113.5", false, "a browser")
-	if by := b.heldBy("203.0.113.5"); by != ips.HeldPage {
-		t.Fatalf("held by %q", by)
+	for ip, ua := range map[string]string{"203.0.113.5": aBrowser, "203.0.113.6": attackTool, "203.0.113.7": "-"} {
+		b.send(ip, "/", ua) // a script on the page chooses the User-Agent
+		b.blocked(ip, false, ua)
+		if by := b.heldBy(ip); by != ips.HeldPage {
+			t.Fatalf("%s held by %q", ua, by)
+		}
 	}
 }
 
 func TestEverybodyIsLetInWithoutTheAPI(t *testing.T) {
 	ctx := context.Background()
 	b := newBlockBench(t, pleskSite(""))
-	b.send("203.0.113.5", attackTool)
+	b.send("203.0.113.5", byHand, attackTool)
 	b.contact(4 * time.Minute)
 	b.a.trafficTick(ctx)
 	b.blocked("203.0.113.5", true, "four minutes")
 	b.contact(6 * time.Minute)
 	b.a.trafficTick(ctx)
 	b.blocked("203.0.113.5", false, "six minutes")
-	b.send("203.0.113.6", attackTool)
+	b.send("203.0.113.6", byHand, attackTool)
 	b.blocked("203.0.113.6", false, "an attack without the API")
 	if info, _ := b.a.ipsInfo(ctx); info.Blocking.OffBy != blockOffAPI || info.Decisions[0].EndedBy != blockOffAPI {
 		t.Fatalf("%+v", info)
 	}
 	b.contact(0)
 	b.a.trafficTick(ctx)
-	b.send("203.0.113.6", attackTool)
+	b.send("203.0.113.6", byHand, attackTool)
 	b.blocked("203.0.113.6", true, "the API is back")
 }
 
@@ -198,10 +202,10 @@ func TestLocalSwitchesEndBlocking(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBlockBench(t, pleskSite(""))
-			b.send("203.0.113.5", attackTool)
+			b.send("203.0.113.5", byHand, attackTool)
 			b.blocked("203.0.113.5", true, "before")
 			c.off(b)
-			b.send("203.0.113.6", attackTool)
+			b.send("203.0.113.6", byHand, attackTool)
 			b.nft.fail = nil
 			b.a.trafficTick(ctx)
 			b.blocked("203.0.113.5", false, "after")
@@ -213,25 +217,55 @@ func TestLocalSwitchesEndBlocking(t *testing.T) {
 	}
 }
 
-// TestPortsOfRemoteAccessStayOpen: SSH on port 443 is a common way around strict networks.
+// TestPortsOfRemoteAccessStayOpen: SSH or a VPN on port 443 is a common way around strict networks.
 func TestPortsOfRemoteAccessStayOpen(t *testing.T) {
-	b := newBlockBench(t, pleskSite(""))
-	root := b.a.MetricsHost.Root
-	listener := func(pid, name, port, inode string) string {
-		fd := filepath.Join(root, "proc", pid, "fd")
-		os.MkdirAll(fd, 0o755)
-		os.WriteFile(filepath.Join(root, "proc", pid, "comm"), []byte(name+"\n"), 0o644)
-		os.Symlink("socket:["+inode+"]", filepath.Join(fd, "3"))
-		return "   0: 00000000:" + port + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 " + inode + " 1 0 100 0 0 10 0\n"
-	}
-	table := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
-		listener("101", "nginx", "0050", "5001") + listener("102", "sshd", "01BB", "5002")
-	os.MkdirAll(filepath.Join(root, "proc/net"), 0o755)
-	os.WriteFile(filepath.Join(root, "proc/net/tcp"), []byte(table), 0o644)
-	b.a.webPortsAt = time.Time{}
-	b.send("203.0.113.5", attackTool)
-	b.blocked("203.0.113.5", true, "on port 80")
-	if strings.Contains(b.nft.auto, "443") || !strings.Contains(b.nft.auto, "tcp dport 80 ") {
-		t.Fatalf("port 443 belongs to sshd:\n%s", b.nft.auto)
+	const stream = "stream { server { listen 443; ssl_preread on; proxy_pass $upstream; } }"
+	const t443, u443 = "tcp dport 443", "udp dport 443"
+	for name, c := range map[string]struct {
+		tcp, udp string // who has port 443
+		nginx    string
+		want     string // the rule for port 443
+	}{
+		"nginx":                {"nginx", "nginx", pleskSite(""), "both"},
+		"sshd":                 {"sshd", "", pleskSite(""), ""},
+		"sslh":                 {"sslh-select", "", pleskSite(""), ""},
+		"HAProxy":              {"haproxy", "", pleskSite(""), ""},
+		"nobody knows":         {"", "", pleskSite(""), ""},
+		"nginx passes it on":   {"nginx", "nginx", pleskSite("") + stream, ""},
+		"a VPN next to nginx":  {"nginx", "openvpn", pleskSite(""), "tcp"},
+		"nginx, broken config": {"nginx", "", "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBlockBench(t, pleskSite(""))
+			root := b.a.MetricsHost.Root
+			table := map[string]string{}
+			listener := func(proto, pid, name, port, state string) {
+				inode := "50" + pid
+				fd := filepath.Join(root, "proc", pid, "fd")
+				os.MkdirAll(fd, 0o755)
+				if name != "" {
+					os.WriteFile(filepath.Join(root, "proc", pid, "comm"), []byte(name+"\n"), 0o644)
+				}
+				os.Symlink("socket:["+inode+"]", filepath.Join(fd, "3"))
+				table[proto] += "   0: 00000000:" + port + " 00000000:0000 " + state + " 00000000:00000000 00:00000000 00000000     0        0 " + inode + " 1 0 100 0 0 10 0\n"
+			}
+			listener("tcp", "101", "apache2", "0050", "0A")
+			listener("tcp", "102", c.tcp, "01BB", "0A")
+			if c.udp != "" {
+				listener("udp", "103", c.udp, "01BB", "07")
+			}
+			os.MkdirAll(filepath.Join(root, "proc/net"), 0o755)
+			for proto, lines := range table {
+				os.WriteFile(filepath.Join(root, "proc/net", proto), []byte("  sl  local_address\n"+lines), 0o644)
+			}
+			b.a.AccessLogs.NginxDump = func(context.Context) ([]byte, error) { return []byte(c.nginx), nil }
+			b.a.webPortsAt = time.Time{}
+			b.send("203.0.113.5", byHand, attackTool)
+			b.blocked("203.0.113.5", true, "on port 80")
+			tcp, udp := strings.Contains(b.nft.auto, "tcp dport { 80, 443 }"), strings.Contains(b.nft.auto, u443)
+			if tcp != (c.want == "both" || c.want == "tcp") || udp != (c.want == "both") || strings.Contains(b.nft.auto, t443) {
+				t.Fatalf("want %q:\n%s", c.want, b.nft.auto)
+			}
+		})
 	}
 }

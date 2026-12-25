@@ -6,6 +6,8 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -18,7 +20,8 @@ import (
 //
 // nginx (set_real_ip_from) and Apache (mod_remoteip) can replace the connecting address with one from a header before
 // they write the log. Whoever connects from a network they trust then chooses the address in the log. Cloudflare's
-// networks are trusted that way on many servers, and anyone can connect from them (WARP, Workers).
+// networks are trusted that way on many servers, and anyone can connect from them (WARP, Workers). Trusting only this
+// server is no better: every hosting account on it can connect from here.
 
 // provenance holds the log files whose first address is known to be the connecting one.
 type provenance struct {
@@ -29,8 +32,11 @@ type provenance struct {
 // provenance reads the configuration of the web servers. Files it does not mention are not in the result.
 func (d *Discoverer) provenance(ctx context.Context) provenance {
 	dump := d.nginxDump(ctx)
-	direct, proxies := nginxDirectLogs(dump)
 	p := provenance{nginx: map[string]bool{}, apache: map[string]bool{}}
+	if !d.genuine(dump) {
+		return p
+	}
+	direct, proxies := nginxDirectLogs(dump)
 	for f, ok := range direct {
 		p.nginx[resolved(filepath.Join(d.Root, f))] = ok
 	}
@@ -46,7 +52,7 @@ func (d *Discoverer) provenance(ctx context.Context) provenance {
 		for _, l := range a.out {
 			f := resolved(l.Path)
 			was, known := p.apache[f]
-			p.apache[f] = !a.rewrites() && l.Format.startsWithPeer() && (was || !known)
+			p.apache[f] = !a.rewrites && l.Format.startsWithPeer() && (was || !known)
 		}
 	}
 	return p
@@ -93,6 +99,82 @@ func systemOwned(p string) bool {
 }
 
 var nginxFileMark = regexp.MustCompile(`(?m)^# configuration file (.+):$`)
+
+// genuine reports whether the parts of an `nginx -T` dump are the files they are named after. A comment that looks like
+// the mark of another file would otherwise move what follows it out of the server it belongs to; whoever may add
+// directives to their own site could hide set_real_ip_from that way.
+func (d *Discoverer) genuine(dump []byte) bool {
+	marks := nginxFileMark.FindAllSubmatchIndex(dump, -1)
+	for i, m := range marks {
+		end := len(dump)
+		if i+1 < len(marks) {
+			end = marks[i+1][0]
+		}
+		// nginx writes a line break after the mark and another one after the file.
+		fi, err := os.Stat(d.path(string(dump[m[2]:m[3]])))
+		if err != nil || fi.Size() != int64(end-m[1]-2) {
+			return false
+		}
+	}
+	return true
+}
+
+// WebPort is a port of the web servers.
+type WebPort struct {
+	Protocol string // tcp | udp
+	Port     uint16
+}
+
+// NginxStreamPorts returns which of the ports nginx passes on as they are (stream), to SSH or a VPN for example. known
+// is false when its configuration cannot be read.
+func (d *Discoverer) NginxStreamPorts(ctx context.Context, ports []WebPort) (stream []WebPort, known bool) {
+	dump := d.nginxDump(ctx)
+	if len(dump) == 0 || !d.genuine(dump) {
+		return nil, false
+	}
+	nginxStatements(dump, func(stack, stmt []string) {
+		if len(stmt) < 2 || stmt[0] != "listen" || !slices.Contains(stack, "stream") {
+			return
+		}
+		addr := stmt[1]
+		if i := strings.LastIndexByte(addr, ':'); i >= 0 {
+			addr = addr[i+1:]
+		}
+		lo, hi, isRange := strings.Cut(addr, "-")
+		if !isRange {
+			hi = lo
+		}
+		first, err1 := strconv.Atoi(lo)
+		last, err2 := strconv.Atoi(hi)
+		if err1 != nil || err2 != nil {
+			return // a socket file
+		}
+		for _, p := range ports {
+			if n := int(p.Port); n >= first && n <= last && (p.Protocol == "udp") == slices.Contains(stmt[2:], "udp") {
+				stream = append(stream, p)
+			}
+		}
+	})
+	return stream, true
+}
+
+// nginxStatements calls fn for every directive of a dump that ends with ";", with the names of the blocks around it.
+func nginxStatements(dump []byte, fn func(stack, stmt []string)) {
+	var stack, stmt []string
+	for _, t := range nginxExpanded(dump) {
+		switch t {
+		case "{":
+			stack, stmt = append(stack, strings.Join(stmt[:min(len(stmt), 1)], "")), nil
+		case "}":
+			stack, stmt = stack[:max(len(stack)-1, 0)], nil
+		case ";":
+			fn(stack, stmt)
+			stmt = nil
+		default:
+			stmt = append(stmt, t)
+		}
+	}
+}
 
 // nginxExpanded returns the tokens of an `nginx -T` dump with every include replaced by the files it names: the dump
 // lists the files one after the other, so what stands in an included file is not inside the block that includes it.
@@ -238,26 +320,14 @@ func nginxDirectLogs(dump []byte) (direct map[string]bool, proxies bool) {
 // ---- did they want the request? ----
 //
 // A page on another site can make its visitor's browser request any address here: an image, a link, a form that sends
-// itself. The visitor's address then stands in the log next to an attack they know nothing about. The page can leave out
-// the Referer, but it cannot change what the browser says it is or how it writes an address.
+// itself, a script. The visitor's address then stands in the log next to an attack they know nothing about. The page can
+// leave out the Referer and choose the User-Agent (Firefox lets fetch set it, for sites that allow it and for a name
+// that was pointed here after the page was loaded), but not how the browser writes an address.
 
-// tools are the script families attack tools are written in. Libraries of apps and of services that fetch addresses for
-// others (link previews, web hooks, HeadlessChrome) are not here: a third party can make those request something too.
-var tools = map[string]bool{"curl": true, "Wget": true, "python-requests": true, "python-urllib": true, "aiohttp": true,
-	"httpx": true, "Go-http-client": true, "libwww-perl": true}
-
-// deliberate reports whether a request cannot have been caused by a page on another site.
-func deliberate(e *Entry, ua uaInfo, login bool, domain string) bool {
+// deliberate reports whether a request cannot have been caused by a page on another site. The User-Agent never decides.
+func deliberate(e *Entry, login bool, domain string) bool {
 	if e.BadReq {
 		return false
-	}
-	if e.uaLogged {
-		switch {
-		case ua.class == UAScanner, ua.class == UAResearch, ua.class == UAEmpty, ua.class == UAScript && tools[ua.family]:
-			return true
-		case len(ua.attacks) > 0:
-			return true // the User-Agent carries the attack itself
-		}
 	}
 	if writtenByHand(e.Target) {
 		return true

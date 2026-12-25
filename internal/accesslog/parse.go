@@ -26,9 +26,8 @@ type Entry struct {
 	UserAgent string
 
 	// Set by the Runner, not by Parse: what is known about the log the line comes from.
-	direct   bool // Peer is the address that connected
-	uaLogged bool // the format records the User-Agent
-	siteLog  bool // the log belongs to one configured site
+	direct  bool // Peer is the address that connected
+	siteLog bool // the log belongs to one configured site
 }
 
 var (

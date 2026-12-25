@@ -501,31 +501,33 @@ Reaching the threshold is not enough. A line in an access log can carry an addre
 can send requests they know nothing about, so an address is only blocked for evidence that shows both:
 
 - **The address connected itself.** The web server must log the address of the connection. As soon as it takes the
-  visitor's address from a header (`set_real_ip_from` in nginx, `mod_remoteip` in Apache for anything but a proxy on
-  this server), whoever connects from a trusted network chooses the address in the log, and Cloudflare's networks are
-  open to everybody. Such decisions are listed as `held_by: proxy`. The same goes for a log a hosting account can write
-  to, and for Apache or LiteSpeed logs behind another web server.
-- **It wanted the request.** An image, a link or a form on another site can make its visitor's browser request any
-  address here. Only requests such a page cannot cause count: from attack tools and scripts, without a User-Agent, with
-  a request target no browser sends (`../` in the path, raw quotes or angle brackets), and logins sent from the site's
-  own login page. Everything else is listed as `held_by: page`.
+  visitor's address from a header (`set_real_ip_from` in nginx, `RemoteIPHeader` in Apache), whoever connects from a
+  trusted network chooses the address in the log: Cloudflare's networks are open to everybody, and this server itself to
+  every hosting account on it. Such decisions are listed as `held_by: proxy`. The same goes for a log a hosting account
+  can write to, and for Apache or LiteSpeed logs behind another web server.
+- **It wanted the request.** An image, a link, a form or a script on another site can make its visitor's browser request
+  any address here. Only requests such a page cannot cause count: with a request target no browser sends (`../` in the
+  path, raw quotes or angle brackets), and logins sent from the site's own login page. The User-Agent proves nothing: a
+  script can choose it in Firefox. Everything else is listed as `held_by: page`.
 
-This lets some attackers through, on purpose: blocking a visitor who did nothing is worse. Observing decides alike, so
-the list shows beforehand who would be blocked. An address that is a proxy or a load balancer in front of the server
-belongs into the allow list or into `trusted_proxies`: all its visitors share it.
+This lets many attackers through, on purpose: blocking a visitor who did nothing is worse. Two things it cannot tell: a
+service that requests addresses for others (web hooks, monitoring) and does not clean them up can be made to look like an
+attacker, and a site can make its own visitors log in to itself over and over. Observing decides alike, so the
+list shows beforehand who would be blocked. An address that is a proxy or a load balancer in front of the server belongs
+into the allow list or into `trusted_proxies`: all its visitors share it.
 
 ### How they are blocked
 
 - **A table of its own**, `inet towerhound_auto`, that has nothing to do with the port access rules and their revisions.
   It can close TCP 80 and 443 and UDP 443 and nothing else. A port of these on which something else than a web server
-  answers (SSH, a hosting panel, a program the agent cannot name) is left out. Connections that are already open are cut
-  too.
+  answers (SSH, a hosting panel, a VPN, `sslh`, HAProxy, a program the agent cannot name) is left out, and so is one that
+  nginx passes on without looking into it (`stream`). Connections that are already open are cut too.
 - **Time.** While blocking is on, the logs are read every 5 seconds. The entries end by themselves in the kernel, and
   every entry has to be confirmed by the agent at least every 15 minutes: if the agent hangs or is killed, everybody is
   let in again.
 - **Circuit breaker.** After 50 new addresses in 10 minutes, or 1,000 at once, no further address is blocked until
-  somebody starts blocking again in the panel. The addresses blocked until then stay blocked for their time. The numbers
-  come with the policy.
+  somebody starts blocking again in the panel. The addresses blocked until then stay blocked for their time. An IPv6
+  /48 counts as one address, and no more than 50 of its /64 are blocked. The numbers come with the policy.
 - **No API, no blocking.** If the API did not answer for 5 minutes the list is emptied, and nobody is blocked until it
   answers again.
 - **Restarts.** The list is empty when the agent starts and when it stops. Only a new attack blocks an address again.

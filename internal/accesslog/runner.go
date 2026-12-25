@@ -312,7 +312,7 @@ func (r *Runner) parsed(l *logState, line []byte, e *Entry) {
 	if r.ownAgent != "" && e.UserAgent == r.ownAgent && r.ownMade(domain, e, r.agg.Proxies.Resolve(e).Addr) {
 		return
 	}
-	e.direct, e.uaLogged, e.siteLog = l.src.Direct, l.parser.Format().Has(fUserAgent), l.src.Domain != ""
+	e.direct, e.siteLog = l.src.Direct, l.src.Domain != ""
 	r.agg.Add(domain, e)
 }
 

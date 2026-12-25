@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ table inet towerhound_auto {
 	if got != want {
 		t.Fatalf("got:\n%s", got)
 	}
-	for _, ports := range [][]uint16{{22}, {80, 8443}, {8880}, {2083}} {
+	for _, ports := range [][]AutoPort{{{"tcp", 22}}, {{"tcp", 80}, {"tcp", 8443}}, {{"udp", 80}}, {{"tcp", 2083}}} {
 		if _, err := CompileAuto(list, ports, now); err == nil {
 			t.Errorf("ports %v accepted", ports)
 		}
@@ -67,7 +68,7 @@ table inet towerhound_auto {
 			t.Errorf("%s accepted", src)
 		}
 	}
-	if one, _ := CompileAuto(list, []uint16{80}, now); strings.Contains(one, "443") {
+	if one, _ := CompileAuto(list, []AutoPort{{"tcp", 80}}, now); strings.Contains(one, "443") {
 		t.Errorf("port 443 closed:\n%s", one)
 	}
 }
@@ -137,5 +138,27 @@ func TestFirewallOffAndRestartEmptyTheAutoList(t *testing.T) {
 	e.nft.fail = nil
 	if err := e.m.LoadAuto(ctx, nil, nil); err != nil || e.nft.auto != "" {
 		t.Fatalf("not tried again: %v", err)
+	}
+}
+
+// TestFirewallOffWithADamagedState: the emergency switch has to let everybody in even then.
+func TestFirewallOffWithADamagedState(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.apply(t, 1, "auto")
+	if err := e.m.LoadAuto(ctx, autoList(e.now, "198.51.100.1/32"), AutoPorts); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.m.stateFile(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.Off(ctx); err == nil || !strings.Contains(err.Error(), "were removed") {
+		t.Fatalf("%v", err)
+	}
+	if e.nft.auto != "" || e.nft.table != "" {
+		t.Fatalf("auto %q, rules %q", e.nft.auto, e.nft.table)
+	}
+	if err := e.m.LoadAuto(ctx, autoList(e.now, "198.51.100.1/32"), AutoPorts); err == nil || e.nft.auto != "" {
+		t.Fatalf("loaded without a state: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
@@ -31,9 +32,9 @@ const (
 	blockOffAPI    = "api_unreachable"
 )
 
-// notWeb are the programs that keep a port open whatever happens: remote access and hosting panels. systemd holds the
-// port of a service it starts on demand, which is often sshd.
-var notWeb = []string{"sshd", "dropbear", "systemd", "sslh", "sw-cp-server", "sw-cp-serverd", "sw-engine", "cpsrvd", "whostmgrd", "directadmin", "miniserv.pl"}
+// webServers are the only programs a port may be closed for. Anything else that answers on it may be the way in for the
+// administrator: SSH, a hosting panel, a VPN, or a program that tells SSH and HTTPS apart (sslh, HAProxy).
+var webServers = []string{"nginx", "apache2", "httpd", "httpd-prefork", "httpd-worker", "httpd-event", "litespeed", "lshttpd", "openlitespeed", "caddy", "lighttpd"}
 
 func (a *Agent) blocking() bool {
 	p := a.ipsPolicy.Load()
@@ -41,20 +42,42 @@ func (a *Agent) blocking() bool {
 }
 
 // blockablePorts returns the web ports that only web servers answer on.
-func (a *Agent) blockablePorts() []uint16 {
+func (a *Agent) blockablePorts(ctx context.Context) []firewall.AutoPort {
 	a.webPortsMu.Lock()
 	defer a.webPortsMu.Unlock()
 	if a.webPortsAt.IsZero() || time.Since(a.webPortsAt) >= webPortsRefresh {
 		a.webPorts, a.webPortsAt = nil, time.Now()
-		owners := a.MetricsHost.PortOwners(firewall.AutoPorts)
 		for _, p := range firewall.AutoPorts {
-			// "" = the program is not known.
-			if !slices.ContainsFunc(owners[p], func(n string) bool { return n == "" || slices.Contains(notWeb, n) }) {
-				a.webPorts = append(a.webPorts, p)
+			owners := a.MetricsHost.PortOwners(p.Protocol, p.Port)
+			if slices.ContainsFunc(owners, func(n string) bool { return !slices.Contains(webServers, n) }) ||
+				slices.Contains(owners, "nginx") && a.nginxPasses(ctx, p) {
+				continue
 			}
+			if p.Protocol == "udp" && !slices.Contains(a.webPorts, firewall.AutoPort{Protocol: "tcp", Port: p.Port}) {
+				continue // HTTP/3 alone is not worth a block
+			}
+			a.webPorts = append(a.webPorts, p)
 		}
 	}
 	return a.webPorts
+}
+
+// nginxPasses reports whether nginx hands the connections of a port to another program without looking into them
+// (stream), or its configuration cannot be read. The caller holds webPortsMu.
+func (a *Agent) nginxPasses(ctx context.Context, p firewall.AutoPort) bool {
+	if a.streamAt.IsZero() || time.Since(a.streamAt) >= accesslog.DiscoverEvery {
+		ports := make([]accesslog.WebPort, len(firewall.AutoPorts))
+		for i, p := range firewall.AutoPorts {
+			ports[i] = accesslog.WebPort(p)
+		}
+		a.streamAt = time.Time{}
+		stream, known := a.discoverer().NginxStreamPorts(ctx, ports)
+		if !known {
+			return true
+		}
+		a.streamPorts, a.streamAt = stream, time.Now()
+	}
+	return slices.Contains(a.streamPorts, accesslog.WebPort(p))
 }
 
 // blockingImpossible returns why this server cannot block addresses in any mode ("" = it can).
@@ -68,7 +91,7 @@ func (a *Agent) blockingImpossible(ctx context.Context) string {
 	if r := a.Firewall.AutoOff(ctx); r != "" {
 		return r
 	}
-	if len(a.blockablePorts()) == 0 {
+	if len(a.blockablePorts(ctx)) == 0 {
 		return blockOffPorts
 	}
 	return ""
@@ -121,7 +144,7 @@ func (a *Agent) syncBlocked(ctx context.Context) {
 	list, version := a.ips.Blocked()
 	ports := a.ipsPorts
 	if len(list) > 0 {
-		ports = slices.Clone(a.blockablePorts())
+		ports = slices.Clone(a.blockablePorts(ctx))
 	}
 	changed := version != a.ipsLoaded
 	if !changed && (len(list) == 0 || slices.Equal(ports, a.ipsPorts) && time.Since(a.ipsLoadedAt) < blockRefresh) {
