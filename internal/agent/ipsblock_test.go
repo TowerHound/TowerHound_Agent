@@ -167,6 +167,43 @@ func TestVisitorOfAnotherSiteIsNotBlocked(t *testing.T) {
 	}
 }
 
+// TestASiteCannotStopTheProtection: a page of a site makes its visitors log in there and puts an attack into the request.
+// The Referer proves the login, but not that the visitor wanted the attack.
+func TestASiteCannotStopTheProtection(t *testing.T) {
+	for name, c := range map[string]struct {
+		query, ua string
+		logins    int
+		blocked   int
+	}{
+		"plain":                    {"", aBrowser, 20, 10},
+		"jndi":                     {"?q=$%7Bjndi:ldap://x%7D", aBrowser, 4, 0},
+		"a command":                {"?q=;id", aBrowser, 4, 0},
+		"an attack tool":           {"", attackTool, 4, 0},
+		"many logins with attacks": {"?q=$%7Bjndi:ldap://x%7D", attackTool, 20, 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBlockBench(t, pleskSite(""))
+			stamp := time.Now().UTC().Format("02/Jan/2006:15:04:05 +0000")
+			var lines []string
+			for v := range 50 {
+				for i := range c.logins {
+					lines = append(lines, fmt.Sprintf(`198.18.0.%d - - [%s] "POST /a%d/login%s HTTP/1.1" 200 10 "https://site.example/" "%s"`, v+1, stamp, i, c.query, c.ua))
+				}
+			}
+			appendLog(t, b.log, lines...)
+			b.a.trafficTick(context.Background())
+			if n := strings.Count(b.nft.auto, "198.18.0."); n != c.blocked {
+				t.Fatalf("%d visitors blocked, want %d", n, c.blocked)
+			}
+			b.send("203.0.113.5", byHand, aBrowser)
+			b.blocked("203.0.113.5", true, "an attacker after that")
+			if info, _ := b.a.ipsInfo(context.Background()); info.Blocking.BreakerAt != 0 {
+				t.Fatal("the circuit breaker opened")
+			}
+		})
+	}
+}
+
 func TestEverybodyIsLetInWithoutTheAPI(t *testing.T) {
 	ctx := context.Background()
 	b := newBlockBench(t, pleskSite(""))

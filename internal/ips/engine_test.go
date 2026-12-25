@@ -3,6 +3,7 @@ package ips
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -54,10 +55,26 @@ func (b *bench) login(addr string) { b.loginAt(addr, "shop.example") }
 
 func (b *bench) loginAt(addr, site string) {
 	b.e.Observe(&accesslog.Request{Addr: netip.MustParseAddr(addr), At: b.now, Site: site, Path: "/wp-login.php", Target: "/wp-login.php", Login: true,
-		Direct: !b.proxied, Deliberate: !b.caused})
+		Direct: !b.proxied, OwnLogin: !b.caused})
 }
 
 func (b *bench) decisions() []Decision { return b.e.Pending(100).Decisions }
+
+// counted checks the numbers the engine keeps against the list itself.
+func (b *bench) counted() {
+	b.t.Helper()
+	logins, blocked := 0, map[netip.Addr]int{}
+	for a, r := range b.e.blocks {
+		if r.Blocked && r.login {
+			logins++
+		} else if r.Blocked {
+			blocked[network(a)]++
+		}
+	}
+	if logins != b.e.blockedLogins || !maps.Equal(blocked, b.e.blocked) {
+		b.t.Fatalf("%d logins and %v blocked, counted %d and %v", logins, blocked, b.e.blockedLogins, b.e.blocked)
+	}
+}
 
 func (b *bench) want(n int, what string) []Decision {
 	b.t.Helper()

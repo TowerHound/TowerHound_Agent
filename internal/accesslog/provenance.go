@@ -324,17 +324,14 @@ func nginxDirectLogs(dump []byte) (direct map[string]bool, proxies bool) {
 // leave out the Referer and choose the User-Agent (Firefox lets fetch set it, for sites that allow it and for a name
 // that was pointed here after the page was loaded), but not how the browser writes an address.
 
-// deliberate reports whether a request cannot have been caused by a page on another site. The User-Agent never decides.
-func deliberate(e *Entry, login bool, domain string) bool {
-	if e.BadReq {
-		return false
-	}
-	if writtenByHand(e.Target) {
-		return true
-	}
-	// A form on another site can send a login, but not with a Referer from here. The host in the line proves nothing (the
-	// name of the other site may point to this server), so it has to be the log of one configured site.
-	return login && e.siteLog && refererHost(e.Referer) != "" && RefererHost(e.Referer, domain) == ""
+// Two things show that the visitor wanted a request: a target no browser sends (writtenByHand), and for a login a Referer
+// from the site itself (ownLogin). The User-Agent never decides.
+
+// ownLogin reports whether a login was sent from a page of the same site. A form on another site can send one, but not
+// with a Referer from here. The host in the line proves nothing (the name of the other site may point to this server), so
+// it has to be the log of one configured site.
+func ownLogin(e *Entry, domain string) bool {
+	return e.siteLog && refererHost(e.Referer) != "" && RefererHost(e.Referer, domain) == ""
 }
 
 // writtenByHand reports whether no browser sends a request target like this: browsers encode quotes and angle brackets

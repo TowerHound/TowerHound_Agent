@@ -183,12 +183,16 @@ func TestDeliberate(t *testing.T) {
 		{"encoded dots in the path", line("GET", "/a/%2e%2E/etc/passwd", "-", firefox), true},
 		{"raw angle bracket", line("GET", "/?q=<script>", "-", firefox), true},
 		{"login from the site itself", line("POST", "/wp-login.php", own, firefox), true},
+		{"login from the site with an attack in it", line("POST", "/wp-login.php?q=$%7Bjndi:ldap://x%7D", own, "sqlmap/1.8"), true},
 	} {
 		var got []bool
 		a := NewAggregator(nil)
 		a.OnRequest = func(r *Request) {
 			if len(r.Matches) > 0 || r.Login {
-				got = append(got, r.Direct && r.Deliberate)
+				got = append(got, r.Direct && (r.Deliberate || r.OwnLogin))
+				if ownLogin := strings.HasPrefix(c.name, "login from the site"); r.OwnLogin != ownLogin || ownLogin && r.Deliberate {
+					t.Errorf("%s: deliberate %v, own login %v", c.name, r.Deliberate, r.OwnLogin)
+				}
 			}
 		}
 		var e Entry

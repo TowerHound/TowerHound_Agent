@@ -22,6 +22,7 @@ func blockPolicy(change func(*Policy)) func(*Policy) {
 
 func (b *bench) blocked(n int, what string) map[netip.Prefix]time.Time {
 	b.t.Helper()
+	b.counted()
 	list, _ := b.e.Blocked()
 	if len(list) != n {
 		b.t.Fatalf("%s: %d addresses blocked, want %d: %v", what, len(list), n, list)

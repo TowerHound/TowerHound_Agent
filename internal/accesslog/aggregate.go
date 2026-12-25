@@ -178,7 +178,8 @@ type Request struct {
 	Login   bool // a POST to a known login endpoint
 	// What blocking needs to know about a request with a match or a login (§18.6).
 	Direct     bool // Addr is the address that connected, not one from a header
-	Deliberate bool // no page on another site can have made a visitor's browser send it
+	Deliberate bool // no page can have made a visitor's browser send it
+	OwnLogin   bool // a login sent from a page of the site itself; proves nothing else, that page chose the rest of the request
 }
 
 type uaInfo struct {
@@ -339,7 +340,8 @@ func (a *Aggregator) Add(domain string, e *Entry) {
 		a.req = Request{Addr: c.Addr, At: at, Site: domain, Path: path, Target: e.Target, Matches: a.matches, Login: login}
 		if login || len(a.matches) > 0 {
 			a.req.Direct = e.direct && !c.Proxied
-			a.req.Deliberate = deliberate(e, login, domain)
+			a.req.Deliberate = !e.BadReq && writtenByHand(e.Target)
+			a.req.OwnLogin = login && ownLogin(e, domain)
 		}
 		a.OnRequest(&a.req)
 	}

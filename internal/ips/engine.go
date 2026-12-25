@@ -218,10 +218,13 @@ type Engine struct {
 	suspects map[netip.Addr]*suspect
 	evidence int // of all suspects
 	blocks   map[netip.Addr]*record
-	done     []*record
-	offences map[netip.Addr]offence
-	sweptAt  int64
-	dropped  int64
+	// How many of blocks are blocked: by network, and apart from them for password guessing alone.
+	blocked       map[netip.Addr]int
+	blockedLogins int
+	done          []*record
+	offences      map[netip.Addr]offence
+	sweptAt       int64
+	dropped       int64
 	// Block mode only.
 	recent    map[netip.Addr]int64 // networks with a new block inside the window of the circuit breaker → when
 	breakerAt int64
@@ -243,6 +246,7 @@ func New() *Engine {
 func (e *Engine) reset() {
 	e.suspects, e.evidence = map[netip.Addr]*suspect{}, 0
 	e.blocks = map[netip.Addr]*record{}
+	e.blocked, e.blockedLogins = map[netip.Addr]int{}, 0
 	e.offences = map[netip.Addr]offence{}
 	e.done = nil
 	e.dropped = 0
@@ -435,7 +439,7 @@ func (e *Engine) Observe(r *accesslog.Request) {
 		}
 	}
 	attack := len(r.Matches) > 0 || r.Login
-	proven := attack && r.Direct && r.Deliberate
+	proven := attack && r.Direct && (r.Deliberate || r.OwnLogin)
 	sus := e.suspects[addr]
 	if !attack || b != nil && !proven { // listed already: only proof can change that
 		if sus != nil && !attack {
@@ -460,7 +464,14 @@ func (e *Engine) Observe(r *accesslog.Request) {
 	}
 	switch {
 	case proven:
-		e.add(&sus.proven, r, at, now)
+		own := r
+		if !r.Deliberate && len(r.Matches) > 0 {
+			// Only the login is proven: a page of the site wrote the attack into it.
+			c := *r
+			c.Matches, own = nil, &c
+			sus.caused++
+		}
+		e.add(&sus.proven, own, at, now)
 		if r.Login {
 			e.addSite(sus, r.Site, at)
 		}
@@ -523,7 +534,7 @@ func (e *Engine) heldNow(a netip.Addr, s *suspect, login bool, now int64) string
 func (e *Engine) loginSites(s *suspect, now int64) []string {
 	b := e.pol.Blocking
 	e.logins = slices.DeleteFunc(e.logins, func(l loginBlock) bool { return l.At <= now-b.NewWindow })
-	if len(e.logins) >= b.LoginMaxNew {
+	if len(e.logins) >= b.LoginMaxNew || e.blockedLogins >= b.LoginMaxTotal {
 		return nil
 	}
 	blocks := map[string]int{}
@@ -543,31 +554,31 @@ func (e *Engine) loginSites(s *suspect, now int64) []string {
 	if attempts < e.pol.Scoring.LoginAttempts {
 		return nil
 	}
-	total := 0
-	for _, r := range e.blocks {
-		if r.Blocked && r.login {
-			total++
-		}
-	}
-	if total >= b.LoginMaxTotal {
-		return nil
-	}
 	return sites
 }
 
 // crowded reports whether as many addresses of an IPv6 /48 are blocked as the circuit breaker allows together. It stops
 // for this network only: whoever owns one could otherwise fill the list, or open the circuit breaker for everybody.
 func (e *Engine) crowded(a netip.Addr) bool {
-	if !a.Is6() {
-		return false
-	}
-	n, net := 0, network(a)
-	for b, r := range e.blocks {
-		if r.Blocked && !r.login && network(b) == net {
-			n++
+	return a.Is6() && e.blocked[network(a)] >= e.pol.Blocking.MaxNew
+}
+
+// put adds a decision to the active list; finish takes it out.
+func (e *Engine) put(a netip.Addr, r *record) {
+	e.blocks[a] = r
+	e.count(a, r, 1)
+}
+
+func (e *Engine) count(a netip.Addr, r *record, by int) {
+	switch n := network(a); {
+	case !r.Blocked:
+	case r.login:
+		e.blockedLogins += by
+	default:
+		if e.blocked[n] += by; e.blocked[n] == 0 {
+			delete(e.blocked, n)
 		}
 	}
-	return n >= e.pol.Blocking.MaxNew
 }
 
 // add puts a request into a track.
@@ -764,7 +775,7 @@ func (e *Engine) decide(a netip.Addr, sus *suspect, t *track, v verdict, now int
 	if len(d.Evidence) > maxReported {
 		d.Evidence = d.Evidence[:maxReported]
 	}
-	e.blocks[a] = &record{Decision: d, login: v.login, seq: 1}
+	e.put(a, &record{Decision: d, login: v.login, seq: 1})
 	e.changed, e.urgent = true, true
 	if d.Blocked {
 		e.version++
@@ -785,13 +796,7 @@ func (e *Engine) trip(a netip.Addr, now int64) {
 		e.recent = map[netip.Addr]int64{}
 	}
 	e.recent[network(a)] = now
-	total := map[netip.Addr]bool{}
-	for a, r := range e.blocks {
-		if r.Blocked && !r.login {
-			total[network(a)] = true
-		}
-	}
-	if len(e.recent) >= b.MaxNew || len(total) >= b.MaxTotal {
+	if len(e.recent) >= b.MaxNew || len(e.blocked) >= b.MaxTotal {
 		e.breakerAt = now
 	}
 }
@@ -823,6 +828,7 @@ func rank(category string) int {
 // finish moves a decision whose time is over out of the active list; it is kept until it was delivered.
 func (e *Engine) finish(a netip.Addr, r *record) {
 	delete(e.blocks, a)
+	e.count(a, r, -1)
 	e.changed = true
 	if r.Blocked {
 		e.version++
@@ -1059,7 +1065,7 @@ func (e *Engine) Load(path string) error {
 			r.sent = 1
 		}
 		a := source(p.Addr())
-		e.blocks[a] = r
+		e.put(a, r)
 		if !same {
 			e.end(a, r, EndedSettings)
 		} else if r.Blocked {
