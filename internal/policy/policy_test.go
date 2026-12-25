@@ -147,18 +147,24 @@ func TestFirewallPermission(t *testing.T) {
 
 func TestAppsSection(t *testing.T) {
 	for _, in := range []string{"", ExampleFile, "[apps]"} {
-		if p, err := Parse([]byte(in)); err != nil || !p.Apps.Equal(Apps{Enabled: true}) {
+		if p, err := Parse([]byte(in)); err != nil || !p.Apps.Equal(Apps{Enabled: true, Settings: true, Files: true}) {
 			t.Fatalf("%q must not restrict the inventory: %+v %v", in, p.Apps, err)
 		}
 	}
 	p, err := Parse([]byte(`[apps]
 exclude_paths = ["/home/bob/private/", "/var/www/vhosts/*.test"]
 exclude_packages = ["Acme/*", "@acme/*"]`))
-	want := Apps{Enabled: true, ExcludePaths: []string{"/home/bob/private", "/var/www/vhosts/*.test"}, ExcludePackages: []string{"acme/*", "@acme/*"}}
+	want := Apps{Enabled: true, Settings: true, Files: true, ExcludePaths: []string{"/home/bob/private", "/var/www/vhosts/*.test"}, ExcludePackages: []string{"acme/*", "@acme/*"}}
 	if err != nil || !p.Apps.Equal(want) {
 		t.Fatalf("%+v %v", p.Apps, err)
 	}
 	if p, err := Parse([]byte("[apps]\nenabled = false")); err != nil || p.Apps.Enabled || !p.Metrics.Enabled || !p.IPSEnabled {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if p, err := Parse([]byte("[apps]\nsettings = false")); err != nil || !p.Apps.Enabled || p.Apps.Settings || !p.Apps.Files || p.Apps.Equal(Apps{Enabled: true, Settings: true, Files: true}) {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if p, err := Parse([]byte("[apps]\nfiles = false")); err != nil || !p.Apps.Settings || p.Apps.Files {
 		t.Fatalf("%+v %v", p, err)
 	}
 	for _, bad := range []string{

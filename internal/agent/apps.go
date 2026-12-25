@@ -7,12 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"net/http"
+	"net/netip"
+	"os"
+	"sync"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
 // ---- project and package inventory (protocol §19) ----
@@ -73,6 +79,9 @@ func (a *Agent) appsLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		wait := appsCheck
 		interval, pol := time.Duration(a.appsPlan.Load())*time.Second, a.appsPol.Load()
+		if !pol.Enabled || !pol.Files {
+			_ = os.RemoveAll(a.Paths.AppsStateDir())
+		}
 		due := last.IsZero() || time.Since(last) >= interval || pol != lastPolicy
 		if d := a.suspended(); d > 0 {
 			wait = max(wait, d)
@@ -102,7 +111,21 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 		roots = append(roots, t.Path)
 	}
 	s := apps.Scanner{Roots: roots, ExcludePaths: pol.ExcludePaths, ExcludePackages: pol.ExcludePackages, SkipDirs: a.MetricsHost.ForeignMounts(),
-		Turn: rand.IntN(1 << 20)}
+		Turn: rand.IntN(1 << 20), Settings: pol.Settings}
+	if pol.Settings {
+		s.Sites = a.webSites(ctx)
+		check := newWebCheck(s.Sites)
+		s.UserAgent, s.Asked = check.agent, check.asked
+		a.webCheck.Store(check)
+		defer check.end()
+	}
+	if pol.Files {
+		if err := os.MkdirAll(a.Paths.AppsStateDir(), 0o700); err != nil {
+			a.Log.Warn("PHP files are not watched", "err", err)
+		} else {
+			s.StateDir = a.Paths.AppsStateDir()
+		}
+	}
 	started := time.Now()
 	done := make(chan apps.Result, 1)
 	go func() { done <- s.Scan(ctx) }()
@@ -114,6 +137,82 @@ func (a *Agent) scanApps(ctx context.Context, pol policy.Apps) (apps.Result, boo
 			"incomplete", res.Incomplete, "took", time.Since(started).Round(time.Millisecond))
 		return res, ctx.Err() == nil
 	}
+}
+
+// webCheck are the requests the project checks of one scan sent to this server's own sites, so that the traffic summary
+// and the attack detection leave them out. The User-Agent is new for every scan, but it is in the access logs, where
+// customers can read it: only a request that was really made, from this machine, is left out.
+type webCheck struct {
+	agent string
+	own   map[netip.Addr]bool
+	root  map[string]string // document root by host name: a log may carry another name of the same site
+
+	mu    sync.Mutex
+	left  map[[2]string]int // log lines still expected, by document root and request target
+	until time.Time         // zero while the scan runs
+}
+
+const (
+	// webCheckGrace is how long after a scan its requests may still come out of the access logs.
+	webCheckGrace = 5 * time.Minute
+	// webCheckLines are the log lines of one request: nginx and the Apache behind it both write one.
+	webCheckLines = 2
+)
+
+func newWebCheck(sites []apps.Site) *webCheck {
+	c := &webCheck{agent: version.UserAgent() + " check/" + ulid.New(time.Now()), own: apps.OwnAddrs(), root: map[string]string{}, left: map[[2]string]int{}}
+	for _, s := range sites {
+		if c.root[s.Name] == "" {
+			c.root[s.Name] = s.Root
+		}
+	}
+	return c
+}
+
+// asked notes a request that is about to be sent. The entry without a document root is for logs whose site is not in the
+// web server configuration by that name.
+func (c *webCheck) asked(host, uri string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.left[[2]string{c.root[host], uri}] += webCheckLines
+	c.left[[2]string{"", uri}] += webCheckLines
+}
+
+// made reports whether a log line belongs to one of the requests.
+func (c *webCheck) made(domain string, e *accesslog.Entry, visitor netip.Addr) bool {
+	peer, err := netip.ParseAddr(e.Peer)
+	if err != nil || !c.here(peer.Unmap()) || !c.here(visitor) || e.Method != http.MethodGet {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := [2]string{c.root[domain], e.Target}
+	if c.left[k] == 0 || !c.until.IsZero() && time.Now().After(c.until) {
+		return false
+	}
+	c.left[k]--
+	return true
+}
+
+func (c *webCheck) here(a netip.Addr) bool { return a.IsLoopback() || c.own[a] }
+
+func (c *webCheck) end() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.until = time.Now().Add(webCheckGrace)
+}
+
+// webSites lists the sites of the web server on this machine.
+func (a *Agent) webSites(ctx context.Context) []apps.Site {
+	var out []apps.Site
+	for _, v := range a.discoverer().VHosts(ctx) {
+		s := apps.Site{Name: v.Name, Root: v.Root}
+		for _, l := range v.Listen {
+			s.Listen = append(s.Listen, apps.Listen{Addr: l.Addr, TLS: l.TLS})
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // errAppsTooLarge: a body over maxAppsBody, which the API would refuse.
@@ -212,6 +311,10 @@ func appSize(app apps.App) int {
 	n := 64 + 6*len(app.Path) // a character of the path can become \u003c
 	for _, p := range app.Packages {
 		n += len(`{"name":"","version":"","dev":true},`) + len(p.Name) + len(p.Version)
+	}
+	if app.Audit != nil {
+		b, _ := json.Marshal(app.Audit)
+		n += len(`"audit":,`) + len(b)
 	}
 	return n
 }

@@ -86,6 +86,9 @@ func (p Paths) IPSPolicyFile() string { return filepath.Join(p.StateDir, "ips-po
 // IPSStateFile holds the decisions of the address scoring and the earlier offences (protocol §18).
 func (p Paths) IPSStateFile() string { return filepath.Join(p.StateDir, "ips-state.json") }
 
+// AppsStateDir holds the checksums of the PHP files of each project (protocol §19.5).
+func (p Paths) AppsStateDir() string { return filepath.Join(p.StateDir, "apps") }
+
 // MetricsSpoolDir holds metric batches awaiting delivery (protocol §14.3).
 func (p Paths) MetricsSpoolDir() string { return filepath.Join(p.SpoolDir(), "metrics") }
 

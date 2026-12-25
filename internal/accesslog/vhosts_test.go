@@ -1,0 +1,118 @@
+package accesslog
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func showVHosts(list []VHost) string {
+	var out []string
+	for _, v := range list {
+		l := v.Name + " " + v.Root
+		for _, a := range v.Listen {
+			l += " " + a.Addr.String()
+			if a.TLS {
+				l += "+tls"
+			}
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestVHosts(t *testing.T) {
+	const nginx = `# configuration file /etc/nginx/nginx.conf:
+http {
+    root /usr/share/nginx/html;
+    server { listen 80 default_server; server_name _; }
+    server {
+        listen 192.0.2.1:443 ssl http2;
+        listen [::]:443 ssl;
+        listen 192.0.2.1:80;
+        listen 8443 ssl;
+        listen unix:/run/x.sock;
+        server_name shop.example www.shop.example *.shop.example ~^x$;
+        root "/var/www/vhosts/shop.example/httpdocs";
+        location /static { root /srv/static; }
+        location / { proxy_pass http://127.0.0.1:7080; }
+    }
+    server { server_name inner.example; location / { root /srv/inner; } }
+    server { listen 80 proxy_protocol; server_name lb.example; root /srv/lb; }
+    server { listen 80; server_name front.example; location / { proxy_pass http://127.0.0.1:8080; } }
+    server { listen 80; server_name var.example; root /srv/$host; }
+}
+stream { server { listen 443; } }
+`
+	const apache = `
+<VirtualHost 192.0.2.1:7081>
+  ServerName "https://front.example:443"
+  ServerAlias www.front.example
+  DocumentRoot "/var/www/vhosts/front.example/httpdocs/public"
+  <IfModule mod_ssl.c>
+    SSLEngine on
+  </IfModule>
+</VirtualHost>
+<VirtualHost *:443 [2001:db8::1]:443>
+  SSLEngine On
+  ServerName plain.example
+  DocumentRoot /home/ada/public_html/
+</VirtualHost>
+<VirtualHost _default_:80>
+  DocumentRoot /var/www/html
+</VirtualHost>
+`
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/apache2/conf/httpd.conf"), apache, time.Time{})
+	d := &Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return []byte(nginx), nil }}
+	want := strings.Join([]string{
+		"front.example /usr/share/nginx/html 0.0.0.0:80",
+		"front.example /var/www/vhosts/front.example/httpdocs/public 0.0.0.0:80",
+		"inner.example /srv/inner 0.0.0.0:80",
+		"lb.example /srv/lb",
+		"plain.example /home/ada/public_html 0.0.0.0:443+tls [2001:db8::1]:443+tls",
+		"shop.example /var/www/vhosts/shop.example/httpdocs 192.0.2.1:443+tls [::]:443+tls 192.0.2.1:80",
+		"www.front.example /var/www/vhosts/front.example/httpdocs/public",
+		"www.shop.example /var/www/vhosts/shop.example/httpdocs 192.0.2.1:443+tls [::]:443+tls 192.0.2.1:80",
+	}, "\n")
+	if got := showVHosts(d.VHosts(context.Background())); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+
+	empty := &Discoverer{Root: t.TempDir(), NginxDump: func(context.Context) ([]byte, error) { return nil, fmt.Errorf("no nginx") }}
+	if got := empty.VHosts(context.Background()); got != nil {
+		t.Errorf("%v", got)
+	}
+	d.UserMode = true
+	if got := d.VHosts(context.Background()); got != nil {
+		t.Errorf("user mode: %v", got)
+	}
+}
+
+// TestOwnRequestsAreNotCounted: the requests of the agent's own checks are left out, those that only look alike count.
+func TestOwnRequestsAreNotCounted(t *testing.T) {
+	r := NewRunner(&Discoverer{Root: t.TempDir()}, "", nil)
+	r.Configure(nil, []string{"127.0.0.1"})
+	var asked []string
+	r.IgnoreAgent("towerhound-agent/1 check/ABC", func(domain string, e *Entry, visitor netip.Addr) bool {
+		asked = append(asked, domain+e.Target+" "+visitor.String())
+		return visitor.IsLoopback()
+	})
+	l := &logState{src: LogSource{Domain: "a.example"}, parser: NewParser(NginxDefault())}
+	var e Entry
+	for _, line := range []string{"::1 check/ABC", "192.0.2.7 check/ABC", "127.0.0.1 check/ABC", "::1 check/ABD", "::1 check/ABC x", "::1 -"} {
+		ip, ua, _ := strings.Cut(line, " ")
+		r.parsed(l, []byte(ip+` - - [24/Dec/2026:10:00:00 +0000] "GET /.env HTTP/1.1" 200 10 "-" "towerhound-agent/1 `+ua+`"`), &e)
+	}
+	if got := r.Flush(300); got == nil || len(got.Sites) != 1 || got.Sites[0].Requests != 5 || l.malformed != 0 {
+		t.Errorf("%+v", got)
+	}
+	// The address behind a trusted proxy that did not log it is not known.
+	if got := strings.Join(asked, ", "); got != "a.example/.env ::1, a.example/.env 192.0.2.7, a.example/.env invalid IP" {
+		t.Error(got)
+	}
+}

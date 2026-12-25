@@ -44,6 +44,7 @@ type walker struct {
 	Scanner
 	lim      Limits
 	root     rootLimits
+	at       location // the directory being looked at
 	roots    map[string]bool
 	seen     map[inode]bool // directories already read; bind mounts and overlapping roots
 	res      Result
@@ -173,6 +174,7 @@ func (w *walker) visit(ctx context.Context, base int, real string, n node) []nod
 	slices.Sort(dirs)
 	dirs = slices.Compact(dirs)
 
+	w.at = location{real, n.rel}
 	framework := w.detect(ctx, fd, n.shown, files, dirs)
 	if n.depth >= w.lim.Depth {
 		return nil
@@ -242,7 +244,7 @@ func (w *walker) add(shown, typ string, set *packageSet) {
 		return
 	}
 	w.packages += len(pkgs)
-	w.res.Apps = append(w.res.Apps, App{Path: shown, Type: typ, Packages: pkgs})
+	w.res.Apps = append(w.res.Apps, App{Path: shown, Type: typ, Packages: pkgs, at: w.at})
 }
 
 const openFlags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC | syscall.O_NOCTTY
@@ -284,28 +286,42 @@ func openBeneath(base int, rel string) (int, error) {
 
 var errTooLarge = errors.New("file too large")
 
-// readFile reads the regular file rel below dirFD, at most limit bytes. O_NONBLOCK keeps a FIFO placed under the name
-// of a lock file from blocking the scan.
-func readFile(dirFD int, rel string, limit int64) ([]byte, error) {
+// openFile opens the regular file rel below dirFD. O_NONBLOCK keeps a FIFO placed under the name of a lock file from
+// blocking the scan.
+func openFile(dirFD int, rel string) (*os.File, os.FileInfo, error) {
 	dir, name := path.Split(rel)
 	parent, err := openBeneath(dirFD, strings.TrimSuffix(dir, "/"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer syscall.Close(parent)
-	fd, err := openat(parent, name, openFlags)
+	return openFileAt(parent, name)
+}
+
+func openFileAt(dirFD int, name string) (*os.File, os.FileInfo, error) {
+	fd, err := openat(dirFD, name, openFlags)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
 	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = syscall.EINVAL
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
+}
+
+// readFile reads the regular file rel below dirFD, at most limit bytes.
+func readFile(dirFD int, rel string, limit int64) ([]byte, error) {
+	f, st, err := openFile(dirFD, rel)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() {
-		return nil, syscall.EINVAL
-	}
+	defer f.Close()
 	if st.Size() > limit {
 		return nil, errTooLarge
 	}
