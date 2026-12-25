@@ -20,6 +20,8 @@ type LogSource struct {
 	Server string  // nginx | apache
 	Panel  string  // plesk | cpanel | "" (plain configuration)
 	Format *Format // nil = detect from the file's lines
+	// Direct: the addresses in this log are the ones that connected, and no hosting account can write to it.
+	Direct bool
 }
 
 // LogInfo is the inventory entry of a log (protocol §16.1): what was found and whether it can be read.
@@ -40,6 +42,8 @@ type Discoverer struct {
 	// NginxDump returns `nginx -T`; nil = run it.
 	NginxDump func(ctx context.Context) ([]byte, error)
 	Now       func() time.Time
+	// SystemOwned reports whether no hosting account can change a file; nil = look at the owners (tests cannot be root).
+	SystemOwned func(path string) bool
 }
 
 func (d *Discoverer) path(p string) string { return filepath.Join(d.Root, p) }
@@ -95,6 +99,16 @@ func (d *Discoverer) Discover(ctx context.Context) []LogSource {
 			continue
 		}
 		out = append(out, s)
+	}
+	if !d.UserMode { // without root nothing is blocked
+		owned := d.SystemOwned
+		if owned == nil {
+			owned = systemOwned
+		}
+		prov := d.provenance(ctx)
+		for i := range out {
+			out[i].Direct = prov.direct(out[i], owned)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Domain != out[j].Domain {
@@ -463,13 +477,20 @@ type apacheParser struct {
 	ssl     bool
 	docRoot string
 	sites   []VHost
+	// rewrites: Apache may log another address than the one that connected, or part of the configuration is not known.
+	rewrites bool
 }
 
 type apacheLog struct{ path, format string }
 
+var rewritingModules = map[string]bool{"cloudflare_module": true, "rpaf_module": true, "extract_forwarded_module": true, "realip_module": true}
+
 var apacheVars = map[string]string{"${APACHE_LOG_DIR}": "/var/log/apache2"}
 
 func (p *apacheParser) file(path string, depth int) {
+	if depth > 8 {
+		p.rewrites = true
+	}
 	if depth > 8 || p.seen[path] {
 		return
 	}
@@ -503,6 +524,7 @@ func (p *apacheParser) file(path string, depth int) {
 		case "include", "includeoptional":
 			if len(args) >= 2 {
 				pat := args[1]
+				p.rewrites = p.rewrites || strings.Contains(pat, "${") // which files that is, is not known
 				if !filepath.IsAbs(pat) {
 					pat = filepath.Join(p.serverRoot, pat)
 				}
@@ -550,6 +572,13 @@ func (p *apacheParser) file(path string, depth int) {
 			if p.vhost && len(args) >= 2 {
 				p.names = append(p.names, args[1:]...)
 			}
+		case "remoteipheader", "remoteipproxyprotocol", "rpafenable", "rpaf_enable", "cloudflareremoteipheader":
+			p.rewrites = true
+		case "loadmodule":
+			// Modules that replace the address without being configured. mod_remoteip is not one of them.
+			if len(args) >= 2 && rewritingModules[strings.ToLower(args[1])] {
+				p.rewrites = true
+			}
 		case "documentroot":
 			if p.vhost && len(args) >= 2 {
 				p.docRoot = args[1]
@@ -569,6 +598,7 @@ func (p *apacheParser) file(path string, depth int) {
 			}
 		}
 	}
+	p.rewrites = p.rewrites || sc.Err() != nil // a directory, or a line that is too long: the rest was not read
 }
 
 func (p *apacheParser) add(domain string, l apacheLog) {

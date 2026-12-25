@@ -152,8 +152,9 @@ type Manager struct {
 	Now           func() time.Time
 	Log           *slog.Logger
 
-	mu        sync.Mutex
-	lastDrift time.Time
+	mu         sync.Mutex
+	lastDrift  time.Time
+	autoLoaded bool // the table of the automatically blocked addresses may exist
 }
 
 func (m *Manager) now() time.Time {
@@ -550,6 +551,10 @@ func (m *Manager) Startup(ctx context.Context) {
 		return
 	}
 	defer unlock()
+	m.autoLoaded = true // whatever an agent that was killed left behind
+	if err := m.dropAuto(ctx); err != nil {
+		m.log().Error("could not remove the automatically blocked addresses", "err", err)
+	}
 	s, err := m.load()
 	if err != nil {
 		m.log().Error("firewall state is not readable", "err", err)
@@ -586,6 +591,9 @@ func (m *Manager) Startup(ctx context.Context) {
 
 // suspend removes the table while the feature is switched off; the rule sets are kept for later.
 func (m *Manager) suspend(ctx context.Context, s *State, by string) {
+	if err := m.dropAuto(ctx); err != nil {
+		m.log().Error("could not remove the automatically blocked addresses", "err", err)
+	}
 	if s.Suspended == by {
 		return
 	}
@@ -755,9 +763,14 @@ func (m *Manager) Off(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
+	m.autoLoaded = true // loaded by the agent, this is another process
 	s, err := m.load()
 	if err != nil {
-		return err
+		// Both tables can go all the same. The agent loads neither again without a readable state.
+		if gone := errors.Join(m.dropAuto(ctx), m.NFT.Delete(ctx)); gone != nil {
+			return errors.Join(err, gone)
+		}
+		return fmt.Errorf("the rules and the blocked addresses were removed, but the switch cannot be stored: %w", err)
 	}
 	s.LocalOff = true
 	s.Suspended = ""
@@ -765,6 +778,9 @@ func (m *Manager) Off(ctx context.Context) error {
 	if s.Suspended != ReasonLocal {
 		_ = m.save(s)
 		return errors.New("the table could not be removed")
+	}
+	if m.autoLoaded {
+		return errors.New("the automatically blocked addresses could not be removed")
 	}
 	return nil
 }

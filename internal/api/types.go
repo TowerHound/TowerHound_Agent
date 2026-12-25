@@ -343,7 +343,7 @@ type FirewallHostStatus struct {
 
 // IPSInfo is the heartbeat ips block (protocol §18.4). Its presence tells the API that this agent knows ips_policy.
 type IPSInfo struct {
-	Mode          string  `json:"mode"`           // what runs now: off | observe
+	Mode          string  `json:"mode"`           // what runs now: off | observe | block
 	PolicyVersion *string `json:"policy_version"` // version of the stored policy (null without one)
 	// DisabledBy says why the stored policy does not run: policy (policy.toml [ips]), traffic_policy (policy.toml
 	// [metrics] or [traffic]), sources_policy ([traffic] sources = false) or traffic_off (the monitoring plan).
@@ -352,4 +352,15 @@ type IPSInfo struct {
 	Active     int            `json:"active"`
 	Dropped    int64          `json:"dropped"`
 	Decisions  []ips.Decision `json:"decisions"`
+	// Blocking tells the API that this agent knows the block mode (§18.7).
+	Blocking IPSBlocking `json:"blocking"`
+}
+
+// IPSBlocking says whether addresses can be blocked on this server; it is sent in every mode.
+type IPSBlocking struct {
+	// OffBy is why nobody can be blocked now: a reason of FirewallInfo.Reason or DisabledBy, web_ports (something else
+	// than a web server answers on 80 and 443), api_unreachable or nft_error. "" = nothing is in the way.
+	OffBy     string `json:"off_by,omitempty"`
+	Listed    int    `json:"listed"`               // addresses the firewall blocks now
+	BreakerAt int64  `json:"breaker_at,omitempty"` // when the circuit breaker opened
 }

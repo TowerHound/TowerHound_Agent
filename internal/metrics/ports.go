@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,24 @@ func (h Host) ProcessNames(wanted map[uint64]bool, budget time.Duration) (found 
 		}
 	}
 	return found, true
+}
+
+// PortOwners returns the names of the programs that answer on a TCP or UDP port, on any address but loopback, sorted. A
+// program that cannot be found (the kernel itself, for a VPN) is "".
+func (h Host) PortOwners(protocol string, port uint16) []string {
+	wanted := map[uint64]bool{}
+	for _, s := range h.Sockets() {
+		if s.Protocol == protocol && (protocol == "udp" || s.State == stateListen) && !s.Local.Addr().IsLoopback() && s.Local.Port() == port {
+			wanted[s.Inode] = true
+		}
+	}
+	names, _ := h.ProcessNames(wanted, ProcessScanBudget)
+	var out []string
+	for ino := range wanted {
+		out = append(out, names[ino])
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // CleanProcessName trims the comm newline and replaces control characters and invalid UTF-8 with "?".

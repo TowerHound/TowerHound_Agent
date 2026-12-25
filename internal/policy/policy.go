@@ -70,7 +70,7 @@ const ExampleFile = `# TowerHound local restriction file (optional). Only this s
 mode = "monitor"
 
 # Effective permissions = allow ∩ actions permitted by the mode. firewall_apply loads the port access rules chosen
-# in the panel (only in managed mode).
+# in the panel and lets the agent block attacking addresses (only in managed mode).
 allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
@@ -96,14 +96,14 @@ trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.
 [ssh]
 enabled = true
 
-# Port access rules (IP / country). false: the agent removes its nftables table (inet towerhound) and loads no rules,
-# whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
+# Port access rules (IP / country) and blocked addresses. false: the agent removes its nftables tables (inet towerhound,
+# inet towerhound_auto), loads no rules and blocks nobody, whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
 [firewall]
 enabled = true
 
-# Attack scoring: which visitor addresses would be blocked, judged from the access logs. The panel switches it on; it
-# only observes and blocks nothing. It needs [traffic] enabled and sources. false: nothing is scored, whatever the
-# panel says.
+# Attack scoring: which visitor addresses attack this server, judged from the access logs. The panel switches it on and
+# chooses whether they are only listed or blocked on ports 80 and 443 for a while. It needs [traffic] enabled and sources;
+# blocking also needs [firewall] enabled and firewall_apply. false: nothing is scored, whatever the panel says.
 [ips]
 enabled = true
 
@@ -125,7 +125,7 @@ type Policy struct {
 	Allow          []string // effective permissions, in agent protocol order
 	ExtraScanRoots []string
 	Metrics        Metrics
-	// FirewallEnabled is false when policy.toml switches the port access rules off.
+	// FirewallEnabled is false when policy.toml switches the port access rules and blocked addresses off.
 	FirewallEnabled bool
 	// IPSEnabled is false when policy.toml switches the attack scoring off.
 	IPSEnabled bool

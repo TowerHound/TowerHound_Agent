@@ -32,14 +32,15 @@ type Runner struct {
 	StatePath string // positions file
 	Log       *slog.Logger
 
-	mu       sync.Mutex
-	agg      *Aggregator
-	ownAgent string // see IgnoreAgent
-	ownMade  func(domain string, e *Entry, visitor netip.Addr) bool
-	exclude  []string
-	logs     map[string]*logState
-	discAt   time.Time
-	posDirty bool
+	mu        sync.Mutex
+	agg       *Aggregator
+	ownAgent  string // see IgnoreAgent
+	ownMade   func(domain string, e *Entry, visitor netip.Addr) bool
+	exclude   []string
+	logs      map[string]*logState
+	discAt    time.Time
+	afterRead func()
+	posDirty  bool
 }
 
 type logState struct {
@@ -75,6 +76,14 @@ func (r *Runner) OnRequest(fn func(*Request)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.agg.OnRequest = fn
+}
+
+// AfterRead sets the function called at the end of every Poll, before the positions are written: on a slow disk that
+// takes seconds. It must not call the Runner.
+func (r *Runner) AfterRead(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.afterRead = fn
 }
 
 // IgnoreAgent leaves out the agent's own checks of the sites: the requests with exactly this User-Agent ("" = none) that
@@ -166,7 +175,7 @@ func (r *Runner) discover(ctx context.Context) {
 	for _, s := range found {
 		keep[s.Path] = true
 		if l, ok := r.logs[s.Path]; ok {
-			l.src.Domain = s.Domain
+			l.src.Domain, l.src.Direct = s.Domain, s.Direct
 			continue
 		}
 		var pos *Position
@@ -246,6 +255,9 @@ func (r *Runner) Poll(ctx context.Context) {
 			l.malformed, l.oversized, l.skipped = 0, 0, 0
 		}
 	}
+	if r.afterRead != nil {
+		r.afterRead()
+	}
 	r.savePositions()
 }
 
@@ -300,6 +312,7 @@ func (r *Runner) parsed(l *logState, line []byte, e *Entry) {
 	if r.ownAgent != "" && e.UserAgent == r.ownAgent && r.ownMade(domain, e, r.agg.Proxies.Resolve(e).Addr) {
 		return
 	}
+	e.direct, e.siteLog = l.src.Direct, l.src.Domain != ""
 	r.agg.Add(domain, e)
 }
 
