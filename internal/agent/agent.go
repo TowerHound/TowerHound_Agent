@@ -351,7 +351,9 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.contact.Store(&started)
+	if resp.CommandsEnabled { // otherwise nobody could unblock an address from the panel (§18.7)
+		a.contact.Store(&started)
+	}
 	a.ips.Ack(decisions)
 	if a.Firewall != nil {
 		a.Firewall.AckEvents(fwSeq)

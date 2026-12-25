@@ -50,8 +50,8 @@ func (a *Agent) trafficLoop(ctx context.Context) {
 func (a *Agent) trafficTick(ctx context.Context) {
 	a.applyIPS()
 	a.holdBlocking(ctx)
-	defer a.syncBlocked(ctx)
 	if !a.trafficWanted() {
+		a.syncBlocked(ctx)
 		a.stopTraffic(true)
 		return
 	}
@@ -72,6 +72,7 @@ func (a *Agent) trafficTick(ctx context.Context) {
 	} else {
 		r.OnRequest(nil)
 	}
+	r.AfterRead(func() { a.syncBlocked(ctx) })
 	r.Poll(ctx)
 	a.saveIPS(false)
 }
