@@ -183,7 +183,7 @@ type StatusInfo struct {
 	MetricsLocal       policy.Metrics `json:"metrics_policy"`
 	MetricsPending     int            `json:"metrics_pending_batches"`
 	MetricsPendingSize int64          `json:"metrics_pending_bytes"`
-	// AttackScoring is off or observe (protocol §18).
+	// AttackScoring is off, observe or block (protocol §18).
 	AttackScoring string `json:"attack_scoring"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`

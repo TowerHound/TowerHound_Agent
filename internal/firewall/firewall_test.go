@@ -169,6 +169,7 @@ func TestCompile(t *testing.T) {
 
 type fakeNFT struct {
 	table  string // current script, "" if absent
+	auto   string // the same for the table of the automatically blocked addresses
 	loads  int
 	fail   error
 	broken bool // Fingerprint reports a changed table
@@ -177,6 +178,12 @@ type fakeNFT struct {
 func (f *fakeNFT) Load(_ context.Context, s string) error {
 	if f.fail != nil {
 		return f.fail
+	}
+	if strings.Contains(s, AutoTableName) {
+		if f.auto = s; !strings.Contains(s, "{") {
+			f.auto = ""
+		}
+		return nil
 	}
 	f.loads++
 	if strings.Contains(s, "{") {

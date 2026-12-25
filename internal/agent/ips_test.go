@@ -20,9 +20,13 @@ import (
 )
 
 func ipsArgs(mode string) string {
+	blocking := ""
+	if mode == ips.ModeBlock {
+		blocking = `,"blocking":{"since":1798000000,"max_new":50,"new_window":600,"max_total":1000,"api_timeout":300}`
+	}
 	return `{"version":"` + strings.Repeat("e", 64) + `","mode":"` + mode + `","scoring":{"window":600,"threshold":100,"min_requests":3,
 "login_attempts":20,"points_high":40,"points_medium":25,"points_low":10},"durations":[3600,86400,604800],
-"exempt":{"panel":["203.0.113.9"],"server":[],"bots":[],"allow":[]}}`
+"exempt":{"panel":["203.0.113.9"],"server":[],"bots":[],"allow":[]}` + blocking + `}`
 }
 
 // TestAttackScoring: the scoring runs only with a policy, traffic in the plan and no local restriction; its decisions
@@ -37,7 +41,8 @@ func TestAttackScoring(t *testing.T) {
 	os.MkdirAll(paths.StateDir, 0o700)
 	newAgent := func() *Agent {
 		a := &Agent{Paths: paths, Config: &config.Agent{AgentID: "A1"}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-			AccessLogs: &accesslog.Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return nil, nil }}}
+			AccessLogs: &accesslog.Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return []byte(pleskSite("")), nil },
+				SystemOwned: func(string) bool { return true }}}
 		a.ipsAllowed.Store(true)
 		a.metricsPlan.Store(trafficPlan(t, true))
 		a.loadIPSPolicy()
@@ -59,11 +64,11 @@ func TestAttackScoring(t *testing.T) {
 	a := newAgent()
 	a.trafficTick(ctx)
 	attack(a)
-	if info, _ := a.ipsInfo(); info.Mode != ips.ModeOff || len(info.Decisions) != 0 || info.PolicyVersion != nil {
+	if info, _ := a.ipsInfo(ctx); info.Mode != ips.ModeOff || len(info.Decisions) != 0 || info.PolicyVersion != nil {
 		t.Fatalf("scoring without a policy: %+v", info)
 	}
 	a.ipsAllowed.Store(false)
-	if info, _ := a.ipsInfo(); info.DisabledBy != "policy" {
+	if info, _ := a.ipsInfo(ctx); info.DisabledBy != "policy" {
 		t.Fatalf("policy.toml not reported before the first policy: %+v", info)
 	}
 
@@ -73,7 +78,7 @@ func TestAttackScoring(t *testing.T) {
 	a = newAgent()
 	a.trafficTick(ctx)
 	attack(a)
-	info, delivery := a.ipsInfo()
+	info, delivery := a.ipsInfo(ctx)
 	if info.Mode != ips.ModeObserve || info.Active != 1 || len(info.Decisions) != 1 || info.Decisions[0].Address != "203.0.113.5" ||
 		info.Decisions[0].Sites[0] != "site.example" {
 		t.Fatalf("heartbeat block %+v", info)
@@ -104,7 +109,7 @@ func TestAttackScoring(t *testing.T) {
 		a.trafficTick(ctx)
 		off.set(a)
 		attack(a)
-		if info, _ := a.ipsInfo(); info.Mode != ips.ModeOff || info.DisabledBy != off.want || len(info.Decisions) != 0 || info.PolicyVersion == nil {
+		if info, _ := a.ipsInfo(ctx); info.Mode != ips.ModeOff || info.DisabledBy != off.want || len(info.Decisions) != 0 || info.PolicyVersion == nil {
 			t.Fatalf("%s: %+v", name, info)
 		}
 		if _, err := os.Stat(paths.IPSStateFile()); !os.IsNotExist(err) {
@@ -117,11 +122,11 @@ func TestAttackScoring(t *testing.T) {
 	late := newAgent()
 	late.trafficTick(ctx)
 	attack(late)
-	if info, _ := late.ipsInfo(); len(info.Decisions) != 1 {
+	if info, _ := late.ipsInfo(ctx); len(info.Decisions) != 1 {
 		t.Fatalf("no decision to hold back: %+v", info)
 	}
 	late.ipsAllowed.Store(false)
-	if info, d := late.ipsInfo(); len(info.Decisions) != 0 || info.Decisions == nil || len(d.Decisions) != 0 {
+	if info, d := late.ipsInfo(ctx); len(info.Decisions) != 0 || info.Decisions == nil || len(d.Decisions) != 0 {
 		t.Fatalf("addresses sent after the local switch: %+v", info)
 	}
 	late.stopTraffic(false)
@@ -154,7 +159,13 @@ func TestAttackScoringCommand(t *testing.T) {
 		{`allow = ["scan_all"]`, "observe", ""},
 		{"[ips]\nenabled = false", "observe", command.CodePolicyDenied},
 		{"[ips]\nenabled = false", "off", ""},
-		{"", "block", command.CodeInvalidArgs},
+		{"", "block", ""},
+		{"", "purge", command.CodeInvalidArgs},
+		{"[ips]\nenabled = false", "block", command.CodePolicyDenied},
+		// Blocking changes the firewall: whoever forbids that on the server forbids this too.
+		{`mode = "monitor"`, "block", command.CodePolicyDenied},
+		{`allow = ["scan_all"]`, "block", command.CodePolicyDenied},
+		{"[firewall]\nenabled = false", "block", command.CodePolicyDenied},
 	} {
 		rj := check(c.toml, c.mode)
 		if (rj == nil) != (c.code == "") || rj != nil && rj.Code != c.code {

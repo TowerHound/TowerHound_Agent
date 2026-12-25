@@ -166,7 +166,7 @@ func (r *Runner) discover(ctx context.Context) {
 	for _, s := range found {
 		keep[s.Path] = true
 		if l, ok := r.logs[s.Path]; ok {
-			l.src.Domain = s.Domain
+			l.src.Domain, l.src.Direct = s.Domain, s.Direct
 			continue
 		}
 		var pos *Position
@@ -300,6 +300,7 @@ func (r *Runner) parsed(l *logState, line []byte, e *Entry) {
 	if r.ownAgent != "" && e.UserAgent == r.ownAgent && r.ownMade(domain, e, r.agg.Proxies.Resolve(e).Addr) {
 		return
 	}
+	e.direct, e.uaLogged, e.siteLog = l.src.Direct, l.parser.Format().Has(fUserAgent), l.src.Domain != ""
 	r.agg.Add(domain, e)
 }
 

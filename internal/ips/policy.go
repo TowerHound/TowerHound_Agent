@@ -1,9 +1,9 @@
 // Package ips scores the attack evidence the access logs show per visitor address and decides which addresses would be
-// blocked (agent protocol §18).
+// or, when the panel switched blocking on, are blocked for a while (agent protocol §18).
 //
-// This version only observes: it changes nothing on the server and has no code path that could block an address. The
-// result is a list of decisions ("this address would have been blocked, for this long, because of this evidence") that
-// goes to the panel with the heartbeat, so the rules can be judged on real traffic before blocking is ever switched on.
+// The result is a list of decisions ("this address, for this long, because of this evidence") that goes to the panel
+// with the heartbeat. This package changes nothing on the server: in the block mode Blocked returns the addresses, and
+// the agent hands them to the firewall. Both modes decide alike, so what is observed is what would happen.
 //
 // The policy (mode, scoring, exempt addresses) comes from the panel as a signed ips_policy command. policy.toml
 // [ips] enabled = false on the server wins over it.
@@ -21,11 +21,15 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 )
 
-// Modes. There is no blocking mode: an agent that does not know a mode rejects the policy.
+// Modes. An agent that does not know a mode rejects the policy.
 const (
 	ModeOff     = "off"
 	ModeObserve = "observe"
+	ModeBlock   = "block"
 )
+
+// MaxBlockDuration is the longest an address is blocked without a person deciding it, whatever the policy says.
+const MaxBlockDuration = 7 * 86400
 
 // MaxExempt is the most entries all exempt lists may hold together.
 const MaxExempt = 20000
@@ -38,6 +42,22 @@ type Policy struct {
 	Scoring   Scoring `json:"scoring"`
 	Durations []int64 `json:"durations"` // block length of the first, second, ... offence in seconds
 	Exempt    Exempt  `json:"exempt"`
+	// Blocking belongs to the block mode and to no other.
+	Blocking *Blocking `json:"blocking,omitempty"`
+}
+
+// Blocking are the limits of the block mode.
+type Blocking struct {
+	// Since is when blocking was switched on or started again in the panel. A new value starts with an empty list and
+	// closes the circuit breaker.
+	Since int64 `json:"since"`
+	// The circuit breaker: more than MaxNew addresses in NewWindow seconds, or more than MaxTotal at once, look like a
+	// mistake. No further address is blocked then until a person starts blocking again.
+	MaxNew    int   `json:"max_new"`
+	NewWindow int64 `json:"new_window"`
+	MaxTotal  int   `json:"max_total"`
+	// APITimeout is after how many seconds without the API every address is let in again.
+	APITimeout int64 `json:"api_timeout"`
 }
 
 // Scoring are the thresholds. They are part of the policy so they can be tuned on observed data without an agent
@@ -77,14 +97,31 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 	if !versionPattern.MatchString(p.Version) {
 		return nil, errors.New("version must be a sha256")
 	}
-	if p.Mode != ModeOff && p.Mode != ModeObserve {
+	if p.Mode != ModeOff && p.Mode != ModeObserve && p.Mode != ModeBlock {
 		return nil, fmt.Errorf("unknown mode %q", p.Mode)
 	}
-	s := p.Scoring
-	for _, c := range []struct {
+	if (p.Mode == ModeBlock) != (p.Blocking != nil) {
+		return nil, errors.New("blocking belongs to mode block, and only to it")
+	}
+	type bound struct {
 		name      string
 		v, lo, hi int64
-	}{
+	}
+	if b := p.Blocking; b != nil {
+		for _, c := range []bound{
+			{"since", b.Since, 1, 1 << 40},
+			{"max_new", int64(b.MaxNew), 1, 500},
+			{"new_window", b.NewWindow, 60, 3600},
+			{"max_total", int64(b.MaxTotal), 1, maxBlocks},
+			{"api_timeout", b.APITimeout, 60, 3600},
+		} {
+			if c.v < c.lo || c.v > c.hi {
+				return nil, fmt.Errorf("blocking.%s must be between %d and %d", c.name, c.lo, c.hi)
+			}
+		}
+	}
+	s := p.Scoring
+	for _, c := range []bound{
 		{"window", s.Window, 60, 3600},
 		{"threshold", int64(s.Threshold), 50, 1000},
 		// One request must never be enough, whatever the panel sends.
@@ -104,6 +141,9 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 	for _, d := range p.Durations {
 		if d < 60 || d > 30*86400 {
 			return nil, errors.New("durations must be between 60 seconds and 30 days")
+		}
+		if p.Mode == ModeBlock && d > MaxBlockDuration {
+			return nil, errors.New("an address is blocked for 7 days at most")
 		}
 	}
 	if _, err := p.Exempt.compile(); err != nil {

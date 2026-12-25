@@ -230,9 +230,8 @@ func ClassifyUA(ua string) (class, family string) {
 	return UAOther, "other"
 }
 
-// RefererHost returns the host of an external referer ("" for none, a malformed value or a link from the site
-// itself). The path and the query string are dropped.
-func RefererHost(ref, site string) string {
+// refererHost returns the host of a referer ("" for none or a malformed value).
+func refererHost(ref string) string {
 	if ref == "" || ref == "-" {
 		return ""
 	}
@@ -240,7 +239,13 @@ func RefererHost(ref, site string) string {
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
-	h := strings.ToLower(u.Hostname())
+	return strings.ToLower(u.Hostname())
+}
+
+// RefererHost returns the host of an external referer ("" for none, a malformed value or a link from the site
+// itself). The path and the query string are dropped.
+func RefererHost(ref, site string) string {
+	h := refererHost(ref)
 	if h == site || strings.TrimPrefix(h, "www.") == strings.TrimPrefix(site, "www.") {
 		return ""
 	}

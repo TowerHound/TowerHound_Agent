@@ -21,9 +21,9 @@ import (
 
 // ---- attack scoring (protocol §18) ----
 //
-// The access log reader hands every request to the scoring engine while the panel's signed policy says "observe" and
-// policy.toml allows it. The engine only keeps a list of addresses that would have been blocked; nothing on the
-// server changes. New and changed entries go out with the heartbeat.
+// The access log reader hands every request to the scoring engine while the panel's signed policy says "observe" or
+// "block" and policy.toml allows it. The engine keeps a list of addresses; new and changed entries go out with the
+// heartbeat. Only in the block mode does the list reach the firewall (ipsblock.go).
 
 const (
 	ipsPerHeartbeat = 50
@@ -93,7 +93,7 @@ func (a *Agent) applyIPS() {
 		return
 	}
 	p := a.ipsPolicy.Load()
-	if p == nil || p.Mode != ips.ModeObserve || a.ipsDisabledBy() != "" {
+	if p == nil || p.Mode == ips.ModeOff || a.ipsDisabledBy() != "" {
 		if a.ipsRunning != "" {
 			a.Log.Info("attack scoring is off")
 		}
@@ -122,7 +122,7 @@ func (a *Agent) applyIPS() {
 			if err := a.ips.Load(a.Paths.IPSStateFile()); err != nil {
 				a.Log.Warn("cannot read the attack scoring state; starting empty", "err", err)
 			}
-			a.Log.Info("attack scoring is on (observe only: no address is blocked)")
+			a.Log.Info("attack scoring is on", "mode", p.Mode)
 		}
 	}
 	a.ips.Tick()
@@ -159,15 +159,16 @@ func ownAddresses() []netip.Addr {
 }
 
 // ipsInfo is the heartbeat ips block and the delivery to acknowledge once the API accepted it.
-func (a *Agent) ipsInfo() (*api.IPSInfo, ips.Delivery) {
+func (a *Agent) ipsInfo(ctx context.Context) (*api.IPSInfo, ips.Delivery) {
 	st := a.ips.Status()
 	p, disabledBy := a.ipsPolicy.Load(), a.ipsDisabledBy()
 	d := ips.Delivery{Decisions: []ips.Decision{}}
-	if p != nil && p.Mode == ips.ModeObserve && disabledBy == "" {
+	if p != nil && p.Mode != ips.ModeOff && disabledBy == "" {
 		// Asked here too: the traffic loop may not have seen a local switch yet, and from then on no address leaves.
 		d = a.ips.Pending(ipsPerHeartbeat)
 	}
-	info := &api.IPSInfo{Mode: st.Mode, Tracked: st.Tracked, Active: st.Active, Dropped: st.Dropped, Decisions: d.Decisions}
+	info := &api.IPSInfo{Mode: st.Mode, Tracked: st.Tracked, Active: st.Active, Dropped: st.Dropped, Decisions: d.Decisions,
+		Blocking: a.blockingInfo(ctx, st)}
 	if p != nil {
 		info.PolicyVersion = &p.Version
 		if p.Mode != ips.ModeOff {
@@ -215,6 +216,12 @@ func ipsStatus(paths config.Paths, agentID string, pol policy.Policy) string {
 		return ips.ModeOff
 	case !pol.IPSEnabled || !pol.Metrics.Enabled || !pol.Metrics.Traffic || !pol.Metrics.TrafficSources:
 		return "off (switched off in policy.toml)"
+	}
+	if p.Mode == ips.ModeBlock {
+		if !pol.Permits(policy.FirewallApply) {
+			return "observe only (policy.toml does not permit blocking)"
+		}
+		return "block (attacking addresses are blocked on ports 80 and 443 for a limited time)"
 	}
 	return "observe only (no address is blocked)"
 }

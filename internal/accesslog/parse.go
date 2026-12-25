@@ -24,6 +24,11 @@ type Entry struct {
 	Bytes     int64
 	Referer   string
 	UserAgent string
+
+	// Set by the Runner, not by Parse: what is known about the log the line comes from.
+	direct   bool // Peer is the address that connected
+	uaLogged bool // the format records the User-Agent
+	siteLog  bool // the log belongs to one configured site
 }
 
 var (

@@ -33,9 +33,14 @@ func (a *Agent) discoverer() *accesslog.Discoverer {
 func (a *Agent) trafficLoop(ctx context.Context) {
 	defer a.saveIPS(true)
 	defer a.stopTraffic(false)
+	defer a.unblockAll()
 	for {
 		a.trafficTick(ctx)
-		if !sleep(ctx, accesslog.PollEvery, nil) {
+		every := accesslog.PollEvery
+		if a.blocking() {
+			every = blockPollEvery
+		}
+		if !sleep(ctx, every, nil) {
 			return
 		}
 	}
@@ -44,6 +49,8 @@ func (a *Agent) trafficLoop(ctx context.Context) {
 // trafficTick starts, polls or stops the reader according to the plan and the local policy.
 func (a *Agent) trafficTick(ctx context.Context) {
 	a.applyIPS()
+	a.holdBlocking(ctx)
+	defer a.syncBlocked(ctx)
 	if !a.trafficWanted() {
 		a.stopTraffic(true)
 		return
