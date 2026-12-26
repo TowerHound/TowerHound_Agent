@@ -74,7 +74,7 @@ func maskSegment(s string) string {
 		return "{id}" + ext
 	case len(base) >= 16 && allHex(base):
 		return "{token}" + ext
-	case len(base) >= 20 && looksRandom(base):
+	case len(base) >= 20 && (looksRandom(base) || singleCaseToken(base)):
 		return "{token}" + ext
 	}
 	return ""
@@ -140,6 +140,24 @@ func looksRandom(s string) bool {
 		}
 	}
 	return digit > 0 && upper > 0 && lower > 0 && sep*8 <= len(s)
+}
+
+// singleCaseToken: letters and digits only, with digits in at least two places. This finds tokens in a single letter
+// case; a long word with a number at its end ("donaudampfschifffahrt2026") is kept.
+func singleCaseToken(s string) bool {
+	groups, inDigits := 0, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		digit := c >= '0' && c <= '9'
+		if !digit && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+		if digit && !inDigits {
+			groups++
+		}
+		inDigits = digit
+	}
+	return groups >= 2
 }
 
 // User-agent classes (protocol §16.3).
