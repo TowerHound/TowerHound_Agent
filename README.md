@@ -1,5 +1,7 @@
 # TowerHound agent
 
+[Website](https://towerhound.com) · [Documentation](https://towerhound.com/docs) · [Security model](https://towerhound.com/docs/security-model)
+
 The TowerHound agent (Go) runs on the customer's server. It collects malware scanner engine results,
 sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and verifies **signed** commands coming
 from the panel.
