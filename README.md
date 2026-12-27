@@ -5,17 +5,19 @@ sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and ver
 from the panel.
 
 > **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, signed command verification and
-> execution, scan collection and server health metrics work; `scanner ensure` installs the bundled scanner engine. The production command
-> key is not embedded yet (see "Out of scope" below), so a production build still rejects every command.
+> execution, scan collection, server health metrics, port access rules and attack scoring work; `scanner ensure` installs the
+> bundled scanner engine.
 
 ## Product principles
 
 - **Outbound connections only.** The agent listens on no port; all traffic is HTTPS requests to the API
   (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). This is also enforced by a test
   (`cmd/towerhound-agent/main_test.go`).
-- **There is no generic command execution capability, and there never will be.** The agent only knows six scanner
-  actions (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`) and invokes the engine without a shell,
-  with a fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
+- **There is no generic command execution capability, and there never will be.** The agent accepts ten
+  commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
+  its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`) and
+  one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`). It invokes the engine without a shell, with a
+  fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
   this repository.
 - **The API is not trusted.** Every command is checked for its signature against an embedded public key, the target
   agent, the time window, the local policy, and its arguments/paths. Command keys do not come from the API; they are
@@ -80,9 +82,9 @@ means "upgrade required but `--no-upgrade` was given".
 ### The `dev` build tag
 
 A binary built with `-tags dev` embeds the **public** command/release keys from the agent protocol test vectors
-(`cmd-test-1`, `rel-test-1`); `towerhound-agent version` says so explicitly. The production binary has no embedded
-command key yet (it will be added once the signing service is in place), so it rejects every command with
-`unknown_key`, which is the safe default.
+(`cmd-test-1`, `rel-test-1`); `towerhound-agent version` says so explicitly. The production binary
+embeds only the production public keys (`internal/trust/keys_prod.go`), so it rejects a command signed with any other
+key with `unknown_key`.
 
 ## Install
 
@@ -696,11 +698,6 @@ already had it enabled keeps it).
 | `internal/mockapi`, `cmd/towerhound-mockapi` | Development only: mock API |
 
 Section references (§) point to the TowerHound agent protocol.
-
-## Out of scope (next steps)
-
-- Production command keys: added to `internal/trust/keys_prod.go` (current + next) once the command signing key is
-  generated on the signing host. Until then a production build rejects every command with `unknown_key`.
 
 ## License
 
