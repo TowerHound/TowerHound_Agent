@@ -12,9 +12,10 @@ from the panel.
 
 ## Product principles
 
-- **Outbound connections only.** The agent listens on no port; all traffic is HTTPS requests to the API
-  (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). This is also enforced by a test
-  (`cmd/towerhound-agent/main_test.go`).
+- **Outbound connections only.** The agent listens on no port, which a test enforces
+  (`cmd/towerhound-agent/main_test.go`). It makes HTTPS requests to the API and downloads its signed updates from
+  `https://get.towerhound.com` (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). The scanner engine
+  downloads its malware signatures over HTTPS from their provider; the agent's proxy setting does not cover that.
 - **There is no generic command execution capability, and there never will be.** The agent accepts ten
   commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
   its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`) and
