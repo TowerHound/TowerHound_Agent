@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -85,7 +88,7 @@ func TestLayout(t *testing.T) {
 
 func TestListable(t *testing.T) {
 	for p, want := range map[string]bool{
-		"/a/b.php": true, "/a/\u00fc \"'$(x)\\.php": true, "/a/\xff.php": true, "/a/b\nc.php": false, "/a/b\rc": false, "/a/b\tc": false, "a/b": false,
+		"/a/b.php": true, "/a/\u00fc \"'$(x)\\.php": true, "/a/\xff.php": false, "/a/b\nc.php": false, "/a/b\rc": false, "/a/b\tc": false, "a/b": false,
 		"/" + strings.Repeat("a", 4096): false,
 	} {
 		if listable(p) != want {
@@ -202,24 +205,28 @@ func TestFileFilter(t *testing.T) {
 	write("real/a.php", 100, 0o644)
 	os.Symlink("real", filepath.Join(dir, "linked"))
 	os.WriteFile(filepath.Join(dir, "ignore_file_ext"), []byte("# endings\n.bak\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "ignore_paths"), []byte("\n/skipped/.*\\.php$\n["), 0o644)
+	// The path of something on this server covers nothing but that; other patterns match anywhere.
+	os.WriteFile(filepath.Join(dir, "ignore_paths"), []byte("\n/skipped/.*\\.php$\n[\n/usr/local/tool\n/usr/bin\n"+dir+"/own\n"), 0o644)
 	f := readFileFilter(dir)
 	for p, want := range map[string]bool{
-		write("a.php", 100, 0o644):             true,
-		write("small", 24, 0o644):              false,
-		write("large", 2047<<10+1, 0o644):      false,
-		write("just", 2047<<10, 0o644):         true,
-		write("none", 100, 0):                  true, // its mode can change without an event
-		write("line\nbreak", 100, 0o644):       true,
-		write("skipped/a.php", 100, 0o644):     false,
-		write("skipped/a.js", 100, 0o644):      true,
-		write("x.BAK", 100, 0o644):             false,
-		filepath.Join(dir, "link.php"):         false,
-		filepath.Join(dir, "linked", "a.php"):  false,
-		filepath.Join(dir, "real", "a.php"):    true,
-		filepath.Join(dir, "real", "gone.php"): false,
-		filepath.Join(dir, "real"):             false,
-		"/etc/passwd":                          false, // belongs to root
+		write("a.php", 100, 0o644):                true,
+		write("small", 24, 0o644):                 false,
+		write("large", 2047<<10+1, 0o644):         false,
+		write("just", 2047<<10, 0o644):            true,
+		write("none", 100, 0):                     true, // its mode can change without an event
+		write("line\nbreak", 100, 0o644):          true,
+		write("skipped/a.php", 100, 0o644):        false,
+		write("skipped/a.js", 100, 0o644):         true,
+		write("own/a.php", 100, 0o644):            false,
+		write("usr/local/tool/a.php", 100, 0o644): true,
+		write("usr/bin/a.php", 100, 0o644):        true,
+		write("x.BAK", 100, 0o644):                false,
+		filepath.Join(dir, "link.php"):            false,
+		filepath.Join(dir, "linked", "a.php"):     false,
+		filepath.Join(dir, "real", "a.php"):       true,
+		filepath.Join(dir, "real", "gone.php"):    false,
+		filepath.Join(dir, "real"):                false,
+		"/etc/passwd":                             false, // belongs to root
 	} {
 		if os.Getuid() == 0 && want {
 			continue
@@ -238,7 +245,14 @@ type fakeLauncher struct {
 	found  [][]string
 	broken bool
 	block  chan struct{}
-	site   string // no check may see a path in it
+	site   string                     // no check may see a path in it
+	lists  map[string]map[string]bool // files with hits by list: what the scans on record found
+}
+
+func (f *fakeLauncher) recorded(_ context.Context, list string) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists[list], nil
 }
 
 func (f *fakeLauncher) run(ctx context.Context, j job) ([]byte, error) {
@@ -264,6 +278,16 @@ func (f *fakeLauncher) run(ctx context.Context, j job) ([]byte, error) {
 			return nil, errors.New("timeout")
 		}
 		f.found = append(f.found, list)
+		files := map[string]bool{}
+		for _, p := range list {
+			if c, _ := os.ReadFile(p); strings.Contains(string(c), "bad") {
+				files[p] = true
+			}
+		}
+		if f.lists == nil {
+			f.lists = map[string]map[string]bool{}
+		}
+		f.lists[j.args[len(j.args)-1]] = files
 		return nil, nil
 	}
 	if !j.silent || j.args[0] != "--hook-scan" || j.memory == "" {
@@ -320,6 +344,7 @@ func newPipeBench(t *testing.T) *pipeBench {
 	b.filter = func() fileFilter { return fileFilter{any: true} }
 	b.pipeline.lost = func(_, a string) { b.mu.Lock(); defer b.mu.Unlock(); b.lost = append(b.lost, a) }
 	b.f.site = b.site
+	b.pipeline.recorded = b.f.recorded
 	return b
 }
 
@@ -395,6 +420,109 @@ func TestFilesWithNamesTheEngineCannotRecord(t *testing.T) {
 	if got := b.unrecorded(); len(got) != 0 {
 		t.Fatalf("%q is gone", got)
 	}
+}
+
+// A file that changes between a check and the scan on record must not disappear silently.
+func TestFilesTheScanOnRecordMisses(t *testing.T) {
+	b := newPipeBench(t)
+	var mu sync.Mutex
+	hide := true
+	bad := filepath.Join(b.site, "a", "bad.php")
+	b.pipeline.recorded = func(ctx context.Context, list string) (map[string]bool, error) {
+		files, err := b.f.recorded(ctx, list)
+		mu.Lock()
+		defer mu.Unlock()
+		if hide {
+			files = maps.Clone(files)
+			delete(files, bad)
+		}
+		return files, err
+	}
+	// Another file of the list is recorded; that does not cover this one.
+	b.write("a", "bad.php")
+	other := b.write("a", "bad2.php")
+	b.start(t)
+	waitFor(t, "missed again and again", func() bool {
+		b.pipeline.mu.Lock()
+		defer b.pipeline.mu.Unlock()
+		m := b.pipeline.missed[bad]
+		return m != nil && m.times == missedTries+1
+	})
+	if got := b.unrecorded(); !slices.Equal(got, []string{bad}) {
+		t.Fatalf("%q", got)
+	}
+	if _, found, _, _ := b.f.snapshot(); !slices.Contains(found, other) {
+		t.Fatalf("%q", found)
+	}
+	time.Sleep(5 * b.window)
+	if _, _, _, reports := b.f.snapshot(); reports != missedTries+1 {
+		t.Fatalf("%d scans on record without a change", reports)
+	}
+	mu.Lock()
+	hide = false
+	mu.Unlock()
+	b.add("a", bad)
+	waitFor(t, "recorded", func() bool { return len(b.unrecorded()) == 0 })
+}
+
+func TestMissedFilesThatWereCleanedUp(t *testing.T) {
+	b := newPipeBench(t)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	p := b.write("a", "bad.php")
+	it := []item{{"a", p}}
+	miss := func() { b.pipeline.mu.Lock(); defer b.pipeline.mu.Unlock(); b.compare(it, nil) }
+	miss()
+	b.checked(it, nil, lane{})
+	if got := b.unrecorded(); len(got) != 0 {
+		t.Fatalf("%q was cleaned up", got)
+	}
+	os.Remove(p)
+	miss()
+	if got := b.unrecorded(); len(got) != 0 {
+		t.Fatalf("%q was deleted", got)
+	}
+	// Once is an accident. An account where it goes on is reported for a day, whatever the files look like now.
+	miss()
+	if got := b.unrecorded(); !slices.Equal(got, []string{p}) {
+		t.Fatalf("%q", got)
+	}
+	now = now.Add(missedFor)
+	if got := b.unrecorded(); len(got) != 0 || len(b.missed) != 0 || len(b.misses) != 0 {
+		t.Fatalf("%q", got)
+	}
+	for i := range maxMissed + 10 {
+		b.compare([]item{{"a", fmt.Sprint("/x/", i)}}, nil)
+	}
+	if len(b.missed) != maxMissed {
+		t.Fatal(len(b.missed))
+	}
+}
+
+func TestRecordedFiles(t *testing.T) {
+	r := runner{
+		"--json-report list":          `{"schema_version":"1.2","type":"report_list","active":[],"stopped":[],"reports":[{"scan_id":"261230-1928.2","path":"/w/found-b.list"},{"scan_id":"261230-1928.1","path":"/w/found-a.list"}]}`,
+		"--json-report 261230-1928.1": `{"schema_version":"1.2","type":"scan","reports":[{"scan_id":"261230-1928.1","completed_epoch":1,"hits":[{"file":"/s/a b.php"}]}]}`,
+	}
+	got, err := recordedFiles(t.Context(), r, "/w/found-a.list")
+	if err != nil || len(got) != 1 || !got["/s/a b.php"] {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got, err := recordedFiles(t.Context(), r, "/w/found-c.list"); err != nil || len(got) != 0 { // all files were gone
+		t.Fatalf("%v %v", got, err)
+	}
+	if _, err := recordedFiles(t.Context(), r, "/w/found-b.list"); err == nil {
+		t.Fatal("an unreadable report is no empty one")
+	}
+}
+
+type runner map[string]string
+
+func (r runner) Run(_ context.Context, args ...string) ([]byte, error) {
+	if out, ok := r[strings.Join(args, " ")]; ok {
+		return []byte(out), nil
+	}
+	return nil, errors.New("no such report")
 }
 
 func TestRoundsAreLimitedInBytes(t *testing.T) {
@@ -690,7 +818,7 @@ func startService(t *testing.T, k *fakeKernel, prepare ...func(home string)) *se
 	b.f.site = b.home
 	var err error
 	b.Service, err = New(Options{
-		Dir: filepath.Join(dir, "work"), Engine: scanner.Engine{Dir: dir}, Log: quiet(), kernel: k, launch: b.f, window: 30 * time.Millisecond, allowAny: true,
+		Dir: filepath.Join(dir, "work"), Engine: scanner.Engine{Dir: dir}, Log: quiet(), kernel: k, launch: b.f, recorded: b.f.recorded, window: 30 * time.Millisecond, allowAny: true,
 		layout:  func([]string) layout { return layout{bases: []base{{b.home, baseHomes}}} },
 		mounts:  func() ([]mount, error) { return []mount{{"/", "ext4"}}, nil },
 		monitor: func(string) bool { return false },
@@ -851,7 +979,7 @@ func TestUnsupported(t *testing.T) {
 
 func TestCatchUp(t *testing.T) {
 	old := time.Now().Add(-72 * time.Hour)
-	var recent, private string
+	var recent, other, private string
 	b := startService(t, &fakeKernel{}, func(home string) {
 		put := func(name string) string {
 			p := filepath.Join(home, name)
@@ -860,12 +988,13 @@ func TestCatchUp(t *testing.T) {
 			return p
 		}
 		recent = put("bob/public_html/a/b/bad.php")
-		put("ann/public_html/one.php")
+		other = put("ann/public_html/one.php")
 		private = put("bob/mail/new/bad-mail")
 		os.Symlink(filepath.Join(home, "ann"), filepath.Join(home, "eve"))
 	})
 	waitFor(t, "recent file", b.hasFound(recent))
 	waitFor(t, "end", func() bool { return b.Status().CatchUp.Finished > 0 })
+	waitFor(t, "other file", func() bool { checked, _, _, _ := b.f.snapshot(); return slices.Contains(checked, other) })
 	checked, _, _, _ := b.f.snapshot()
 	if len(checked) != 2 || slices.Contains(checked, private) {
 		t.Fatalf("%q", checked)
@@ -1135,5 +1264,56 @@ func TestUnitSkipsPathsThatNeedQuoting(t *testing.T) {
 	argv := strings.Join(l.argv("u", job{readOnly: []string{"/home", "/srv/with space"}}), "|")
 	if !strings.Contains(argv, "|ReadOnlyPaths=-/home|") || strings.Contains(argv, "space") {
 		t.Error(argv)
+	}
+}
+
+// A customer with many domains has one account per domain, but only one turn for slow reports.
+func TestOwnerOf(t *testing.T) {
+	dir := t.TempDir()
+	if got := ownerOf(filepath.Join(dir, "gone")); got != filepath.Join(dir, "gone") {
+		t.Fatal(got)
+	}
+	want := strconv.Itoa(os.Getuid())
+	if os.Getuid() == 0 {
+		want = dir // not a customer
+	}
+	if got := ownerOf(dir); got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+
+	b := newPipeBench(t)
+	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
+	os.Mkdir(one, 0o755)
+	os.Mkdir(two, 0o755)
+	b.slow[ownerOf(one)] = time.Now()
+	if !b.retries(one) || b.retries(two) != (os.Getuid() != 0) || b.retries("/elsewhere") {
+		t.Fatal("wrong accounts are filed apart")
+	}
+	b.slow[ownerOf(one)] = time.Now().Add(-apartFor)
+	if b.retries(one) || len(b.slow) != 0 {
+		t.Fatal("still filed apart")
+	}
+}
+
+// A scan whose record cannot be read is filed again.
+func TestUnreadableRecord(t *testing.T) {
+	b := newPipeBench(t)
+	var calls atomic.Int32
+	b.pipeline.recorded = func(ctx context.Context, list string) (map[string]bool, error) {
+		if calls.Add(1) == 1 {
+			return nil, errors.New("broken report")
+		}
+		return b.f.recorded(ctx, list)
+	}
+	b.write("a", "bad.php")
+	b.start(t)
+	waitFor(t, "second scan on record", func() bool { return calls.Load() == 2 })
+	if got := b.unrecorded(); len(got) != 0 {
+		t.Fatalf("%q", got)
+	}
+	b.pipeline.mu.Lock()
+	defer b.pipeline.mu.Unlock()
+	if len(b.misses) != 0 || len(b.slow) == 0 {
+		t.Fatalf("not counted as a failed scan: %v %v", b.misses, b.slow)
 	}
 }

@@ -37,12 +37,29 @@ func readFileFilter(engineDir string) fileFilter {
 			continue
 		}
 		re, err := regexp.Compile(line)
+		if err == nil && absolute(line) {
+			re, err = regexp.Compile("^(?:" + line + ")")
+		}
 		if err != nil {
 			re = regexp.MustCompile(regexp.QuoteMeta(line))
 		}
 		f.ignorePaths = append(f.ignorePaths, re)
 	}
 	return f
+}
+
+// absolute reports whether a pattern is the path of something on this server. The engine would also ignore a directory of
+// a site with that path in its own; a part of a path like "/cache/" may match anywhere.
+func absolute(line string) bool {
+	if !strings.HasPrefix(line, "/") {
+		return false
+	}
+	if _, err := os.Lstat(line); err == nil {
+		return true
+	}
+	parent := path.Dir(path.Clean(line))
+	_, err := os.Lstat(parent)
+	return parent != "/" && err == nil
 }
 
 func readLines(file string) []string {

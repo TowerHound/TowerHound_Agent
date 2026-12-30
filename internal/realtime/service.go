@@ -66,6 +66,7 @@ type Options struct {
 	layout   func(extra []string) layout
 	mounts   func() ([]mount, error)
 	monitor  func(engineDir string) bool
+	recorded func(ctx context.Context, list string) (map[string]bool, error)
 	allowAny bool // no size and owner limits
 }
 
@@ -78,7 +79,8 @@ type Status struct {
 	Unwatched []Unwatched
 	// DailySkipped: the engine's own monitor runs, so its daily scan does not.
 	DailySkipped bool
-	// Unrecorded are files with malware that have a name the engine cannot record, so no scan shows them.
+	// Unrecorded are files with malware that no scan shows: the engine cannot record their name, or they changed before
+	// they were recorded.
 	Unrecorded []string
 }
 
@@ -118,6 +120,11 @@ func New(o Options) (*Service, error) {
 	if o.monitor == nil {
 		o.monitor = engineMonitorRuns
 	}
+	if o.recorded == nil {
+		o.recorded = func(ctx context.Context, list string) (map[string]bool, error) {
+			return recordedFiles(ctx, o.Engine, list)
+		}
+	}
 	if o.Reported == nil {
 		o.Reported = func() {}
 	}
@@ -146,6 +153,7 @@ func New(o Options) (*Service, error) {
 		return f
 	}
 	s.pipe.reported = o.Reported
+	s.pipe.recorded = o.recorded
 	s.pipe.lost = func(reason, account string) { s.catch.request(reason, account, 1) }
 	s.catch = newCatchUp(filepath.Join(o.Dir, "catch-up.json"), o.Log)
 	s.catch.sweep = s.sweep

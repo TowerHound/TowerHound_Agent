@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -83,6 +84,8 @@ type pipeline struct {
 	lost func(reason, account string)
 	// reported is called after a scan with findings was filed.
 	reported func()
+	// recorded returns the files with hits in the scan on record of a list.
+	recorded func(ctx context.Context, list string) (map[string]bool, error)
 	now      func() time.Time
 
 	mu        sync.Mutex
@@ -94,11 +97,13 @@ type pipeline struct {
 	found     queue
 	apart     map[string]*apart // accounts that are checked on their own
 	reports   map[string]*allowance
-	failing   int           // failed rounds in a row
-	brokenAt  time.Time     // the engine itself failed then and has not worked since
-	leftAt    time.Time     // files of an account were last left unchecked or unreported
-	nameless  []string      // files with hits the engine cannot record
-	room      chan struct{} // closed when a queue became shorter
+	failing   int                    // failed rounds in a row
+	brokenAt  time.Time              // the engine itself failed then and has not worked since
+	leftAt    time.Time              // files of an account were last left unchecked or unreported
+	missed    map[string]*missed     // files with hits that no scan on record has, by path
+	misses    map[string][]time.Time // latest scans on record that missed files, by account
+	slow      map[string]time.Time   // last failed report, by owner
+	room      chan struct{}          // closed when a queue became shorter
 	stats     Stats
 	wakeQuick chan struct{}
 	wakeBulk  chan struct{}
@@ -132,6 +137,8 @@ func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 		dir: dir, launch: l, log: log, window: defaultWindow, limit: maxQueued, now: time.Now,
 		filter:  func() fileFilter { return fileFilter{} },
 		release: func() {}, lost: func(string, string) {}, reported: func() {},
+		recorded: func(context.Context, string) (map[string]bool, error) { return nil, nil },
+		missed:   map[string]*missed{}, misses: map[string][]time.Time{}, slow: map[string]time.Time{},
 		apart: map[string]*apart{}, reports: map[string]*allowance{}, room: make(chan struct{}),
 		wakeQuick: make(chan struct{}, 1), wakeBulk: make(chan struct{}, 1), wakeApart: make(chan struct{}, 1),
 		wakeSend: make(chan struct{}, 1), wakeRetry: make(chan struct{}, 1),
@@ -389,7 +396,7 @@ func (p *pipeline) check(ctx context.Context, items []item, l lane) {
 		return
 	}
 	if err == nil {
-		p.checked(copied, l)
+		p.checked(copied, hits, l)
 		p.hits(hits)
 		return
 	}
@@ -434,7 +441,7 @@ func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) 
 		paths[i] = copyName(dir, i)
 	}
 	work := filepath.Join(p.dir, l.name)
-	out, err := p.launchList(ctx, "check-", paths, job{
+	_, out, err := p.launchList(ctx, "check-", paths, job{
 		kind: "check", args: []string{"--hook-scan", "-co", overrides(l.workers), "-f"}, timeout: min(l.timeout, 2*time.Minute+time.Duration(len(copied))*time.Second/2),
 		memory: checkMemory, weight: l.weight, nice: l.nice, private: []string{"tmp", "sess"}, work: work, offline: true, silent: true,
 	})
@@ -465,12 +472,19 @@ func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) 
 var errNoVerdict = errors.New("the scanner engine gave no result")
 
 // checked counts a round that worked.
-func (p *pipeline) checked(items []item, l lane) {
+func (p *pipeline) checked(items, hits []item, l lane) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.Rounds++
 	p.stats.LastRound = p.now()
 	p.stats.Checked += int64(len(items))
+	if len(p.missed) > 0 {
+		for _, it := range items {
+			if m := p.missed[it.path]; m != nil && !slices.Contains(hits, it) {
+				m.clean = true
+			}
+		}
+	}
 	p.failing, p.brokenAt = 0, time.Time{}
 	if a := p.apart[items[0].account]; l.apart && a != nil && a.fails == 0 && len(a.batch) == 0 {
 		delete(p.apart, items[0].account) // it was only in the wrong round
@@ -544,16 +558,17 @@ func (p *pipeline) works(ctx context.Context, l lane) bool {
 	return err == nil
 }
 
-// launchList writes a list of files and runs the job on it.
-func (p *pipeline) launchList(ctx context.Context, prefix string, paths []string, j job) ([]byte, error) {
-	list := filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(time.Now()))+".list")
+// launchList writes a list of files and runs the job on it. It returns the name the list had, and the output.
+func (p *pipeline) launchList(ctx context.Context, prefix string, paths []string, j job) (list string, out []byte, err error) {
+	list = filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(time.Now()))+".list")
 	if err := os.WriteFile(list, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer os.Remove(list)
 	j.args = append(j.args, list)
 	j.readOnly = p.readOnly
-	return p.launch.run(ctx, j)
+	out, err = p.launch.run(ctx, j)
+	return list, out, err
 }
 
 // hits queues the files with hits: they are scanned again, now on record and under their own path.
@@ -565,13 +580,13 @@ func (p *pipeline) hits(items []item) {
 	for _, it := range items {
 		if listable(it.path) {
 			p.found.add(it.account, it.path)
+			if p.missed[it.path] != nil {
+				p.missedFile(it)
+			}
 			continue
 		}
 		p.log.Warn("malware found in a file whose name the scanner engine cannot record", "path", it.path)
-		if !slices.Contains(p.nameless, it.path) {
-			p.nameless = append(p.nameless, it.path)
-			p.nameless = p.nameless[max(0, len(p.nameless)-maxNameless):]
-		}
+		p.missedFile(it)
 	}
 	p.stats.Hits += int64(len(items))
 	dropped := p.trim()
@@ -579,26 +594,6 @@ func (p *pipeline) hits(items []item) {
 	p.left(dropped)
 	signal(p.wakeSend)
 	signal(p.wakeRetry)
-}
-
-// maxNameless bounds the files with hits that are remembered because they cannot be recorded.
-const maxNameless = 20
-
-// unrecorded returns the files with hits that the engine cannot record and that are still there.
-func (p *pipeline) unrecorded() []string {
-	p.mu.Lock()
-	list := slices.Clone(p.nameless)
-	p.mu.Unlock()
-	if len(list) == 0 {
-		return nil
-	}
-	filter, dirs := p.filter(), dirCheck{}
-	gone := map[string]bool{}
-	list = slices.DeleteFunc(list, func(f string) bool { gone[f] = !filter.keep(f, dirs); return gone[f] })
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.nameless = slices.DeleteFunc(p.nameless, func(f string) bool { return gone[f] })
-	return list
 }
 
 // allowance limits the reports of an account.
@@ -620,9 +615,29 @@ func (a *allowance) refill(now time.Time) {
 	}
 }
 
-// retries reports whether the reports of the account failed lately. They are filed apart from those of the others.
-func (a *allowance) retries(now time.Time) bool {
-	return !a.failedAt.IsZero() && now.Sub(a.failedAt) < apartFor
+// retries reports whether reports of the account failed lately, or of another one with the same owner. They are filed apart
+// from those of the others. The caller holds mu.
+func (p *pipeline) retries(account string) bool {
+	if len(p.slow) == 0 {
+		return false
+	}
+	owner := ownerOf(account)
+	at, ok := p.slow[owner]
+	if ok && p.now().Sub(at) >= apartFor {
+		delete(p.slow, owner)
+		ok = false
+	}
+	return ok
+}
+
+// ownerOf returns the user of an account's directory: with some control panels one customer has many accounts, one per
+// domain.
+func ownerOf(account string) string {
+	var st syscall.Stat_t
+	if syscall.Lstat(account, &st) != nil || st.Uid == 0 {
+		return account
+	}
+	return strconv.Itoa(int(st.Uid))
 }
 
 // takeFound returns the files of the account whose turn it is, or how long to wait for the next ones (0 = until something
@@ -632,7 +647,7 @@ func (p *pipeline) takeFound(retry bool) ([]item, time.Duration) {
 	defer p.mu.Unlock()
 	now := p.now()
 	for account, a := range p.reports {
-		if a.refill(now); a.left == reportBurst && !a.busy && !a.retries(now) {
+		if a.refill(now); a.left == reportBurst && !a.busy && a.tries == 0 {
 			delete(p.reports, account)
 		}
 	}
@@ -646,7 +661,7 @@ func (p *pipeline) takeFound(retry bool) ([]item, time.Duration) {
 		if a.busy {
 			continue
 		}
-		if a.retries(now) != retry {
+		if p.retries(account) != retry {
 			if wait == 0 {
 				wait = reportEvery // it may have changed lines by then
 			}
@@ -698,21 +713,29 @@ func (p *pipeline) report(ctx context.Context, items []item, retry bool, name st
 	account := items[0].account
 	filter, dirs := p.filter(), dirCheck{}
 	var paths []string
+	var list string
+	var recorded map[string]bool
 	for _, it := range items {
 		if filter.keep(it.path, dirs) {
 			paths = append(paths, it.path)
 		}
 	}
 	var err error
-	if len(paths) > 0 { // otherwise deleted or replaced meanwhile
+	if len(paths) > 0 {
 		timeout := reportFirst
 		if retry {
 			timeout = reportAgain
 		}
-		_, err = p.launchList(ctx, "found-", paths, job{
+		list, _, err = p.launchList(ctx, "found-", paths, job{
 			kind: "report", args: []string{"-co", overrides(quickWorkers), "-f"}, timeout: timeout + time.Duration(len(paths))*time.Second/5,
 			memory: checkMemory, weight: 100, nice: 5, private: []string{"tmp"}, work: filepath.Join(p.dir, name),
 		})
+		if err == nil {
+			// The files may have changed since they were checked, so having scanned them does not mean they are on record.
+			if recorded, err = p.recorded(ctx, list); err != nil {
+				err = fmt.Errorf("reading the scan on record: %w", err)
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return
@@ -721,10 +744,13 @@ func (p *pipeline) report(ctx context.Context, items []item, retry bool, name st
 	a := p.reports[account]
 	a.busy = false
 	giveUp := false
+	var again []item
 	if err == nil {
 		a.tries = 0
+		again = p.compare(items, recorded)
 	} else {
 		a.failedAt = p.now()
+		p.slow[ownerOf(account)] = a.failedAt
 		if a.tries++; a.tries >= reportTries {
 			giveUp, a.tries, p.leftAt = true, 0, p.now()
 			p.stats.Dropped += int64(len(paths))
@@ -737,6 +763,10 @@ func (p *pipeline) report(ctx context.Context, items []item, retry bool, name st
 	p.mu.Unlock()
 	signal(p.wakeSend)
 	signal(p.wakeRetry)
+	for _, it := range again {
+		p.log.Warn("malware found by a check is not in the scan on record", "path", it.path)
+		p.add(it.account, it.path)
+	}
 	switch {
 	case err != nil:
 		p.log.Warn("could not file the scan of changed files with findings", "account", account, "err", err)
@@ -744,7 +774,7 @@ func (p *pipeline) report(ctx context.Context, items []item, retry bool, name st
 			p.lost("a scan with findings failed", account)
 		}
 	case len(paths) > 0:
-		p.log.Info("malware found in changed files", "files_scanned", len(paths))
+		p.log.Info("malware found in changed files", "files_scanned", len(paths), "files_recorded", len(recorded))
 		p.reported()
 	}
 }

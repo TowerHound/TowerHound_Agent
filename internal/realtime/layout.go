@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
@@ -180,10 +181,10 @@ func (i interest) wants(name string) bool {
 
 // listable reports whether p can be written into a list of one path per line without being read as something else.
 func listable(p string) bool {
-	if len(p) >= 4096 || !path.IsAbs(p) {
+	if len(p) >= maxPath || !path.IsAbs(p) || !utf8.ValidString(p) { // tools of the engine drop or change other bytes
 		return false
 	}
-	for i := range len(p) { // bytes, not runes: a name need not be UTF-8
+	for i := range len(p) {
 		if p[i] < 0x20 || p[i] == 0x7f {
 			return false
 		}

@@ -597,13 +597,16 @@ How it works (`internal/realtime`):
 2. **Checking.** Changes are collected for 15 seconds and checked in a round that leaves no record. An account with more
    than 100 changed files goes through a queue of its own, so that a restore does not hold up an upload elsewhere. The
    agent applies the limits of the daily scan itself: no files of root, none above 2 MB, and the engine's lists of ignored
-   paths and name endings. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
+   paths and name endings. An ignored path of the server itself (e.g. `/usr/local/tool`) covers only that place, not a
+   directory of a site with the same path in its own. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
    after the round). After a failed round its accounts go on one by one, apart from all others for an hour; a file the
    engine cannot check makes the state `error` for half an hour.
 3. **Reporting.** Only files with hits are scanned again on record, one scan per account. That scan reaches the panel like
    every other one and can be used to quarantine; nothing is ever quarantined by itself. An account gets ten such scans at
-   once, then one every 15 minutes. A file whose name has a line break cannot be recorded by the engine: the heartbeat
-   names it instead.
+   once, then one every 15 minutes. The agent reads the record of each scan: a file that is missing in it, because it
+   changed meanwhile, is checked again up to three times. The heartbeat names the files with malware that no record has:
+   those still in place, all of an account where this happens three times within a day, and files whose name the engine
+   cannot record (a line break or invalid UTF-8).
 4. **Making up.** After a start of the agent, an overflow of the kernel's queue, too many open or queued files, or a
    failing engine, the files that changed in the last day are queued and checked in the same way (at most once an hour).
    This is done account by account and, when only one account missed something, for this one only. If an account cannot be
