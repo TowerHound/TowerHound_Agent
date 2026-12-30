@@ -435,7 +435,7 @@ func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) 
 	}
 	work := filepath.Join(p.dir, l.name)
 	out, err := p.launchList(ctx, "check-", paths, job{
-		kind: "check", args: []string{"--hook-scan", "-co", overrides(l.workers), "-f"}, timeout: min(l.timeout, time.Minute+time.Duration(len(copied))*time.Second/2),
+		kind: "check", args: []string{"--hook-scan", "-co", overrides(l.workers), "-f"}, timeout: min(l.timeout, 2*time.Minute+time.Duration(len(copied))*time.Second/2),
 		memory: checkMemory, weight: l.weight, nice: l.nice, private: []string{"tmp", "sess"}, work: work, offline: true, silent: true,
 	})
 	hit, ok := verdict(out)
