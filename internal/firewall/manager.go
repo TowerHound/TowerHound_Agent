@@ -155,6 +155,12 @@ type Manager struct {
 	mu         sync.Mutex
 	lastDrift  time.Time
 	autoLoaded bool // the table of the automatically blocked addresses may exist
+
+	// The list of known bad addresses (list.go).
+	listThere   bool   // its table may exist
+	listID      string // what is loaded
+	listLoaded  *ListLoaded
+	listRenewed time.Time
 }
 
 func (m *Manager) now() time.Time {
@@ -551,9 +557,9 @@ func (m *Manager) Startup(ctx context.Context) {
 		return
 	}
 	defer unlock()
-	m.autoLoaded = true // whatever an agent that was killed left behind
-	if err := m.dropAuto(ctx); err != nil {
-		m.log().Error("could not remove the automatically blocked addresses", "err", err)
+	m.autoLoaded, m.listThere = true, true // whatever an agent that was killed left behind
+	if err := m.dropBlocked(ctx); err != nil {
+		m.log().Error("could not remove the blocked addresses", "err", err)
 	}
 	s, err := m.load()
 	if err != nil {
@@ -591,8 +597,8 @@ func (m *Manager) Startup(ctx context.Context) {
 
 // suspend removes the table while the feature is switched off; the rule sets are kept for later.
 func (m *Manager) suspend(ctx context.Context, s *State, by string) {
-	if err := m.dropAuto(ctx); err != nil {
-		m.log().Error("could not remove the automatically blocked addresses", "err", err)
+	if err := m.dropBlocked(ctx); err != nil {
+		m.log().Error("could not remove the blocked addresses", "err", err)
 	}
 	if s.Suspended == by {
 		return
@@ -763,11 +769,11 @@ func (m *Manager) Off(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	m.autoLoaded = true // loaded by the agent, this is another process
+	m.autoLoaded, m.listThere = true, true // loaded by the agent, this is another process
 	s, err := m.load()
 	if err != nil {
-		// Both tables can go all the same. The agent loads neither again without a readable state.
-		if gone := errors.Join(m.dropAuto(ctx), m.NFT.Delete(ctx)); gone != nil {
+		// The tables can go all the same. The agent loads none again without a readable state.
+		if gone := errors.Join(m.dropBlocked(ctx), m.NFT.Delete(ctx)); gone != nil {
 			return errors.Join(err, gone)
 		}
 		return fmt.Errorf("the rules and the blocked addresses were removed, but the switch cannot be stored: %w", err)
@@ -779,8 +785,8 @@ func (m *Manager) Off(ctx context.Context) error {
 		_ = m.save(s)
 		return errors.New("the table could not be removed")
 	}
-	if m.autoLoaded {
-		return errors.New("the automatically blocked addresses could not be removed")
+	if m.autoLoaded || m.listThere {
+		return errors.New("the blocked addresses could not be removed")
 	}
 	return nil
 }
