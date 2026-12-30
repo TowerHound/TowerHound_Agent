@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -35,31 +36,38 @@ type walks struct {
 	open    chan struct{}
 
 	mu      sync.Mutex
-	pending map[string][]string // moved directories by account
+	pending map[string][]part // moved directories by account; a part without an account is to be divided first
 	known   map[string]bool
 }
 
 func newWalks(s *Service) *walks {
-	return &walks{s: s, reading: make(chan struct{}, readers), open: make(chan struct{}, walkers), pending: map[string][]string{}, known: map[string]bool{}}
+	return &walks{s: s, reading: make(chan struct{}, readers), open: make(chan struct{}, walkers), pending: map[string][]part{}, known: map[string]bool{}}
 }
 
 // add queues a moved directory and never blocks. It returns false when there are too many of them.
 func (w *walks) add(ctx context.Context, wg *sync.WaitGroup, dir string) bool {
-	account := w.s.layout().dir(dir).account
+	l := w.s.layout()
+	account := l.accountOfDir(l.dir(dir), dir)
 	if account == "" {
 		account = dir // it holds accounts
 	}
+	return w.queue(ctx, wg, account, part{dirs: []string{dir}})
+}
+
+func (pt part) id() string { return pt.account + "\x00" + pt.dirs[0] }
+
+func (w *walks) queue(ctx context.Context, wg *sync.WaitGroup, account string, pt part) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.known[dir] {
+	if w.known[pt.id()] {
 		return true
 	}
 	list, runs := w.pending[account]
 	if len(w.known) >= maxWalks || len(list) >= maxOwnWalks {
 		return false
 	}
-	w.known[dir] = true
-	w.pending[account] = append(list, dir)
+	w.known[pt.id()] = true
+	w.pending[account] = append(list, pt)
 	if !runs {
 		wg.Go(func() { w.run(ctx, wg, account) })
 	}
@@ -80,16 +88,20 @@ func (w *walks) run(ctx context.Context, wg *sync.WaitGroup, account string) {
 			w.mu.Unlock()
 			return
 		}
-		dir := list[0]
+		pt := list[0]
 		w.pending[account] = list[1:]
-		delete(w.known, dir) // moved again from now on: read again
+		delete(w.known, pt.id()) // moved again from now on: read again
 		w.mu.Unlock()
-		w.moved(ctx, wg, dir)
+		if pt.account == "" {
+			w.moved(ctx, wg, account, pt.dirs[0])
+		} else {
+			w.read(ctx, pt)
+		}
 	}
 }
 
-// moved reads one moved directory.
-func (w *walks) moved(ctx context.Context, wg *sync.WaitGroup, dir string) {
+// moved reads one moved directory of the account.
+func (w *walks) moved(ctx context.Context, wg *sync.WaitGroup, account, dir string) {
 	l := w.s.layout()
 	if l.parent(dir) { // other accounts came with it
 		for _, a := range l.accountsIn(dir) {
@@ -102,42 +114,110 @@ func (w *walks) moved(ctx context.Context, wg *sync.WaitGroup, dir string) {
 	if l.dir(dir).interest == watchNothing {
 		return
 	}
-	if err := w.walk(ctx, dir, time.Time{}); err != nil && ctx.Err() == nil {
-		w.s.log.Warn("a moved directory could not be read as a whole", "path", dir, "err", err)
-		w.s.pipe.lost("a moved directory could not be read as a whole", l.dir(dir).account)
+	parts, err := w.parts(ctx, dir, "", time.Time{})
+	w.check(ctx, dir, account, err)
+	for _, pt := range parts {
+		if pt.account == account {
+			w.read(ctx, pt)
+		} else if !w.queue(ctx, wg, pt.account, pt) { // each customer in it waits for its own directories only
+			w.s.pipe.lost("too many moved directories", pt.account)
+		}
 	}
 }
 
-// walk queues the files of one account in a directory and below it, or only those that changed since the given time.
-func (w *walks) walk(ctx context.Context, dir string, since time.Time) error {
+func (w *walks) read(ctx context.Context, pt part) {
+	w.check(ctx, pt.dirs[0], pt.account, w.walk(ctx, pt, time.Time{}))
+}
+
+// check leaves a moved directory that could not be read to a catch-up scan of the account.
+func (w *walks) check(ctx context.Context, dir, account string, err error) {
+	if err != nil && ctx.Err() == nil {
+		w.s.log.Warn("a moved directory could not be read as a whole", "path", dir, "err", err)
+		w.s.pipe.lost("a moved directory could not be read as a whole", account)
+	}
+}
+
+// part is what one walk reads: the files of one account in these directories and below them.
+type part struct {
+	account string
+	dirs    []string
+}
+
+// parts divides a directory among the customers with sites in it, or returns the part of one of them. Only a directory
+// that belongs to nobody in particular has more than one part; to find them, it is read down to the directories that
+// belong to a customer. With an error the parts are those found so far.
+func (w *walks) parts(ctx context.Context, dir, account string, since time.Time) ([]part, error) {
+	l := w.s.layout()
+	pl := l.dir(dir)
+	if !l.shared(pl) {
+		return []part{{pl.account, []string{dir}}}, nil
+	}
+	if account == "" {
+		account = l.accountOfDir(pl, dir)
+	}
+	if _, user := splitAccount(account); user != "" {
+		return []part{{account, []string{dir}}}, nil
+	}
+	k, err := w.newWalk(part{account, []string{dir}}, since)
+	if err != nil {
+		return nil, err
+	}
+	k.parts = map[string]*part{}
+	err = k.run(ctx)
+	var out []part
+	for _, account := range slices.Sorted(maps.Keys(k.parts)) {
+		pt := k.parts[account]
+		if pt.dirs == nil {
+			pt.dirs = []string{dir}
+		}
+		out = append(out, *pt)
+	}
+	return out, err
+}
+
+// walk queues the files of a part, or only those that changed since the given time.
+func (w *walks) walk(ctx context.Context, pt part, since time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, walkDeadline)
 	defer cancel()
-	k := &walk{w: w, root: dir, layout: w.s.layout(), filter: w.s.pipe.filter(), skip: map[string]bool{}, since: since, big: !since.IsZero()}
-	k.account = k.layout.dir(dir).account
-	mounts, err := w.s.opts.mounts()
+	k, err := w.newWalk(pt, since)
 	if err != nil {
 		return err
+	}
+	return errors.Join(k.run(ctx), k.flush(ctx))
+}
+
+func (w *walks) newWalk(pt part, since time.Time) (*walk, error) {
+	k := &walk{w: w, part: pt, layout: w.s.layout(), filter: w.s.pipe.filter(), skip: map[string]bool{}, since: since, big: !since.IsZero()}
+	k.place = k.layout.dir(pt.dirs[0])
+	k.shared = k.layout.shared(k.place)
+	mounts, err := w.s.opts.mounts()
+	if err != nil {
+		return nil, err
 	}
 	for _, m := range mounts {
 		if m.remote() || m.virtual() {
 			k.skip[m.Dir] = true
 		}
 	}
-	return errors.Join(k.run(ctx), k.flush(ctx))
+	return k, nil
 }
 
-// walk is the reading of one directory. Links are never followed. It keeps the directories open that lead to the current
-// one and a few entries of each, so the memory it takes does not depend on what it reads.
+// walk is the reading of one part. Links are never followed. It keeps the directories open that lead to the current one and
+// a few entries of each, so the memory it takes does not depend on what it reads.
 type walk struct {
-	w       *walks
-	root    string
-	account string
-	layout  layout
-	filter  fileFilter
-	skip    map[string]bool // file systems of other machines and of the kernel
-	since   time.Time
+	w      *walks
+	part   part
+	place  place // of its directories
+	shared bool  // other customers have files in there too
+	layout layout
+	filter fileFilter
+	skip   map[string]bool // file systems of other machines and of the kernel
+	since  time.Time
+	// parts is set while a directory is divided: what is found goes in here and not into a queue. A part without
+	// directories has files, or too many directories, in those that are nobody's, so its walk has to go through these.
+	parts map[string]*part
 
-	paths   []string // files found and not queued yet
+	paths   []item // files found and not queued yet
 	found   int
 	big     bool     // a few files go through the window like written ones, more go into the bulk queue
 	later   []string // directories below too many others
@@ -158,8 +238,10 @@ func (k *walk) run(ctx context.Context) error {
 	}
 	defer func() { <-k.w.reading }()
 	k.started = time.Now()
-	k.later = []string{k.root}
-	k.bytes = len(k.root)
+	k.later = slices.Clone(k.part.dirs)
+	for _, dir := range k.later {
+		k.bytes += len(dir)
+	}
 	for len(k.later) > 0 {
 		dir := k.later[len(k.later)-1]
 		k.later = k.later[:len(k.later)-1]
@@ -194,7 +276,7 @@ func (k *walk) failed(err error) {
 // wanted reports whether files in dir or below it are of interest. Other accounts below this one have a walk of their own.
 func (k *walk) wanted(dir string) bool {
 	pl := k.layout.dir(dir)
-	return pl.interest != watchNothing && pl.account == k.account && !k.skip[dir]
+	return pl.interest != watchNothing && pl.account == k.place.account && !k.skip[dir]
 }
 
 // read goes through an open directory and closes it. An error ends the whole walk.
@@ -229,7 +311,7 @@ func (k *walk) read(ctx context.Context, f *os.File, dir string, depth int) erro
 }
 
 func (k *walk) enter(ctx context.Context, f *os.File, name, p string, depth int) error {
-	if !k.wanted(p) {
+	if !k.wanted(p) || !k.own(p) {
 		return nil
 	}
 	if depth >= maxWalkDepth {
@@ -249,6 +331,27 @@ func (k *walk) enter(ctx context.Context, f *os.File, name, p string, depth int)
 	return k.read(ctx, below, p, depth+1)
 }
 
+// own reports whether the walk goes into the directory p: it is the customer's or nobody's. While a directory is divided,
+// those of customers are left to the walks of their parts.
+func (k *walk) own(p string) bool {
+	if !k.shared {
+		return true
+	}
+	account := k.layout.accountOfDir(k.place, p)
+	if account == k.place.account || k.parts == nil {
+		return account == k.place.account || account == k.part.account
+	}
+	switch pt := k.parts[account]; {
+	case pt == nil:
+		k.parts[account] = &part{account, []string{p}}
+	case len(pt.dirs) >= maxOwnWalks:
+		pt.dirs = nil
+	case pt.dirs != nil:
+		pt.dirs = append(pt.dirs, p)
+	}
+	return false
+}
+
 func (k *walk) changed(p string) bool {
 	var st syscall.Stat_t
 	if syscall.Lstat(p, &st) != nil || !k.filter.keepFile(p, &st) {
@@ -260,7 +363,18 @@ func (k *walk) changed(p string) bool {
 
 // file remembers a file and passes on a full batch.
 func (k *walk) file(ctx context.Context, p string) error {
-	k.paths = append(k.paths, p)
+	account := k.place.account
+	if k.shared {
+		account = k.layout.accountOf(k.place, p)
+		switch of := customer(account); {
+		case k.parts != nil:
+			k.parts[of] = &part{account: of}
+			return nil
+		case of != k.part.account:
+			return nil
+		}
+	}
+	k.paths = append(k.paths, item{account, p})
 	if k.found++; k.found > bulkFrom {
 		k.big = true
 	}
@@ -274,11 +388,20 @@ func (k *walk) file(ctx context.Context, p string) error {
 func (k *walk) flush(ctx context.Context) error {
 	paths := k.paths
 	k.paths = nil
-	if k.big && len(paths) > 0 {
-		return k.w.s.pipe.addBulk(ctx, k.account, paths)
+	if !k.big {
+		for _, it := range paths {
+			k.w.s.pipe.add(it.account, it.path)
+		}
+		return nil
 	}
-	for _, p := range paths {
-		k.w.s.pipe.add(k.account, p)
+	accounts := map[string][]string{}
+	for _, it := range paths {
+		accounts[it.account] = append(accounts[it.account], it.path)
+	}
+	for account, list := range accounts {
+		if err := k.w.s.pipe.addBulk(ctx, account, list); err != nil {
+			return err
+		}
 	}
 	return nil
 }

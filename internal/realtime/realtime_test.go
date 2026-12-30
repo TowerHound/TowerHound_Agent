@@ -879,22 +879,29 @@ type serviceBench struct {
 
 func startService(t *testing.T, k *fakeKernel, prepare ...func(home string)) *serviceBench {
 	t.Helper()
+	return startServiceWith(t, k, func(b *serviceBench, _ *Options) {
+		for _, f := range prepare {
+			f(b.home)
+		}
+	})
+}
+
+func startServiceWith(t *testing.T, k *fakeKernel, prepare func(*serviceBench, *Options)) *serviceBench {
+	t.Helper()
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	b := &serviceBench{k: k, f: &fakeLauncher{}, home: filepath.Join(dir, "home"), done: make(chan error, 1)}
 	k.paths = map[string]string{}
 	os.MkdirAll(filepath.Join(b.home, "bob", "public_html"), 0o755)
-	for _, f := range prepare {
-		f(b.home)
-	}
 	b.f.site = b.home
-	var err error
-	b.Service, err = New(Options{
+	o := Options{
 		Dir: filepath.Join(dir, "work"), Engine: scanner.Engine{Dir: dir}, Log: quiet(), kernel: k, launch: b.f, recorded: b.f.recorded, window: 30 * time.Millisecond, allowAny: true,
 		layout:  func([]string) layout { return layout{bases: []base{{b.home, baseHomes}}} },
 		mounts:  func() ([]mount, error) { return []mount{{"/", "ext4"}}, nil },
 		monitor: func(string) bool { return false },
-	})
-	if err != nil {
+	}
+	prepare(b, &o)
+	var err error
+	if b.Service, err = New(o); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1193,7 +1200,7 @@ func TestWalkOfDeepAndWideDirectories(t *testing.T) {
 			os.Remove(filepath.Join(bob, fmt.Sprintf("site/wide/%d/x.txt", i)))
 		}
 	}
-	if err := s.walks.walk(t.Context(), bob, time.Time{}); err != nil {
+	if err := s.walks.walk(t.Context(), part{bob, []string{bob}}, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	set := s.pipe.bulk.accounts[bob]

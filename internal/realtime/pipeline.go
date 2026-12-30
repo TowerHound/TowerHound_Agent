@@ -633,6 +633,9 @@ func (p *pipeline) retries(account string) bool {
 // ownerOf returns the user of an account's directory: with some control panels one customer has many accounts, one per
 // domain.
 func ownerOf(account string) string {
+	if _, user := splitAccount(account); user != "" {
+		return user
+	}
 	var st syscall.Stat_t
 	if syscall.Lstat(account, &st) != nil || st.Uid == 0 {
 		return account
