@@ -112,6 +112,11 @@ enabled = true
 [ips]
 enabled = true
 
+# Real-time protection: files written or moved into the sites are scanned within about a minute. The panel switches it on;
+# it also needs scan_recent above. false: no files are watched, whatever the panel says.
+[realtime]
+enabled = true
+
 # Projects (Laravel, CodeIgniter, Composer, npm) and the versions of their packages, read from their lock files so the
 # panel can show known vulnerabilities. Of the PHP projects the agent also checks some settings and watches the PHP files.
 # Sent are the project's path and type, the package names and versions, the results of the checks and the names of
@@ -134,9 +139,11 @@ type Policy struct {
 	FirewallEnabled bool
 	// IPSEnabled is false when policy.toml switches the attack scoring off.
 	IPSEnabled bool
-	Apps       Apps
-	SHA256     *string // nil if there is no file
-	Err        string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+	// RealtimeEnabled is false when policy.toml switches real-time protection off.
+	RealtimeEnabled bool
+	Apps            Apps
+	SHA256          *string // nil if there is no file
+	Err             string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
 }
 
 // Apps is the local restriction on the project and package inventory.
@@ -197,6 +204,9 @@ type file struct {
 	SSH *struct {
 		Enabled *bool `toml:"enabled"`
 	} `toml:"ssh"`
+	Realtime *struct {
+		Enabled *bool `toml:"enabled"`
+	} `toml:"realtime"`
 	Traffic *trafficFile `toml:"traffic"`
 	Apps    *appsFile    `toml:"apps"`
 }
@@ -230,7 +240,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true, IPSEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}}
+			FirewallEnabled: true, IPSEnabled: true, RealtimeEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -304,7 +314,8 @@ func Parse(b []byte) (Policy, error) {
 	m.SSH = f.SSH == nil || f.SSH.Enabled == nil || *f.SSH.Enabled
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, Apps: inventory}, nil
+	rt := f.Realtime == nil || f.Realtime.Enabled == nil || *f.Realtime.Enabled
+	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, RealtimeEnabled: rt, Apps: inventory}, nil
 }
 
 func parseApps(f *appsFile) (Apps, error) {

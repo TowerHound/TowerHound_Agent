@@ -73,6 +73,8 @@ type Server struct {
 	MetricsStatus func(body []byte) int
 	// AppsPlan, if set, is returned as heartbeat apps: the agent sends its project inventory.
 	AppsPlan *api.AppsPlan
+	// Realtime, if set, is returned as heartbeat realtime: the agent watches the sites for changed files.
+	Realtime *api.RealtimePlan
 	// AppsParts holds the received inventory parts, in arrival order.
 	AppsParts []api.AppsSnapshot
 	// AppsStatus, if set, decides the status of an inventory part before it is accepted (0 = accept).
@@ -358,7 +360,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, raw []byte) (int, string) {
 	writeJSON(w, 200, map[string]any{
 		"server_time": s.now().Unix(), "status": "online", "intervals": s.Intervals, "long_poll": map[string]any{"max_wait": 0},
 		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": update,
-		"metrics_plan": plan, "apps": s.AppsPlan,
+		"metrics_plan": plan, "apps": s.AppsPlan, "realtime": s.Realtime,
 	})
 	last := "null"
 	if hb.Agent.Update != nil && hb.Agent.Update.LastAttempt != nil {
@@ -590,6 +592,13 @@ func (s *Server) EnrollsLocked() []api.EnrollRequest { return s.Enrolls }
 
 // ResultsLocked returns the received command results.
 func (s *Server) ResultsLocked() map[string][]json.RawMessage { return s.Results }
+
+// SetRealtime changes Realtime while the server runs.
+func (s *Server) SetRealtime(p *api.RealtimePlan) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Realtime = p
+}
 
 // SetAppsPlan changes AppsPlan while the server runs.
 func (s *Server) SetAppsPlan(p *api.AppsPlan) {

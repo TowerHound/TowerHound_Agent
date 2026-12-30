@@ -92,6 +92,12 @@ func (p Paths) IPListPolicyFile() string { return filepath.Join(p.StateDir, "ip-
 // IPListFile is the signed list of known bad addresses (protocol §21).
 func (p Paths) IPListFile() string { return filepath.Join(p.StateDir, "ip-list.json") }
 
+// RealtimeFile holds the real-time protection setting and its last state.
+func (p Paths) RealtimeFile() string { return filepath.Join(p.StateDir, "realtime.json") }
+
+// RealtimeDir holds the file lists and the working directories of real-time protection.
+func (p Paths) RealtimeDir() string { return filepath.Join(p.StateDir, "realtime") }
+
 // AppsStateDir holds the checksums of the PHP files of each project (protocol §19.5).
 func (p Paths) AppsStateDir() string { return filepath.Join(p.StateDir, "apps") }
 

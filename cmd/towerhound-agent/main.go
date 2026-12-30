@@ -405,6 +405,7 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	}
 	fmt.Fprintf(stdout, "  Metrics:      %s, %d batches pending (%d bytes)\n", plan, si.MetricsPending, si.MetricsPendingSize)
 	fmt.Fprintf(stdout, "  Attack scoring: %s\n", si.AttackScoring)
+	fmt.Fprintf(stdout, "  Real-time:    %s\n", si.Realtime)
 	return 0
 }
 

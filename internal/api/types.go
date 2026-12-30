@@ -170,6 +170,8 @@ type HeartbeatRequest struct {
 	IPList *IPListInfo `json:"ip_list,omitempty"`
 	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
 	Apps AppsInfo `json:"apps"`
+	// Realtime is the state of real-time protection (protocol §22.2). Its presence tells the API that this agent has it.
+	Realtime *RealtimeInfo `json:"realtime,omitempty"`
 }
 
 // HeartbeatResponse is the 200 response.
@@ -189,6 +191,8 @@ type HeartbeatResponse struct {
 	MetricsPlan json.RawMessage `json:"metrics_plan"`
 	// Apps asks for the project inventory (protocol §19.2); without it the agent reads no project files.
 	Apps *AppsPlan `json:"apps"`
+	// Realtime switches real-time protection on (protocol §22.1); without it the agent watches no files.
+	Realtime *RealtimePlan `json:"realtime"`
 	// IPList names the newest list of known bad addresses, while this server is to use it (protocol §21.4).
 	IPList *struct {
 		Version int64 `json:"version"`
@@ -297,6 +301,47 @@ type AppsInfo struct {
 // AppsPlan is the heartbeat response apps block.
 type AppsPlan struct {
 	Interval int `json:"interval"` // seconds between two snapshots
+}
+
+// RealtimePlan is the heartbeat response realtime block.
+type RealtimePlan struct {
+	Enabled bool `json:"enabled"`
+}
+
+// RealtimeInfo is the heartbeat realtime block (protocol §22.2).
+type RealtimeInfo struct {
+	Support string `json:"support"`          // full, limited or unsupported: what this server can do, also while it is off
+	Enabled bool   `json:"enabled"`          // the last setting from the API
+	OffBy   string `json:"off_by,omitempty"` // "policy": policy.toml keeps it off
+	State   string `json:"state"`            // off, on, limited, unsupported or error
+	Reason  string `json:"reason,omitempty"`
+	// Files since the protection was started last.
+	Queued      int   `json:"queued"`  // waiting to be checked
+	Checked     int64 `json:"checked"` // looked at by the scanner engine
+	Hits        int64 `json:"hits"`
+	Failed      int64 `json:"failed"`  // could not be checked
+	Dropped     int64 `json:"dropped"` // left to a catch-up scan
+	LastCheckAt int64 `json:"last_check_at,omitempty"`
+	// CatchUp is the scan of recently changed files that makes up for missed changes.
+	CatchUp *RealtimeCatchUp `json:"catch_up,omitempty"`
+	// DailyScanSkipped: a file monitor of the scanner engine itself runs, which keeps its daily scan from running. The
+	// agent runs a catch-up scan every day instead.
+	DailyScanSkipped bool                `json:"daily_scan_skipped"`
+	Unwatched        []RealtimeUnwatched `json:"unwatched,omitempty"`
+}
+
+// RealtimeCatchUp is the state of the catch-up scans.
+type RealtimeCatchUp struct {
+	Needed     bool  `json:"needed"` // waiting or running
+	StartedAt  int64 `json:"started_at,omitempty"`
+	FinishedAt int64 `json:"finished_at,omitempty"`
+	Failed     bool  `json:"failed"`
+}
+
+// RealtimeUnwatched is a directory with sites that cannot be watched, e.g. on a network file system.
+type RealtimeUnwatched struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // AppsSnapshot is the POST /apps body: one part of a snapshot of all projects (protocol §19.3).

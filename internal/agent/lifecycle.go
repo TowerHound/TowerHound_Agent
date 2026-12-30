@@ -185,6 +185,8 @@ type StatusInfo struct {
 	MetricsPendingSize int64          `json:"metrics_pending_bytes"`
 	// AttackScoring is off, observe or block (protocol §18).
 	AttackScoring string `json:"attack_scoring"`
+	// Realtime is the last state of real-time protection (protocol §22).
+	Realtime string `json:"realtime"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
 	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
@@ -203,6 +205,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 	pol := policy.Load(paths.PolicyFile())
 	si.Policy, si.LocalPolicy, si.MetricsLocal = pol.Info(), pol.Local(), pol.Metrics
 	si.AttackScoring = ipsStatus(paths, cfg.AgentID, pol)
+	si.Realtime = realtimeStatus(paths, cfg.AgentID, pol)
 	if k, err := identity.Load(paths.KeyFile()); err == nil {
 		si.KeyFingerprint = k.Fingerprint()
 	} else if !errors.Is(err, os.ErrNotExist) {

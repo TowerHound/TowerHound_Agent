@@ -27,6 +27,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
+	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
 	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
@@ -121,6 +122,16 @@ type Agent struct {
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
 	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
 
+	// Real-time protection (§22, realtime.go).
+	realtime        atomic.Pointer[realtime.Service] // nil while it does not run
+	realtimeWanted  atomic.Bool                      // last setting from the panel
+	realtimeAllowed atomic.Bool                      // policy.toml, refreshed every heartbeat
+	realtimeRoots   atomic.Pointer[[]string]         // extra_scan_roots
+	realtimeMu      sync.Mutex
+	realtimeSupport string
+	realtimeState   string
+	realtimeReason  string
+
 	mu             sync.Mutex
 	intervals      api.Intervals
 	longPollWait   int
@@ -137,6 +148,7 @@ type Agent struct {
 	wakeMetrics   chan struct{}
 	wakeApps      chan struct{}
 	wakeIPList    chan struct{}
+	wakeRealtime  chan struct{}
 	cancel        context.CancelCauseFunc
 	revokeOnce    sync.Once
 }
@@ -187,6 +199,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.ipsAllowed.Store(local.IPSEnabled)
 	a.ipsMayBlock.Store(local.Permits(policy.FirewallApply))
 	a.setAppsPolicy(local.Apps)
+	a.wakeRealtime = make(chan struct{}, 1)
+	a.setRealtimePolicy(local)
+	a.realtimeWanted.Store(readRealtime(a.Paths, a.Config.AgentID).Enabled)
+	a.realtimeState, a.realtimeReason = realtime.StateOff, ""
 	a.loadIPSPolicy()
 	a.loadIPList()
 	a.intervals = api.DefaultIntervals
@@ -210,7 +226,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
-	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop}
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop, a.realtimeLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop, a.ipListLoop)
@@ -332,6 +348,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	a.ipsAllowed.Store(pol.IPSEnabled)
 	a.ipsMayBlock.Store(pol.Permits(policy.FirewallApply))
 	a.setAppsPolicy(pol.Apps)
+	a.setRealtimePolicy(pol)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
 	var lastSHA string
@@ -351,6 +368,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Clock:       api.ClockInfo{OffsetSeconds: a.Client.ClockOffset()},
 		Metrics:     a.metricsInfo(),
 		Apps:        api.AppsInfo{Enabled: pol.Apps.Enabled},
+		Realtime:    a.realtimeInfo(),
 	}
 	var fwSeq int64
 	if a.Firewall != nil {
@@ -362,6 +380,9 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	started := time.Now()
 	resp, err := a.Client.Heartbeat(ctx, req)
 	if err != nil {
+		if api.IsCode(err, api.CodeOrganizationSuspended) {
+			a.applyRealtime(nil) // the plan ended
+		}
 		return err
 	}
 	if resp.CommandsEnabled { // otherwise nobody could unblock an address from the panel (§18.7)
@@ -399,6 +420,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	}
 	a.applyMetricsPlan(resp.MetricsPlan)
 	a.applyAppsPlan(resp.Apps)
+	a.applyRealtime(resp.Realtime)
 	a.offerIPList(resp)
 	var resend []string
 	for _, id := range resp.ResendReports {

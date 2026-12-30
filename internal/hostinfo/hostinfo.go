@@ -155,6 +155,9 @@ var homeDir = regexp.MustCompile(`^home[0-9]*$`)
 // cPanel's non-user directories under /home (so virtfs mounts are not scanned twice).
 var skipHome = map[string]bool{"virtfs": true, "cpeasyapache": true, "cprestore": true, "cpanelsolr": true}
 
+// NoHome reports whether the directory name under /home belongs to the control panel, not to an account.
+func NoHome(name string) bool { return skipHome[name] }
+
 // ScanTargets finds the allowed scan roots (protocol §6.4) and the policy extra_scan_roots, sorted by path. In user
 // mode the built-in roots are replaced by the user's home directory.
 func (p Probe) ScanTargets(extraRoots []string) []api.ScanTarget {

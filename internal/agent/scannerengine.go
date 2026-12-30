@@ -57,6 +57,7 @@ type ScannerMeta struct {
 	Version               string `json:"version,omitempty"`
 	BundleSHA256          string `json:"bundle_sha256,omitempty"`
 	EnsuredAt             int64  `json:"ensured_at,omitempty"`
+	RealtimeSettings      bool   `json:"realtime_settings,omitempty"` // engine.RealtimeSettings were written
 }
 
 func readScannerMeta(paths config.Paths) ScannerMeta {
