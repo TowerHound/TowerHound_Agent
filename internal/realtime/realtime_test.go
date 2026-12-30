@@ -480,6 +480,18 @@ func TestAccountsThatFailAreCheckedApart(t *testing.T) {
 		}
 	}
 	b.f.mu.Unlock()
+	b.pipeline.mu.Lock()
+	for _, q := range []*queue{&b.quick, &b.bulk} {
+		q.add("evil", "/evil")
+		q.add("good", "/good")
+	}
+	if got := append(b.nextQuick(), b.nextBulk()...); !slices.Equal(got, []item{{"good", "/good"}, {"good", "/good"}}) {
+		t.Errorf("%v", got)
+	}
+	if got := b.nextApart(); !slices.Equal(got, []item{{"evil", "/evil"}, {"evil", "/evil"}}) {
+		t.Errorf("%v", got)
+	}
+	b.pipeline.mu.Unlock()
 	// After an hour without a failure it is one of the others again.
 	b.pipeline.mu.Lock()
 	b.pipeline.now = func() time.Time { return time.Now().Add(apartFor + time.Minute) }
