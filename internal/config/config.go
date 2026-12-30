@@ -86,6 +86,12 @@ func (p Paths) IPSPolicyFile() string { return filepath.Join(p.StateDir, "ips-po
 // IPSStateFile holds the decisions of the address scoring and the earlier offences (protocol §18).
 func (p Paths) IPSStateFile() string { return filepath.Join(p.StateDir, "ips-state.json") }
 
+// IPListPolicyFile is the last ip_list received from the panel (protocol §21).
+func (p Paths) IPListPolicyFile() string { return filepath.Join(p.StateDir, "ip-list-policy.json") }
+
+// IPListFile is the signed list of known bad addresses (protocol §21).
+func (p Paths) IPListFile() string { return filepath.Join(p.StateDir, "ip-list.json") }
+
 // AppsStateDir holds the checksums of the PHP files of each project (protocol §19.5).
 func (p Paths) AppsStateDir() string { return filepath.Join(p.StateDir, "apps") }
 

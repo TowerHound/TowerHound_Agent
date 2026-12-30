@@ -23,6 +23,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/iplist"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
@@ -109,6 +110,13 @@ type Agent struct {
 	streamPorts   []accesslog.WebPort // passed on by nginx to something else; see nginxPasses
 	streamAt      time.Time           // zero = not known
 
+	// The list of known bad addresses (§21, iplist.go).
+	ipListPolicy atomic.Pointer[iplist.Policy] // last setting from the panel; nil without one
+	ipListOffer  atomic.Int64                  // newest list the API has for this server; 0 = none
+	ipListMu     sync.Mutex
+	ipListNow    api.IPListInfo // what the loop found last
+	ipList       ipListState    // used by its loop only
+
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
 	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
@@ -128,6 +136,7 @@ type Agent struct {
 	wakeCollect   chan struct{}
 	wakeMetrics   chan struct{}
 	wakeApps      chan struct{}
+	wakeIPList    chan struct{}
 	cancel        context.CancelCauseFunc
 	revokeOnce    sync.Once
 }
@@ -179,12 +188,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.ipsMayBlock.Store(local.Permits(policy.FirewallApply))
 	a.setAppsPolicy(local.Apps)
 	a.loadIPSPolicy()
+	a.loadIPList()
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.contact.Store(&a.startedAt)
 	a.revokeOnce = sync.Once{}
 	a.wakeHeartbeat, a.wakePoll, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
-	a.wakeMetrics, a.wakeApps = make(chan struct{}, 1), make(chan struct{}, 1)
+	a.wakeMetrics, a.wakeApps, a.wakeIPList = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 	_ = a.state.Update(func(s *state.State) { s.StartedAt = a.startedAt.Unix() })
 	if a.Updater != nil {
 		a.Updater.Startup(ctx)
@@ -203,7 +213,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
-		loops = append(loops, a.firewallLoop)
+		loops = append(loops, a.firewallLoop, a.ipListLoop)
 	}
 	var wg sync.WaitGroup
 	for _, loop := range loops {
@@ -345,6 +355,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	var fwSeq int64
 	if a.Firewall != nil {
 		req.Firewall, fwSeq = a.Firewall.Info(ctx)
+		req.IPList = a.ipListInfo()
 	}
 	var decisions ips.Delivery
 	req.IPS, decisions = a.ipsInfo(ctx)
@@ -388,6 +399,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	}
 	a.applyMetricsPlan(resp.MetricsPlan)
 	a.applyAppsPlan(resp.Apps)
+	a.offerIPList(resp)
 	var resend []string
 	for _, id := range resp.ResendReports {
 		if scanner.ValidScanID(id) {
@@ -569,6 +581,10 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	}
 	if v.Action == policy.IPSPolicy {
 		a.handleIPSPolicy(ctx, p.ID, v, now.Unix())
+		return
+	}
+	if v.Action == policy.IPList {
+		a.handleIPList(ctx, p.ID, v, now.Unix())
 		return
 	}
 	// 10. scanner engine.

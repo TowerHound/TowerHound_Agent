@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/agent"
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
@@ -89,8 +90,8 @@ func firewallManager(paths config.Paths, fetch func(ctx context.Context, version
 }
 
 const firewallUsage = `usage: towerhound-agent firewall status [--json]
-       towerhound-agent firewall off     remove the TowerHound rules and every automatically blocked address, and
-                                        keep both off until "firewall on"
+       towerhound-agent firewall off     remove the TowerHound rules and every blocked address (attacking and known
+                                        bad ones), and keep them off until "firewall on"
        towerhound-agent firewall on      allow the confirmed rules again (the agent loads them within seconds)
        towerhound-agent firewall guard --revision N --stage auto|user   (internal: run by the rollback timer)`
 
@@ -112,13 +113,23 @@ func cmdFirewall(ctx context.Context, paths config.Paths, args []string, stdout,
 			return 2
 		}
 		info, _ := m.Info(ctx)
+		list := agent.ReadIPList(paths)
+		if list.Enabled && info.Supported {
+			list.Applies, _ = m.NFT.ListApplies(ctx)
+		}
 		if *asJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
-			_ = enc.Encode(info)
+			_ = enc.Encode(struct {
+				*api.FirewallInfo
+				IPList agent.IPListLocal `json:"ip_list"`
+			}{info, list})
 			return 0
 		}
 		printFirewall(stdout, info)
+		if info.Supported {
+			printIPList(stdout, info, list)
+		}
 		return 0
 	case "off", "on":
 		if len(args) > 1 {
@@ -134,7 +145,7 @@ func cmdFirewall(ctx context.Context, paths config.Paths, args []string, stdout,
 				fmt.Fprintf(stderr, "firewall off failed: %v\n", err)
 				return 1
 			}
-			fmt.Fprintln(stdout, "TowerHound rules and automatically blocked addresses removed (tables inet towerhound and inet towerhound_auto). They stay off until `towerhound-agent firewall on`.")
+			fmt.Fprintln(stdout, "TowerHound rules and blocked addresses removed (tables inet towerhound, inet towerhound_auto and inet towerhound_list). They stay off until `towerhound-agent firewall on`.")
 			return 0
 		}
 		if err := m.On(); err != nil {
@@ -199,4 +210,28 @@ func printFirewall(w io.Writer, info *api.FirewallInfo) {
 		fmt.Fprintf(w, "  Host firewall:  %s (%s)\n", h.Name, map[bool]string{true: "active", false: "inactive"}[h.Active])
 	}
 	fmt.Fprintf(w, "  nft:            %s\n", info.Version)
+}
+
+// printIPList says whether the known bad addresses are blocked. The licences of the lists want their sources to be named.
+func printIPList(w io.Writer, info *api.FirewallInfo, l agent.IPListLocal) {
+	if !l.Enabled {
+		fmt.Fprintln(w, "Known bad addresses: off")
+		return
+	}
+	date := time.Unix(l.IssuedAt, 0).UTC().Format("2006-01-02")
+	switch {
+	case info.DisabledBy != "":
+		fmt.Fprintln(w, "Known bad addresses: not blocked, the firewall is switched off here")
+	case l.Version == 0:
+		fmt.Fprintln(w, "Known bad addresses: on, but no list was received yet")
+	case l.Expired:
+		fmt.Fprintf(w, "Known bad addresses: not blocked, the list of %s is too old\n", date)
+	case !l.Applies:
+		fmt.Fprintf(w, "Known bad addresses: on, but not blocked right now; the agent is stopped, has no contact with TowerHound or starts (list of %s)\n", date)
+	default:
+		fmt.Fprintf(w, "Known bad addresses: on, list of %s with %d ranges (table inet %s)\n", date, l.Ranges, firewall.ListTableName)
+	}
+	for _, s := range l.Sources {
+		fmt.Fprintf(w, "  Source:         %s, %s (%s)\n", s.Name, s.URL, s.Notice)
+	}
 }

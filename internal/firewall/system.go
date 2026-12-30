@@ -42,6 +42,8 @@ type NFT interface {
 	Version(ctx context.Context) (string, error)
 	// Usable reports whether the kernel accepts nf_tables requests.
 	Usable(ctx context.Context) error
+	// ListApplies reports whether the table of the known bad addresses is there and its lease still runs.
+	ListApplies(ctx context.Context) (bool, error)
 }
 
 // Exec is the NFT implementation that runs the nft binary.
@@ -120,6 +122,20 @@ func (e Exec) Usable(ctx context.Context) error {
 	_, err := e.run(ctx, "", "list", "chains", TableFamily)
 	return err
 }
+
+func (e Exec) ListApplies(ctx context.Context) (bool, error) {
+	out, err := e.run(ctx, "", "list", "set", TableFamily, ListTableName, "lease")
+	if err != nil {
+		if strings.Contains(err.Error(), "No such file or directory") {
+			return false, nil
+		}
+		return false, err
+	}
+	return leaseRuns(string(out)), nil
+}
+
+// leaseRuns reads "nft list set": without elements there is no "elements = {".
+func leaseRuns(set string) bool { return strings.Contains(set, "elements = {") }
 
 // KernelSupported reports whether the kernel release is at least MinKernelMajor.MinKernelMinor.
 func KernelSupported(release string) bool {

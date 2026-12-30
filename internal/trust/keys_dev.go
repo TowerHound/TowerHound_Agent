@@ -13,5 +13,9 @@ var releaseKeys = map[string]string{
 	"rel-test-1": "JUO5L/EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0=",
 }
 
+var listKeys = map[string]string{
+	"rules-test-1": "JUO5L/EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0=",
+}
+
 // Dev reports whether this is a dev-tagged build.
 const Dev = true

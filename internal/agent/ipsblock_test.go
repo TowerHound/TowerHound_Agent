@@ -30,12 +30,19 @@ func pleskSite(extra string) string {
 // autoNFT keeps the script of the automatically blocked addresses.
 type autoNFT struct {
 	auto string
+	list string // the known bad addresses
 	fail error
 }
 
 func (f *autoNFT) Load(_ context.Context, s string) error {
 	if f.fail != nil {
 		return f.fail
+	}
+	if strings.Contains(s, firewall.ListTableName) {
+		if f.list = s; !strings.Contains(s, "{") {
+			f.list = ""
+		}
+		return nil
 	}
 	if f.auto = s; !strings.Contains(s, "{") {
 		f.auto = ""
@@ -45,6 +52,7 @@ func (f *autoNFT) Load(_ context.Context, s string) error {
 func (*autoNFT) Fingerprint(context.Context) (string, error) { return "", firewall.ErrNoTable }
 func (*autoNFT) Delete(context.Context) error                { return nil }
 func (*autoNFT) Version(context.Context) (string, error)     { return "1.0.9", nil }
+func (f *autoNFT) ListApplies(context.Context) (bool, error) { return f.list != "", nil }
 func (*autoNFT) Usable(context.Context) error                { return nil }
 
 type blockBench struct {

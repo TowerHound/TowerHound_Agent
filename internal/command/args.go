@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
+	"github.com/TowerHound/TowerHound_Agent/internal/iplist"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
@@ -39,6 +40,8 @@ type Validated struct {
 	// IPS is the policy of ips_policy; Args its JSON as signed.
 	IPS  *ips.Policy
 	Args json.RawMessage
+	// IPList is the setting of ip_list; Args holds its JSON as well.
+	IPList *iplist.Policy
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -161,6 +164,16 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
 		}
 		return &Validated{Action: p.Action, Argv: []string{"ips", pol.Mode}, IPS: pol, Args: p.Args}, nil
+
+	case policy.IPList:
+		pol, err := iplist.ParsePolicy(p.Args)
+		if err != nil {
+			return nil, reject(CodeInvalidArgs, "%v", err)
+		}
+		if pol.Enabled && !c.Policy.Permits(policy.FirewallApply) {
+			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
+		}
+		return &Validated{Action: p.Action, Argv: []string{"ip_list", map[bool]string{true: "on", false: "off"}[pol.Enabled]}, IPList: pol, Args: p.Args}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }

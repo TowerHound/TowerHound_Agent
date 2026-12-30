@@ -7,7 +7,7 @@ sends them to the TowerHound API (`https://api.towerhound.com/agent/v1`) and ver
 from the panel.
 
 > **Status: 0.x.** Installer, enrollment, heartbeat, signed self-update with rollback, signed command verification and
-> execution, scan collection, server health metrics, port access rules and attack scoring work; `scanner ensure` installs the
+> execution, scan collection, server health metrics, port access rules, attack scoring and the list of known bad addresses work; `scanner ensure` installs the
 > bundled scanner engine.
 
 ## Product principles
@@ -16,10 +16,11 @@ from the panel.
   (`cmd/towerhound-agent/main_test.go`). It makes HTTPS requests to the API and downloads its signed updates from
   `https://get.towerhound.com` (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). The scanner engine
   downloads its malware signatures over HTTPS from their provider; the agent's proxy setting does not cover that.
-- **There is no generic command execution capability, and there never will be.** The agent accepts ten
+- **There is no generic command execution capability, and there never will be.** The agent accepts eleven
   commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
-  its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`) and
-  one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`). It invokes the engine without a shell, with a
+  its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`),
+  one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`) and one for the
+  [known bad addresses](#known-bad-addresses) (`ip_list`). It invokes the engine without a shell, with a
   fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
   this repository.
 - **The API is not trusted.** Every command is checked for its signature against an embedded public key, the target
@@ -218,8 +219,8 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `service restart` | Restarts the agent: `systemctl restart`, or in user mode stops the running agent and starts it again. |
 | `supervise` | User mode only, run by the crontab entry every minute: rolls back an unconfirmed self-update when due and starts the agent if it is not running. |
 | `update guard --version V` | Internal: run by the transient timer after a self-update; rolls back to `towerhound-agent.prev` if version V has not confirmed itself. |
-| `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found. |
-| `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and the automatically blocked addresses (`inet towerhound_auto`) and keeps both removed, whatever the panel says, until `on`. |
+| `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found; whether the [known bad addresses](#known-bad-addresses) are blocked, the date and the sources of the list. |
+| `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and all blocked addresses (`inet towerhound_auto`, `inet towerhound_list`) and keeps them removed, whatever the panel says, until `on`. |
 | `firewall guard --revision N --stage auto\|user` | Internal: run by the transient rollback timer; restores the last confirmed rule set if revision N is still unconfirmed. |
 | `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
@@ -249,6 +250,8 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
 | `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
 | `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: the running decisions, those waiting for delivery, earlier offences (30 days), the circuit breaker; removed when the scoring is off. Not a list to load: nobody is blocked after a restart |
+| `/var/lib/towerhound/ip-list-policy.json` (0600) | [Known bad addresses](#known-bad-addresses): the setting as received from the panel with the addresses it never applies to, bound to the agent ID |
+| `/var/lib/towerhound/ip-list.json` (0600) | The signed list of known bad addresses; when it is switched off only the number of its version stays |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -544,6 +547,35 @@ it.
   `firewall_apply` in `policy.toml` and `[firewall] enabled`; see [Port access rules](#port-access-rules-firewall) for the
   requirements.
 
+## Known bad addresses
+
+Optional, off by default and switched on per server in the panel (part of the paid plans) with a signed `ip_list` command
+(protocol §21): the agent blocks the addresses of a list that TowerHound collects from public sources. The list is the one
+WordPress sites with the TowerHound plugin can use.
+
+- **Signed.** The agent downloads the list from the API and checks its signature against a public key in the binary, its
+  format and its version: an older list than the last one is refused. A new one is loaded within minutes of its release.
+- **A table of its own**, `inet towerhound_list`, that has nothing to do with the port access rules and their revisions. It
+  closes every TCP and UDP port of this server to the listed addresses, SSH included. Requests that come through a proxy
+  or a CDN carry its address, not the visitor's, so the list does not stop those visitors. Ports that Docker publishes are
+  not covered: the kernel forwards that traffic to the container.
+- **Always passes:** TCP connections that are already open, answers to the server's own connections, loopback, the addresses
+  of this server, those the users of the panel opened it from in the last 30 days, the allow list of the server in the
+  panel, and `trusted_proxies` in `policy.toml`. Cloudflare is never on the list; enter any other proxy, CDN or load
+  balancer in front of the server there, or a listed one would take all of its visitors with it. An address
+  or CIDR block that a port access rule allows on a port keeps its access to that port.
+- **Never for good.** The kernel applies the list for 15 minutes after the agent last confirmed it: if the agent hangs or is
+  killed, everybody is let in again. The same happens when the API did not answer for 15 minutes or says that it has no
+  list for this server (the plan ended), when the agent stops, and when the list is older than 30 days.
+- **Locked out?** Opening the panel from the listed address lets it in, within 15 minutes; so does an entry in the allow list,
+  at once. On the server's console `towerhound-agent firewall off` removes every table.
+- **Size.** 5,000 single addresses take about 2 MB of kernel memory and 100,000, the most the agent loads, 37 MB. While it loads
+  them, `nft` needs 32 and 83 MB for a moment. (Debian 12, kernel 6.1, nft 1.0.6)
+- **Sources.** `towerhound-agent firewall status` and the panel name them with their licences.
+
+It needs what the [port access rules](#port-access-rules-firewall) need, the permission `firewall_apply` in `policy.toml` and
+`[firewall] enabled`.
+
 ## Port access rules (firewall)
 
 The panel can allow or block an IP address, a CIDR block or a country per port (TCP, UDP or both). Rule sets arrive
@@ -605,6 +637,7 @@ enabled = true          # false: access logs are not read
 sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
+                        # and they are never blocked as a known bad address
 
 [ssh]
 enabled = true          # false: failed SSH logins are not read (agents before this feature refuse this section)
@@ -624,7 +657,7 @@ exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
-- `firewall_apply` (port access rules, and blocking attacking addresses) is treated like the file-changing actions: not in monitor mode, and not when an
+- `firewall_apply` (port access rules, and blocking attacking and known bad addresses) is treated like the file-changing actions: not in monitor mode, and not when an
   `allow` list leaves it out (a file written before port access rules existed lists six actions, so they stay off
   until it is added). Rolling back pending rules is always allowed.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
@@ -686,8 +719,9 @@ already had it enabled keeps it).
 | `internal/policy` | `policy.toml` |
 | `internal/accesslog` | Access log discovery, follower (rotation, truncation), nginx/Apache formats, per-site aggregation, attack rules, Cloudflare visitor address |
 | `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
-| `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the table of the automatically blocked addresses |
+| `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the tables of the automatically blocked and of the known bad addresses |
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
+| `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |
