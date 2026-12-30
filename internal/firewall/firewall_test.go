@@ -170,6 +170,8 @@ func TestCompile(t *testing.T) {
 type fakeNFT struct {
 	table  string // current script, "" if absent
 	auto   string // the same for the table of the automatically blocked addresses
+	list   string // and the one of the known bad addresses
+	renews int    // of its lease
 	loads  int
 	fail   error
 	broken bool // Fingerprint reports a changed table
@@ -182,6 +184,20 @@ func (f *fakeNFT) Load(_ context.Context, s string) error {
 	if strings.Contains(s, AutoTableName) {
 		if f.auto = s; !strings.Contains(s, "{") {
 			f.auto = ""
+		}
+		return nil
+	}
+	if strings.Contains(s, ListTableName) {
+		switch {
+		case strings.HasPrefix(s, "flush set"):
+			if f.list == "" {
+				return errors.New("nft: No such file or directory")
+			}
+			f.renews++
+		case strings.Contains(s, "{"):
+			f.list = s
+		default:
+			f.list = ""
 		}
 		return nil
 	}

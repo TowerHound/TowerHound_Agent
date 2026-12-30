@@ -28,3 +28,6 @@ var CommandKeys = mustKeys(commandKeys)
 
 // ReleaseKeys are the release manifest keys (primary + backup); used by the planned self-update.
 var ReleaseKeys = mustKeys(releaseKeys)
+
+// ListKeys sign the list of known bad addresses (protocol §21).
+var ListKeys = mustKeys(listKeys)

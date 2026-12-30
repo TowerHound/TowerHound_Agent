@@ -39,13 +39,16 @@ const (
 	// IPSPolicy sets how attacking addresses are scored (§18). It changes nothing on the server, so it is not listed
 	// in the allow list; [ips] enabled = false switches the scoring off whatever the panel sent.
 	IPSPolicy = "ips_policy"
+	// IPList switches the list of known bad addresses on or off (§21). It is not listed in the allow list either:
+	// switching it on needs the permission for FirewallApply, switching it off nothing.
+	IPList = "ip_list"
 )
 
 // Actions is the allow list of policy.toml, in agent protocol order.
 var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply}
 
 // Commands is every action the agent accepts.
-var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy}
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList}
 
 // Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
 var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
@@ -70,7 +73,7 @@ const ExampleFile = `# TowerHound local restriction file (optional). Only this s
 mode = "monitor"
 
 # Effective permissions = allow ∩ actions permitted by the mode. firewall_apply loads the port access rules chosen
-# in the panel and lets the agent block attacking addresses (only in managed mode).
+# in the panel and lets the agent block attacking and known bad addresses (only in managed mode).
 allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
@@ -96,8 +99,9 @@ trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.
 [ssh]
 enabled = true
 
-# Port access rules (IP / country) and blocked addresses. false: the agent removes its nftables tables (inet towerhound,
-# inet towerhound_auto), loads no rules and blocks nobody, whatever the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
+# Port access rules (IP / country) and blocked addresses (attacking and known bad ones). false: the agent removes its
+# nftables tables (inet towerhound, inet towerhound_auto, inet towerhound_list), loads no rules and blocks nobody, whatever
+# the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
 [firewall]
 enabled = true
 
@@ -443,6 +447,8 @@ func (p Policy) Permits(action string) bool {
 	switch action {
 	case FirewallRollback:
 		return true
+	case IPList:
+		return true // command.Checker asks for FirewallApply when it switches the list on
 	case IPSPolicy:
 		return true // the mode decides: command.Checker rejects anything but "off" while IPSEnabled is false
 	case FirewallConfirm:

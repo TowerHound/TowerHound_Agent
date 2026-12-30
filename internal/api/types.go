@@ -165,6 +165,9 @@ type HeartbeatRequest struct {
 	Firewall *FirewallInfo `json:"firewall,omitempty"`
 	// IPS is the state of the attack scoring and its new decisions (protocol §18.4).
 	IPS *IPSInfo `json:"ips,omitempty"`
+	// IPList is the state of the list of known bad addresses (protocol §21.4). Its presence tells the API that this agent
+	// knows ip_list; nil in user mode.
+	IPList *IPListInfo `json:"ip_list,omitempty"`
 	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
 	Apps AppsInfo `json:"apps"`
 }
@@ -186,6 +189,34 @@ type HeartbeatResponse struct {
 	MetricsPlan json.RawMessage `json:"metrics_plan"`
 	// Apps asks for the project inventory (protocol §19.2); without it the agent reads no project files.
 	Apps *AppsPlan `json:"apps"`
+	// IPList names the newest list of known bad addresses, while this server is to use it (protocol §21.4).
+	IPList *struct {
+		Version int64 `json:"version"`
+	} `json:"ip_list"`
+}
+
+// IPListInfo is the heartbeat ip_list block (protocol §21.4).
+type IPListInfo struct {
+	PolicyVersion *string `json:"policy_version"` // version of the stored setting (null without one)
+	Enabled       bool    `json:"enabled"`        // what the stored setting says
+	// OffBy is why the list is not in the firewall although it is switched on, or could not be: a reason of
+	// FirewallInfo.Reason or DisabledBy, api_unreachable, nft_error, no_list or expired. "" = nothing is in the way.
+	OffBy    string `json:"off_by,omitempty"`
+	Version  int64  `json:"version,omitempty"`   // the list this server has
+	IssuedAt int64  `json:"issued_at,omitempty"` // when it was made
+	Loaded   bool   `json:"loaded"`              // the firewall applies it now
+	IPv4     int    `json:"ipv4"`                // blocked ranges, without the exempt addresses
+	IPv6     int    `json:"ipv6"`
+	// Error is why the newest list was refused: signature, format, older or too_large.
+	Error string `json:"error,omitempty"`
+}
+
+// IPListAnswer is the 200 response of GET /firewall/ip-list (protocol §21.3).
+type IPListAnswer struct {
+	State string `json:"state"` // update, current, none or not_included
+	KeyID string `json:"key_id"`
+	List  string `json:"list"`
+	Sig   string `json:"sig"`
 }
 
 // CommandEnvelope is the envelope in the GET /commands/next 200 response.

@@ -161,6 +161,7 @@ type Manager struct {
 	listID      string // what is loaded
 	listLoaded  *ListLoaded
 	listRenewed time.Time
+	listUntil   int64 // when an allow rule that is part of it expires; 0 = never
 }
 
 func (m *Manager) now() time.Time {

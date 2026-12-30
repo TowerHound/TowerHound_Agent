@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,8 @@ const (
 	maxResponseBytes = 4 << 20
 	// maxGeoBytes bounds a country list (protocol §17.5); the largest is about 1 MiB.
 	maxGeoBytes = 16 << 20
+	// maxIPListBytes leaves room for a list of 3 MiB in base64 (protocol §21.3).
+	maxIPListBytes = 8 << 20
 )
 
 // Options configures the client.
@@ -370,4 +373,23 @@ func (c *Client) FirewallGeo(ctx context.Context, version, cc string) ([]byte, e
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// IPList calls GET /firewall/ip-list and returns the newest list of known bad addresses, if it is newer than version
+// (protocol §21.3). The caller checks its signature.
+func (c *Client) IPList(ctx context.Context, version int64) (*IPListAnswer, error) {
+	resp, err := c.do(ctx, request{
+		method:   http.MethodGet,
+		path:     "/firewall/ip-list?version=" + strconv.FormatInt(version, 10),
+		timeout:  2 * time.Minute,
+		maxBytes: maxIPListBytes,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out IPListAnswer
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return nil, fmt.Errorf("api: /firewall/ip-list response: %w", err)
+	}
+	return &out, nil
 }
