@@ -37,6 +37,13 @@ const (
 	maxCompressed = 3 << 20
 	maxUnpacked   = 4 << 20
 	maxHead       = 16 << 10
+
+	// The limits of the signing service, checked here as well: a stolen key must not be enough to close a server to
+	// everybody, or to make it refuse every list that follows. IPv6 is counted in networks of /48.
+	maxCovered4 = 1 << 25
+	maxCovered6 = 1 << 24
+	// maxAhead is for clocks that differ.
+	maxAhead = 48 * time.Hour
 )
 
 // Codes of a list that cannot be used (heartbeat ip_list.error).
@@ -80,7 +87,7 @@ type List struct {
 func (l *List) Expired(now time.Time) bool { return now.Sub(time.Unix(l.IssuedAt, 0)) > MaxAge }
 
 // Open checks the signature and reads the list. Nothing is unpacked before the signature is verified.
-func Open(s Signed, keys trust.KeySet) (*List, *Error) {
+func Open(s Signed, keys trust.KeySet, now time.Time) (*List, *Error) {
 	pub, ok := keys[s.KeyID]
 	if !ok {
 		return nil, fail(ErrSignature, "key_id %q is not known to this agent", s.KeyID)
@@ -104,7 +111,35 @@ func Open(s Signed, keys trust.KeySet) (*List, *Error) {
 	if err != nil || len(b) > maxUnpacked {
 		return nil, fail(ErrFormat, "the list cannot be unpacked or is too large")
 	}
-	return decode(b)
+	l, lerr := decode(b)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if lerr = l.plausible(now); lerr != nil {
+		return nil, lerr
+	}
+	return l, nil
+}
+
+// plausible refuses what no list of TowerHound looks like. A version is the day it was made and two more digits.
+func (l *List) plausible(now time.Time) *Error {
+	latest := now.Add(maxAhead).UTC()
+	if y, m, d := latest.Date(); l.IssuedAt > latest.Unix() || l.Version > (int64(y)*10000+int64(m)*100+int64(d))*100+99 {
+		return fail(ErrFormat, "version %d of %s is ahead of the clock", l.Version, time.Unix(l.IssuedAt, 0).UTC().Format(time.DateOnly))
+	}
+	var covered4, covered6 uint64
+	for _, r := range l.Ranges {
+		lo, hi := r.Lo.AsSlice(), r.Hi.AsSlice()
+		if r.Lo.Is4() {
+			covered4 += uint64(binary.BigEndian.Uint32(hi)) - uint64(binary.BigEndian.Uint32(lo)) + 1
+		} else {
+			covered6 += binary.BigEndian.Uint64(hi)>>16 - binary.BigEndian.Uint64(lo)>>16 + 1
+		}
+	}
+	if covered4 > maxCovered4 || covered6 > maxCovered6 {
+		return fail(ErrFormat, "the list covers too large a part of the internet")
+	}
+	return nil
 }
 
 // decode reads one line of JSON followed by the ranges: first and last address in network byte order.
@@ -194,6 +229,11 @@ func (e Exempt) Ranges() ([]firewall.Range, error) {
 	if len(all) > MaxExempt {
 		return nil, fmt.Errorf("at most %d exempt entries", MaxExempt)
 	}
+	return Ranges(all)
+}
+
+// Ranges reads addresses and networks.
+func Ranges(all []string) ([]firewall.Range, error) {
 	out := make([]firewall.Range, 0, len(all))
 	for _, s := range all {
 		if !strings.Contains(s, "/") {

@@ -18,6 +18,7 @@ import (
 var (
 	seed, _ = hex.DecodeString("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")
 	key     = ed25519.NewKeyFromSeed(seed)
+	clock   = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	keys    = trust.KeySet{"rules-test-1": key.Public().(ed25519.PublicKey)}
 )
 
@@ -44,7 +45,7 @@ func example() *List {
 }
 
 func TestOpen(t *testing.T) {
-	l, err := Open(sign(SignedPrefix, Encode(example())), keys)
+	l, err := Open(sign(SignedPrefix, Encode(example())), keys, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +70,16 @@ func TestOpenRefuses(t *testing.T) {
 	overlap.Ranges[0].Hi = netip.MustParseAddr("203.0.113.0")
 	backwards := example()
 	backwards.Ranges[0] = rng("198.51.100.9", "198.51.100.1")
+	future := example()
+	future.IssuedAt = clock.Add(49 * time.Hour).Unix()
+	number := example()
+	number.Version = 2027010200
+	most4 := example()
+	most4.Ranges = []firewall.Range{rng("11.0.0.0", "13.0.0.0")}
+	most6 := example()
+	most6.Ranges = []firewall.Range{rng("2001::", "2001:0100::")}
+	everything := example()
+	everything.Ranges = []firewall.Range{rng("0.0.0.0", "255.255.255.255"), rng("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")}
 	head := `{"v":1,"version":1,"issued_at":1,"ipv4":1,"ipv6":0,"sources":[]}` + "\n"
 	for name, c := range map[string]struct {
 		s    Signed
@@ -89,9 +100,14 @@ func TestOpenRefuses(t *testing.T) {
 		"overflow":          {sign(SignedPrefix, pack(strings.Replace(head, `"ipv4":1`, `"ipv4":2305843009213693952`, 1))), ErrFormat},
 		"unsorted":          {sign(SignedPrefix, Encode(unsorted)), ErrFormat},
 		"overlap":           {sign(SignedPrefix, Encode(overlap)), ErrFormat},
+		"made tomorrow":     {sign(SignedPrefix, Encode(future)), ErrFormat},
+		"version ahead":     {sign(SignedPrefix, Encode(number)), ErrFormat},
+		"too much IPv4":     {sign(SignedPrefix, Encode(most4)), ErrFormat},
+		"too much IPv6":     {sign(SignedPrefix, Encode(most6)), ErrFormat},
+		"everything":        {sign(SignedPrefix, Encode(everything)), ErrFormat},
 		"backwards":         {sign(SignedPrefix, Encode(backwards)), ErrFormat},
 	} {
-		if _, err := Open(c.s, keys); err == nil || err.Code != c.code {
+		if _, err := Open(c.s, keys, clock); err == nil || err.Code != c.code {
 			t.Errorf("%s: %v, want %s", name, err, c.code)
 		}
 	}
@@ -103,12 +119,21 @@ func TestOpenLimitsTheRanges(t *testing.T) {
 		a := netip.AddrFrom4([4]byte{byte(1 + i>>16), byte(i >> 8), byte(i), 1})
 		l.Ranges = append(l.Ranges, firewall.Range{Lo: a, Hi: a})
 	}
-	if _, err := Open(sign(SignedPrefix, Encode(l)), keys); err == nil || err.Code != ErrTooLarge {
+	if _, err := Open(sign(SignedPrefix, Encode(l)), keys, clock); err == nil || err.Code != ErrTooLarge {
 		t.Fatalf("%v", err)
 	}
 	l.Ranges = l.Ranges[1:]
-	if got, err := Open(sign(SignedPrefix, Encode(l)), keys); err != nil || len(got.Ranges) != firewall.MaxList {
+	if got, err := Open(sign(SignedPrefix, Encode(l)), keys, clock); err != nil || len(got.Ranges) != firewall.MaxList {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestOpenTakesWhatTheSigningServiceMaySign(t *testing.T) {
+	l := example()
+	l.Version, l.IssuedAt = 2027010199, clock.Add(47*time.Hour).Unix()
+	l.Ranges = []firewall.Range{rng("11.0.0.0", "12.255.255.255"), rng("2001::", "2001:ff:ffff:ffff:ffff:ffff:ffff:ffff")}
+	if _, err := Open(sign(SignedPrefix, Encode(l)), keys, clock); err != nil {
+		t.Fatal(err)
 	}
 }
 

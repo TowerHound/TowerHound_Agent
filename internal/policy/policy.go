@@ -93,6 +93,7 @@ enabled = true          # false: access logs are not read
 sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
+                        # and they are never blocked as a known bad address
 
 # Failed SSH logins: how often and from which addresses, read from the journal or the authentication log. User names are
 # never sent and nothing is blocked. It needs [metrics] enabled. false: the logins are not read, whatever the panel says.

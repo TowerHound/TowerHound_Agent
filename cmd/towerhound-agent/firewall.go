@@ -114,6 +114,9 @@ func cmdFirewall(ctx context.Context, paths config.Paths, args []string, stdout,
 		}
 		info, _ := m.Info(ctx)
 		list := agent.ReadIPList(paths)
+		if list.Enabled && info.Supported {
+			list.Applies, _ = m.NFT.ListApplies(ctx)
+		}
 		if *asJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
@@ -223,6 +226,8 @@ func printIPList(w io.Writer, info *api.FirewallInfo, l agent.IPListLocal) {
 		fmt.Fprintln(w, "Known bad addresses: on, but no list was received yet")
 	case l.Expired:
 		fmt.Fprintf(w, "Known bad addresses: not blocked, the list of %s is too old\n", date)
+	case !l.Applies:
+		fmt.Fprintf(w, "Known bad addresses: on, but not blocked right now; the agent is stopped, has no contact with TowerHound or starts (list of %s)\n", date)
 	default:
 		fmt.Fprintf(w, "Known bad addresses: on, list of %s with %d ranges (table inet %s)\n", date, l.Ranges, firewall.ListTableName)
 	}

@@ -221,7 +221,10 @@ func (f *fakeNFT) Fingerprint(context.Context) (string, error) {
 }
 func (f *fakeNFT) Delete(context.Context) error            { f.table = ""; return nil }
 func (f *fakeNFT) Version(context.Context) (string, error) { return "1.0.9", nil }
-func (f *fakeNFT) Usable(context.Context) error            { return nil }
+func (f *fakeNFT) ListApplies(context.Context) (bool, error) {
+	return f.list != "", nil
+}
+func (f *fakeNFT) Usable(context.Context) error { return nil }
 
 type fakeTimer struct {
 	units []string

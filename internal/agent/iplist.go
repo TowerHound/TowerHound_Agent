@@ -102,7 +102,7 @@ func (a *Agent) loadIPList() {
 		return
 	}
 	// Checked again: the file could have been changed.
-	l, lerr := iplist.Open(*f.Signed, trust.ListKeys)
+	l, lerr := iplist.Open(*f.Signed, trust.ListKeys, a.Client.Now())
 	if lerr != nil {
 		a.Log.Warn("the stored list of known bad addresses cannot be used; it is downloaded again", "err", lerr)
 		return
@@ -211,14 +211,21 @@ func (a *Agent) ipListOff() string {
 func (a *Agent) wantedIPList(p *iplist.Policy) *firewall.List {
 	s := &a.ipList
 	if time.Since(s.ownAt) >= ipListOwnEvery {
-		s.own, s.ownAt = ownAddresses(), time.Now()
+		// Only public ones: private and link-local addresses are never listed, and containers change them all the time.
+		s.own, s.ownAt = slices.DeleteFunc(ownAddresses(), func(a netip.Addr) bool { return !a.IsGlobalUnicast() || a.IsPrivate() }), time.Now()
 		slices.SortFunc(s.own, netip.Addr.Compare)
 	}
 	exempt, _ := p.Exempt.Ranges() // validated with the command
 	for _, own := range s.own {
 		exempt = append(exempt, iplist.AddrRange(own))
 	}
-	id := sha256.Sum256(fmt.Appendf(nil, "%s %d %v", p.Version, s.list.Version, s.own))
+	// Behind a proxy of the customer a listed one would take all visitors with it.
+	proxies := a.metricsPolicy().TrustedProxies
+	for _, proxy := range proxies {
+		trusted, _ := iplist.Ranges([]string{proxy}) // validated with policy.toml
+		exempt = append(exempt, trusted...)
+	}
+	id := sha256.Sum256(fmt.Appendf(nil, "%s %d %v %v", p.Version, s.list.Version, s.own, proxies))
 	return &firewall.List{ID: hex.EncodeToString(id[:]), Block: s.list.Ranges, Exempt: exempt}
 }
 
@@ -244,7 +251,7 @@ func (a *Agent) downloadIPList(ctx context.Context) {
 		return
 	}
 	signed := iplist.Signed{KeyID: answer.KeyID, List: answer.List, Sig: answer.Sig}
-	l, lerr := iplist.Open(signed, trust.ListKeys)
+	l, lerr := iplist.Open(signed, trust.ListKeys, a.Client.Now())
 	if lerr == nil && l.Version < s.highest {
 		lerr = &iplist.Error{Code: iplist.ErrOlder, Message: fmt.Sprintf("version %d is older than %d", l.Version, s.highest)}
 	}
@@ -346,6 +353,7 @@ func (a *Agent) handleIPList(ctx context.Context, id string, v *command.Validate
 // IPListLocal is what the local files say about the list of known bad addresses (`towerhound-agent firewall status`).
 type IPListLocal struct {
 	Enabled  bool            `json:"enabled"`
+	Applies  bool            `json:"applies"` // in the kernel right now
 	Version  int64           `json:"version,omitempty"`
 	IssuedAt int64           `json:"issued_at,omitempty"`
 	Expired  bool            `json:"expired,omitempty"`
@@ -353,7 +361,7 @@ type IPListLocal struct {
 	Sources  []iplist.Source `json:"sources,omitempty"`
 }
 
-// ReadIPList reads the setting and the list from the local files.
+// ReadIPList reads the setting and the list from the local files; whether the kernel applies it is not in them.
 func ReadIPList(paths config.Paths) IPListLocal {
 	var out IPListLocal
 	cfg, err := config.LoadAgent(paths.AgentFile())
@@ -369,7 +377,7 @@ func ReadIPList(paths config.Paths) IPListLocal {
 	if !out.Enabled || err != nil || json.Unmarshal(b, &f) != nil || f.Signed == nil {
 		return out
 	}
-	if l, err := iplist.Open(*f.Signed, trust.ListKeys); err == nil {
+	if l, err := iplist.Open(*f.Signed, trust.ListKeys, time.Now()); err == nil {
 		out.Version, out.IssuedAt, out.Expired, out.Ranges, out.Sources = l.Version, l.IssuedAt, l.Expired(time.Now()), len(l.Ranges), l.Sources
 	}
 	return out

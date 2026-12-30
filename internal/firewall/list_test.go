@@ -170,6 +170,16 @@ func TestSyncListFollowsTheAllowRules(t *testing.T) {
 	}
 }
 
+func TestLeaseRuns(t *testing.T) {
+	set := "table inet towerhound_list {\n\tset lease {\n\t\ttype inet_proto\n\t\tflags timeout\n%s\t}\n}\n"
+	if !leaseRuns(fmt.Sprintf(set, "\t\telements = { tcp timeout 15m expires 14m58s,\n\t\t\t     udp timeout 15m expires 14m58s }\n")) {
+		t.Error("the lease runs")
+	}
+	if leaseRuns(fmt.Sprintf(set, "")) {
+		t.Error("the lease is over")
+	}
+}
+
 func TestFirewallOffRemovesTheList(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)

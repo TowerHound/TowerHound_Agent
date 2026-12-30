@@ -557,10 +557,13 @@ WordPress sites with the TowerHound plugin can use.
   format and its version: an older list than the last one is refused. A new one is loaded within minutes of its release.
 - **A table of its own**, `inet towerhound_list`, that has nothing to do with the port access rules and their revisions. It
   closes every TCP and UDP port of this server to the listed addresses, SSH included. Requests that come through a proxy
-  or a CDN carry its address, not the visitor's, so they are not affected.
+  or a CDN carry its address, not the visitor's, so the list does not stop those visitors. Ports that Docker publishes are
+  not covered: the kernel forwards that traffic to the container.
 - **Always passes:** TCP connections that are already open, answers to the server's own connections, loopback, the addresses
-  of this server, those the users of the panel opened it from in the last 30 days, and the allow list of the server in the
-  panel. An address or CIDR block that a port access rule allows on a port keeps its access to that port.
+  of this server, those the users of the panel opened it from in the last 30 days, the allow list of the server in the
+  panel, and `trusted_proxies` in `policy.toml`. Cloudflare is never on the list; enter any other proxy, CDN or load
+  balancer in front of the server there, or a listed one would take all of its visitors with it. An address
+  or CIDR block that a port access rule allows on a port keeps its access to that port.
 - **Never for good.** The kernel applies the list for 15 minutes after the agent last confirmed it: if the agent hangs or is
   killed, everybody is let in again. The same happens when the API did not answer for 15 minutes or says that it has no
   list for this server (the plan ended), when the agent stops, and when the list is older than 30 days.
@@ -634,6 +637,7 @@ enabled = true          # false: access logs are not read
 sources = true          # false: no visitor addresses are sent (busiest addresses, attackers)
 exclude_sites = []      # site names or glob patterns never read, e.g. ["staging.example.com", "*.test"]
 trusted_proxies = []    # your own reverse proxies or load balancers, e.g. ["10.0.0.0/8"]; their X-Forwarded-For is used
+                        # and they are never blocked as a known bad address
 
 [ssh]
 enabled = true          # false: failed SSH logins are not read (agents before this feature refuse this section)

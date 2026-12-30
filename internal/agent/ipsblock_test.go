@@ -52,6 +52,7 @@ func (f *autoNFT) Load(_ context.Context, s string) error {
 func (*autoNFT) Fingerprint(context.Context) (string, error) { return "", firewall.ErrNoTable }
 func (*autoNFT) Delete(context.Context) error                { return nil }
 func (*autoNFT) Version(context.Context) (string, error)     { return "1.0.9", nil }
+func (f *autoNFT) ListApplies(context.Context) (bool, error) { return f.list != "", nil }
 func (*autoNFT) Usable(context.Context) error                { return nil }
 
 type blockBench struct {

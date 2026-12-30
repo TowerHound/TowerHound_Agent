@@ -251,6 +251,27 @@ func TestKnownBadAddressesAreLiftedWhenNobodyCouldSwitchThemOff(t *testing.T) {
 	}
 }
 
+func TestATrustedProxyIsNeverBlocked(t *testing.T) {
+	b := newListBench(t)
+	b.command(true)
+	b.publish(5, time.Now(), "192.0.2.1", "198.51.100.9", "203.0.113.5", "2001:db8:1::9")
+	b.round("", true)
+	if !strings.Contains(b.nft.list, "203.0.113.5") {
+		t.Fatalf("not blocked:\n%s", b.nft.list)
+	}
+	// policy.toml changed: at once, without a new list.
+	b.a.metricsPol.Store(&policy.Metrics{TrustedProxies: []string{"203.0.113.5", "::ffff:198.51.100.0/120", "198.51.100.0/24", "2001:db8:1::/48"}})
+	b.round("", true)
+	for _, a := range []string{"203.0.113.5", "198.51.100.9", "2001:db8:1::9"} {
+		if strings.Contains(b.nft.list, a) {
+			t.Errorf("%s is blocked:\n%s", a, b.nft.list)
+		}
+	}
+	if !strings.Contains(b.nft.list, "192.0.2.1") {
+		t.Errorf("the others are not blocked any more:\n%s", b.nft.list)
+	}
+}
+
 func TestAnOldOrForgedListIsNotUsed(t *testing.T) {
 	b := newListBench(t)
 	b.command(true)
