@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -18,6 +19,8 @@ const (
 	missedOften = 3
 	// missedTries is how often a missed file is checked again by itself.
 	missedTries = 3
+	// Both limits are shared out among the customers and their accounts: one with very many files must not push out the
+	// files of the others.
 	maxMissed   = 1000 // files to remember
 	maxNameless = 20   // files to report
 )
@@ -25,6 +28,7 @@ const (
 // missed is a file with a hit that no scan on record has.
 type missed struct {
 	account string
+	owner   string    // user of the account, see ownerOf
 	seen    time.Time // last hit
 	times   int       // scans on record that did not have it
 	clean   bool      // no hit in the last check
@@ -34,20 +38,55 @@ type missed struct {
 func (p *pipeline) missedFile(it item) *missed {
 	m := p.missed[it.path]
 	if m == nil {
-		if len(p.missed) >= maxMissed {
-			oldest := ""
-			for f, o := range p.missed {
-				if oldest == "" || o.seen.Before(p.missed[oldest].seen) {
-					oldest = f
-				}
-			}
-			delete(p.missed, oldest)
-		}
-		m = &missed{account: it.account}
+		m = &missed{account: it.account, owner: ownerOf(it.account)}
 		p.missed[it.path] = m
+		if len(p.missed) > maxMissed {
+			p.forgetOne(m)
+		}
 	}
 	m.seen, m.clean = p.now(), false
 	return m
+}
+
+// forgetOne makes room for a file that was just added: it forgets the oldest file of the account with the most files, of
+// the owner with the most files. The caller holds mu.
+func (p *pipeline) forgetOne(added *missed) {
+	owners, accounts := map[string]int{}, map[string]int{}
+	for _, m := range p.missed {
+		owners[m.owner]++
+		accounts[m.account]++
+	}
+	var file string
+	var worst *missed
+	for f, m := range p.missed {
+		if m == added {
+			continue
+		}
+		if worst == nil || cmp.Or(
+			cmp.Compare(owners[m.owner], owners[worst.owner]),
+			cmp.Compare(accounts[m.account], accounts[worst.account]),
+			worst.seen.Compare(m.seen),
+		) > 0 {
+			file, worst = f, m
+		}
+	}
+	delete(p.missed, file)
+}
+
+// inTurn reorders files so that every key has its first one before any key has its second one, and so on. Otherwise the
+// order stays.
+func inTurn(files []string, key func(file string) string) []string {
+	var rounds [][]string
+	n := map[string]int{}
+	for _, f := range files {
+		k := key(f)
+		if n[k] == len(rounds) {
+			rounds = append(rounds, nil)
+		}
+		rounds[n[k]] = append(rounds[n[k]], f)
+		n[k]++
+	}
+	return slices.Concat(rounds...)
 }
 
 // compare looks for the files of a scan on record that are not in it, and returns those to check once more. The caller
@@ -123,6 +162,8 @@ func (p *pipeline) unrecorded() []string {
 		}
 		return strings.Compare(a, b)
 	})
+	out = inTurn(out, func(f string) string { return p.missed[f].account })
+	out = inTurn(out, func(f string) string { return p.missed[f].owner })
 	out = out[:min(len(out), maxNameless)]
 	slices.Sort(out) // the same files are the same report
 	return out

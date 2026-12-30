@@ -116,13 +116,24 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	if !m.Available() {
 		return res, errors.New("scanner engine is installed but its entry point is not executable")
 	}
-	if _, err := m.IgnoreOwnDir(); err != nil {
+	if _, err := ignoreEngineDir(m, o.Bundle); err != nil {
 		log.Warn("could not exclude the scanner engine directory from scans", "file", m.IgnoreListFile(), "err", err)
 	}
 	if _, err := scanner.ReadList(ctx, m); err != nil {
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)
 	}
 	return res, nil
+}
+
+// ignoreEngineDir keeps the engine's own files out of its scans, and nothing else (scanner.Engine.IgnoreOwnDir). bundle is
+// the embedded one if nil; a build without one leaves the lines the engine came with as they are.
+func ignoreEngineDir(m scanner.Engine, bundle []byte) (bool, error) {
+	shipped, err := engine.ShippedIgnores(bundle)
+	if errors.Is(err, engine.ErrNoBundle) {
+		err = nil
+	}
+	changed, ownErr := m.IgnoreOwnDir(shipped)
+	return changed, errors.Join(ownErr, err)
 }
 
 // removeScanner removes the engine if the agent installed it. A non-empty quarantine is copied under backupDir first.

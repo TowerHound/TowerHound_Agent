@@ -215,7 +215,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.Updater != nil {
 		a.Updater.Startup(ctx)
 	}
-	if added, err := a.Engine.IgnoreOwnDir(); err != nil {
+	if added, err := ignoreEngineDir(a.Engine, nil); err != nil {
 		a.Log.Warn("could not exclude the scanner engine directory from scans", "file", a.Engine.IgnoreListFile(), "err", err)
 	} else if added {
 		a.Log.Info("scanner engine directory excluded from scans", "file", a.Engine.IgnoreListFile())

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -192,5 +193,31 @@ func TestExtractRejectsUnsafeEntries(t *testing.T) {
 	}
 	if st, _ := os.Stat(filepath.Join(dir, "x/setup")); st.Mode().Perm() != 0o755 || st.Mode()&os.ModeSetuid != 0 {
 		t.Fatalf("mode %v", st.Mode())
+	}
+}
+
+func TestShippedIgnores(t *testing.T) {
+	bundle, _ := makeBundle(t, []entry{
+		{name: "./setup", body: "#!/bin/sh\n", mode: 0o755},
+		{name: "./upstream/files/ignore_paths", body: "/usr/local/tool\n\n/usr/local/sbin/tool/\n/cache\\.d/\nrelative\n", mode: 0o644},
+	})
+	got, err := ShippedIgnores(bundle)
+	if want := []string{"/usr/local/tool", "/usr/local/sbin/tool", `/cache\.d`}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("%q %v", got, err)
+	}
+	without, _ := makeBundle(t, []entry{{name: "./setup", body: "#!/bin/sh\n", mode: 0o755}})
+	if _, err := ShippedIgnores(without); err == nil {
+		t.Fatal("a bundle without the list")
+	}
+	if _, err := ShippedIgnores([]byte("no archive")); err == nil {
+		t.Fatal("not a bundle")
+	}
+	if Embedded() {
+		got, err = ShippedIgnores(nil)
+		if err != nil || len(got) == 0 {
+			t.Fatalf("embedded bundle: %q %v", got, err)
+		}
+	} else if _, err = ShippedIgnores(nil); !errors.Is(err, ErrNoBundle) {
+		t.Fatal(err)
 	}
 }

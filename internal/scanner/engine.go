@@ -60,9 +60,10 @@ func (m Engine) IgnoreListFile() string { return filepath.Join(m.dir(), "ignore_
 // cleanup rules and signature data that contain the patterns it looks for; a scan that covers the engine directory
 // (user mode installs it under the scanned home directory) would report those files as malware. The lines of the list
 // are patterns that match anywhere in a path, so entries for the engine's own files are tied to the start of the path:
-// they must not cover a directory of a site that looks like them. Other entries stay as they are. Nothing is done while
-// the engine is not installed. Reports whether the list was changed.
-func (m Engine) IgnoreOwnDir() (bool, error) {
+// they must not cover a directory of a site that looks like them. shipped are the lines the engine comes with; they name
+// the places of a system install and are tied to the start of the path even if nothing is there, as in user mode. Other
+// entries stay as they are. Nothing is done while the engine is not installed. Reports whether the list was changed.
+func (m Engine) IgnoreOwnDir(shipped []string) (bool, error) {
 	if !m.Available() {
 		return false, nil
 	}
@@ -72,7 +73,7 @@ func (m Engine) IgnoreOwnDir() (bool, error) {
 		return false, err
 	}
 	own := func(p string) bool {
-		if p == dir {
+		if p == dir || slices.Contains(shipped, p) {
 			return true
 		}
 		p, err := filepath.EvalSymlinks(p) // also the link to its entry point
