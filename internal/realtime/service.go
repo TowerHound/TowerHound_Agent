@@ -78,6 +78,8 @@ type Status struct {
 	Unwatched []Unwatched
 	// DailySkipped: the engine's own monitor runs, so its daily scan does not.
 	DailySkipped bool
+	// Unrecorded are files with malware that have a name the engine cannot record, so no scan shows them.
+	Unrecorded []string
 }
 
 // Service is one run of the protection.
@@ -97,10 +99,9 @@ type Service struct {
 	skipped   bool
 	checkedAt time.Time // when the engine's monitor was looked for
 
-	walkMu   sync.Mutex
-	walks    []string
-	walkSet  map[string]bool
-	wakeWalk chan struct{}
+	walks *walks
+	ctx   context.Context // of Run
+	wg    sync.WaitGroup
 }
 
 // New prepares the service without starting anything.
@@ -133,7 +134,8 @@ func New(o Options) (*Service, error) {
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Service{opts: o, log: o.Log, state: StateOff, walkSet: map[string]bool{}, wakeWalk: make(chan struct{}, 1)}
+	s := &Service{opts: o, log: o.Log, state: StateOff}
+	s.walks = newWalks(s)
 	s.pipe = newPipeline(o.Dir, o.launch, o.Log)
 	if o.window > 0 {
 		s.pipe.window = o.window
@@ -144,9 +146,9 @@ func New(o Options) (*Service, error) {
 		return f
 	}
 	s.pipe.reported = o.Reported
-	s.pipe.lost = s.lost
-	s.catch = newCatchUp(filepath.Join(o.Dir, "catch-up.json"), o.launch, o.Log)
-	s.catch.roots = func() []string { return s.layout().scanRoots() }
+	s.pipe.lost = func(reason, account string) { s.catch.request(reason, account, 1) }
+	s.catch = newCatchUp(filepath.Join(o.Dir, "catch-up.json"), o.Log)
+	s.catch.sweep = s.sweep
 	s.catch.finished = o.Reported
 	return s, nil
 }
@@ -188,40 +190,11 @@ func Classify(err error) (state, reason string) {
 // file, tree, held and lost implement sink.
 func (s *Service) file(account, p string) { s.pipe.add(account, p) }
 func (s *Service) held()                  { s.pipe.touch() }
-func (s *Service) lost(reason string)     { s.catch.request(reason, 1) }
+func (s *Service) lost(reason string)     { s.catch.request(reason, "", 1) }
 
 func (s *Service) tree(p string) {
-	s.walkMu.Lock()
-	known, full := s.walkSet[p], len(s.walks) >= maxWalks
-	if !known && !full {
-		s.walkSet[p] = true
-		s.walks = append(s.walks, p)
-	}
-	s.walkMu.Unlock()
-	if !known && full {
-		s.lost("too many moved directories")
-		return
-	}
-	signal(s.wakeWalk)
-}
-
-func (s *Service) walkLoop(ctx context.Context) {
-	for ctx.Err() == nil {
-		s.walkMu.Lock()
-		next := ""
-		if len(s.walks) > 0 {
-			next, s.walks = s.walks[0], s.walks[1:]
-			delete(s.walkSet, next) // moved again from now on: read again
-		}
-		s.walkMu.Unlock()
-		if next == "" {
-			select {
-			case <-ctx.Done():
-			case <-s.wakeWalk:
-			}
-			continue
-		}
-		s.walk(ctx, next)
+	if !s.walks.add(s.ctx, &s.wg, p) {
+		s.pipe.lost("too many moved directories", s.layout().dir(p).account)
 	}
 }
 
@@ -249,22 +222,21 @@ func (s *Service) Run(ctx context.Context, extraRoots []string) error {
 		s.pipe.release = w.release
 	}
 	s.log.Info("real-time protection started", "mode", w.mode(), "roots", s.layout().scanRoots())
-	s.catch.request("the agent was not watching before", 1)
+	s.catch.request("the agent was not watching before", "", 1)
 	s.opts.Changed()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.ctx = ctx
 	s.pipe.readOnly = nil
 	for _, r := range s.layout().scanRoots() {
 		s.pipe.readOnly = append(s.pipe.readOnly, strings.TrimSuffix(r, "/"))
 	}
-	var wg sync.WaitGroup
-	wg.Go(func() { s.pipe.run(ctx) })
-	wg.Go(func() { s.catch.run(ctx) })
-	wg.Go(func() { s.walkLoop(ctx) })
+	s.wg.Go(func() { s.pipe.run(ctx) })
+	s.wg.Go(func() { s.catch.run(ctx) })
 	err = w.run(ctx)
 	cancel()
-	wg.Wait()
+	s.wg.Wait()
 	s.log.Info("real-time protection stopped")
 	return err
 }
@@ -294,7 +266,7 @@ func (s *Service) Refresh(extraRoots []string) {
 	// Without the daily scan of the engine nothing would cover the files these rounds missed.
 	if s.dailySkipped() {
 		if c := s.catch.state(); !c.Needed && s.catch.now().Sub(time.Unix(c.Started, 0)) >= dailyEvery {
-			s.catch.request("the daily scan of the engine is off while its own monitor runs", 2)
+			s.catch.request("the daily scan of the engine is off while its own monitor runs", "", 2)
 		}
 	}
 }
@@ -345,7 +317,8 @@ func (s *Service) Status() Status {
 	st := Status{State: s.state, Reason: s.reason, Unwatched: slices.Clone(s.unwatched), DailySkipped: s.skipped}
 	s.mu.Unlock()
 	st.Stats, st.CatchUp = s.pipe.snapshot(), s.catch.state()
-	if (st.State == StateOn || st.State == StateLimited) && s.pipe.isFailing() {
+	st.Unrecorded = s.pipe.unrecorded()
+	if (st.State == StateOn || st.State == StateLimited) && (s.pipe.isFailing() || st.CatchUp.Failed) {
 		st.State, st.Reason = StateError, ReasonScanFailing
 	}
 	return st

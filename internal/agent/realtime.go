@@ -200,6 +200,7 @@ func (a *Agent) realtimeInfo() *api.RealtimeInfo {
 	for _, u := range st.Unwatched[:min(len(st.Unwatched), maxRealtimeUnwatch)] {
 		info.Unwatched = append(info.Unwatched, api.RealtimeUnwatched{Path: u.Path, Reason: u.Reason})
 	}
+	info.Unrecorded = st.Unrecorded
 	return info
 }
 

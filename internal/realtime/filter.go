@@ -4,6 +4,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -16,23 +18,39 @@ const (
 
 // fileFilter applies the limits of the engine's own search, which it does not apply to a list of files.
 type fileFilter struct {
-	ignoreExt []string // lower case suffixes
-	any       bool     // tests: files of any owner and size
+	ignoreExt   []string // lower case suffixes
+	ignorePaths []*regexp.Regexp
+	any         bool // tests: files of any owner and size
 }
 
-// readFileFilter reads the engine's list of ignored file name endings.
+// readFileFilter reads the engine's lists of ignored file name endings and paths. The engine sees copies of the files, so
+// it cannot apply the second one itself.
 func readFileFilter(engineDir string) fileFilter {
 	var f fileFilter
-	b, err := os.ReadFile(filepath.Join(engineDir, "ignore_file_ext"))
-	if err != nil {
-		return f
-	}
-	for line := range strings.SplitSeq(string(b), "\n") {
+	for _, line := range readLines(filepath.Join(engineDir, "ignore_file_ext")) {
 		if line = strings.ToLower(strings.TrimSpace(line)); line != "" && !strings.HasPrefix(line, "#") {
 			f.ignoreExt = append(f.ignoreExt, line)
 		}
 	}
+	for _, line := range readLines(filepath.Join(engineDir, "ignore_paths")) {
+		if line == "" {
+			continue
+		}
+		re, err := regexp.Compile(line)
+		if err != nil {
+			re = regexp.MustCompile(regexp.QuoteMeta(line))
+		}
+		f.ignorePaths = append(f.ignorePaths, re)
+	}
 	return f
+}
+
+func readLines(file string) []string {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil
+	}
+	return strings.Split(string(b), "\n")
 }
 
 // dirCheck remembers which directories are still real ones, for one pass over the queue.
@@ -51,24 +69,25 @@ func (c dirCheck) real(dir string) bool {
 
 // keep reports whether the file is to be scanned.
 func (f fileFilter) keep(p string, dirs dirCheck) bool {
-	if !listable(p) || !dirs.real(path.Dir(p)) {
+	if len(p) >= maxPath || !dirs.real(path.Dir(p)) {
 		return false
 	}
 	var st syscall.Stat_t
-	if syscall.Lstat(p, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+	return syscall.Lstat(p, &st) == nil && f.keepFile(p, &st)
+}
+
+// keepFile is keep for a file whose attributes are known.
+func (f fileFilter) keepFile(p string, st *syscall.Stat_t) bool {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 		return false
 	}
 	if f.any {
 		return true
 	}
-	if st.Uid == 0 || st.Gid == 0 || st.Mode&0o7777 == 0 || st.Size < minFileSize || st.Size > maxFileSize {
+	if st.Uid == 0 || st.Gid == 0 || st.Size < minFileSize || st.Size > maxFileSize {
 		return false
 	}
 	lower := strings.ToLower(p)
-	for _, ext := range f.ignoreExt {
-		if strings.HasSuffix(lower, ext) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(f.ignoreExt, func(ext string) bool { return strings.HasSuffix(lower, ext) }) &&
+		!slices.ContainsFunc(f.ignorePaths, func(re *regexp.Regexp) bool { return re.MatchString(p) })
 }

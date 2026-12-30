@@ -253,7 +253,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/ip-list-policy.json` (0600) | [Known bad addresses](#known-bad-addresses): the setting as received from the panel with the addresses it never applies to, bound to the agent ID |
 | `/var/lib/towerhound/ip-list.json` (0600) | The signed list of known bad addresses; when it is switched off only the number of its version stays |
 | `/var/lib/towerhound/realtime.json` (0600) | [Real-time protection](#real-time-protection): the setting as received from the panel, bound to the agent ID, and the last state |
-| `/var/lib/towerhound/realtime/` (0700) | File lists and working directories of the running rounds, state of the catch-up scans |
+| `/var/lib/towerhound/realtime/` (0700) | File lists, copies of changed files and working directories of the running rounds, state of the catch-up scans |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -596,12 +596,18 @@ How it works (`internal/realtime`):
      session and temporary directories of a site only files that a web server or a shell may run are scanned.
 2. **Checking.** Changes are collected for 15 seconds and checked in a round that leaves no record. An account with more
    than 100 changed files goes through a queue of its own, so that a restore does not hold up an upload elsewhere. The
-   agent applies the limits of the daily scan itself: no files of root, none above 2 MB, none whose name has a line break.
-3. **Reporting.** Only when a round has hits are the files of those accounts scanned again on record. That scan reaches the
-   panel like every other one and can be used to quarantine; nothing is ever quarantined by itself. An account gets ten such
-   scans at once, then one every 15 minutes.
+   agent applies the limits of the daily scan itself: no files of root, none above 2 MB, and the engine's lists of ignored
+   paths and name endings. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
+   after the round). After a failed round its accounts go on one by one, apart from all others for an hour; a file the
+   engine cannot check makes the state `error` for half an hour.
+3. **Reporting.** Only files with hits are scanned again on record, one scan per account. That scan reaches the panel like
+   every other one and can be used to quarantine; nothing is ever quarantined by itself. An account gets ten such scans at
+   once, then one every 15 minutes. A file whose name has a line break cannot be recorded by the engine: the heartbeat
+   names it instead.
 4. **Making up.** After a start of the agent, an overflow of the kernel's queue, too many open or queued files, or a
-   failing engine, everything that changed in the last day is scanned (at most once an hour).
+   failing engine, the files that changed in the last day are queued and checked in the same way (at most once an hour).
+   This is done account by account and, when only one account missed something, for this one only. If an account cannot be
+   read as a whole, the others go on, the state is `error` and the account is tried again.
 
 Each run of the scanner engine is a transient systemd service (`towerhound-realtime-*`): at most 512 MB, no network for
 the checks, the sites read-only, its own temporary directory. When the protection is switched on for the first time, two

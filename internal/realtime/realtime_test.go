@@ -167,15 +167,22 @@ func TestQueue(t *testing.T) {
 	if q.files != 11 {
 		t.Fatalf("%d files", q.files)
 	}
-	first := q.take(6, 4)
+	first := q.take(6, 4, nil)
 	if len(first) != 5 { // four of the big account, then the small one's only file
 		t.Fatalf("%v", first)
 	}
-	if a, n := q.largest(); a != "big" || n != 6 {
+	// One long path takes up more than a few short ones.
+	q.add("long", "/l/"+strings.Repeat("x", 1000))
+	if a, n := q.largest(); a != "long" || n != q.size("long") || n < 1000 {
 		t.Fatal(a, n)
 	}
-	q.drop("big")
-	if q.files != 0 || q.bytes != 0 || len(q.order) != 0 || len(q.take(5, 5)) != 0 {
+	if got := q.take(9, 9, func(a string) bool { return a == "big" }); len(got) != 1 || got[0].account != "long" || !q.has("big") {
+		t.Fatalf("%v", got)
+	}
+	if n := q.drop("big"); n != 6 {
+		t.Fatal(n)
+	}
+	if q.files != 0 || q.bytes != 0 || len(q.order) != 0 || len(q.take(5, 5, nil)) != 0 {
 		t.Fatalf("%+v", q)
 	}
 }
@@ -194,13 +201,18 @@ func TestFileFilter(t *testing.T) {
 	os.Symlink("/etc/passwd", filepath.Join(dir, "link.php"))
 	write("real/a.php", 100, 0o644)
 	os.Symlink("real", filepath.Join(dir, "linked"))
-	f := fileFilter{ignoreExt: []string{".bak"}}
+	os.WriteFile(filepath.Join(dir, "ignore_file_ext"), []byte("# endings\n.bak\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "ignore_paths"), []byte("\n/skipped/.*\\.php$\n["), 0o644)
+	f := readFileFilter(dir)
 	for p, want := range map[string]bool{
 		write("a.php", 100, 0o644):             true,
 		write("small", 24, 0o644):              false,
 		write("large", 2047<<10+1, 0o644):      false,
 		write("just", 2047<<10, 0o644):         true,
-		write("none", 100, 0):                  false,
+		write("none", 100, 0):                  true, // its mode can change without an event
+		write("line\nbreak", 100, 0o644):       true,
+		write("skipped/a.php", 100, 0o644):     false,
+		write("skipped/a.js", 100, 0o644):      true,
 		write("x.BAK", 100, 0o644):             false,
 		filepath.Join(dir, "link.php"):         false,
 		filepath.Join(dir, "linked", "a.php"):  false,
@@ -218,32 +230,27 @@ func TestFileFilter(t *testing.T) {
 	}
 }
 
-// fakeLauncher plays the scanner engine: files with "bad" in their name are hits, "poison" makes it fail.
+// fakeLauncher plays the scanner engine. The test files contain their own path; a check gets copies and knows them by
+// that. Files with "bad" in their content are hits, "poison" makes a check fail and "stuck" a report.
 type fakeLauncher struct {
 	mu     sync.Mutex
 	checks [][]string
 	found  [][]string
-	other  []job
 	broken bool
 	block  chan struct{}
+	site   string // no check may see a path in it
 }
 
 func (f *fakeLauncher) run(ctx context.Context, j job) ([]byte, error) {
-	if j.kind == "catch-up" {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.other = append(f.other, j)
-		return nil, nil
-	}
 	b, err := os.ReadFile(j.args[len(j.args)-1])
 	if err != nil {
 		return nil, err
 	}
-	files := strings.Split(strings.TrimSpace(string(b)), "\n")
+	list := strings.Split(strings.TrimSpace(string(b)), "\n")
 	f.mu.Lock()
 	block := f.block
 	f.mu.Unlock()
-	if block != nil && j.weight < 100 {
+	if block != nil && j.weight < 50 {
 		select {
 		case <-block:
 		case <-ctx.Done():
@@ -253,28 +260,39 @@ func (f *fakeLauncher) run(ctx context.Context, j job) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if j.kind == "report" {
-		f.found = append(f.found, files)
+		if strings.Contains(string(b), "stuck") {
+			return nil, errors.New("timeout")
+		}
+		f.found = append(f.found, list)
 		return nil, nil
 	}
 	if !j.silent || j.args[0] != "--hook-scan" || j.memory == "" {
 		return nil, errors.New("a check must be silent and limited")
 	}
-	f.checks = append(f.checks, files)
-	if f.broken || strings.Contains(string(b), "poison") {
-		return nil, errors.New("engine failed")
-	}
-	var hits []string
-	for _, p := range files {
-		if strings.Contains(p, "bad") {
+	var contents, hits []string
+	for _, p := range list {
+		if f.site != "" && strings.HasPrefix(p, f.site) {
+			panic("a check got a path of a site")
+		}
+		c, err := os.ReadFile(p)
+		if err != nil {
+			panic(err)
+		}
+		contents = append(contents, string(c))
+		if strings.Contains(string(c), "bad") {
 			hits = append(hits, "sig\t"+p+"\tx\t1")
 		}
+	}
+	f.checks = append(f.checks, contents)
+	if f.broken || strings.Contains(strings.Join(contents, "\n"), "poison") {
+		return nil, errors.New("engine failed")
 	}
 	if len(hits) == 0 {
 		return []byte("1 scanner: OK\n"), nil
 	}
 	os.MkdirAll(filepath.Join(j.work, "sess"), 0o700)
 	os.WriteFile(filepath.Join(j.work, "sess", "hook.hits.log"), []byte(strings.Join(hits, "\n")+"\n"), 0o600)
-	return []byte("0 scanner: sig " + files[0] + "\n"), nil
+	return []byte("0 scanner: sig " + list[0] + "\n"), nil
 }
 
 func (f *fakeLauncher) snapshot() (checked, found []string, rounds, reports int) {
@@ -287,7 +305,7 @@ type pipeBench struct {
 	*pipeline
 	f    *fakeLauncher
 	site string
-	lost []string
+	lost []string // accounts
 	mu   sync.Mutex
 }
 
@@ -300,7 +318,8 @@ func newPipeBench(t *testing.T) *pipeBench {
 	b.pipeline = newPipeline(filepath.Join(dir, "work"), b.f, quiet())
 	b.window = 20 * time.Millisecond
 	b.filter = func() fileFilter { return fileFilter{any: true} }
-	b.pipeline.lost = func(r string) { b.mu.Lock(); defer b.mu.Unlock(); b.lost = append(b.lost, r) }
+	b.pipeline.lost = func(_, a string) { b.mu.Lock(); defer b.mu.Unlock(); b.lost = append(b.lost, a) }
+	b.f.site = b.site
 	return b
 }
 
@@ -314,7 +333,7 @@ func (b *pipeBench) start(t *testing.T) {
 func (b *pipeBench) write(account, name string) string {
 	p := filepath.Join(b.site, account, name)
 	os.MkdirAll(filepath.Dir(p), 0o755)
-	os.WriteFile(p, []byte("content"), 0o644)
+	os.WriteFile(p, []byte(p), 0o644)
 	b.add(account, p)
 	return p
 }
@@ -324,11 +343,10 @@ func TestOnlyHitsAreReported(t *testing.T) {
 	b.start(t)
 	b.write("a", "one.php")
 	bad := b.write("b", "bad.php")
-	other := b.write("b", "two.php")
+	b.write("b", "two.php")
 	waitFor(t, "report", func() bool { _, _, _, n := b.f.snapshot(); return n == 1 })
 	checked, found, rounds, _ := b.f.snapshot()
-	slices.Sort(found)
-	if len(checked) != 3 || rounds != 1 || !slices.Equal(found, []string{bad, other}) {
+	if len(checked) != 3 || rounds != 1 || !slices.Equal(found, []string{bad}) {
 		t.Fatalf("checked %v in %d rounds, reported %v", checked, rounds, found)
 	}
 	waitFor(t, "no lists left", func() bool { l, _ := filepath.Glob(filepath.Join(b.dir, "*.list")); return len(l) == 0 })
@@ -340,18 +358,61 @@ func TestOnlyHitsAreReported(t *testing.T) {
 func TestDeletedAndReplacedFilesAreSkipped(t *testing.T) {
 	b := newPipeBench(t)
 	b.window = time.Hour
-	gone := b.write("a", "gone.php")
-	link := b.write("a", "link.php")
-	b.write("a", "line\nbreak.php")
+	gone, link, pipe := b.write("a", "gone.php"), b.write("a", "link.php"), b.write("a", "pipe.php")
+	b.write("a", "moved/x.php")
+	late, latePipe := b.write("a", "late.php"), b.write("a", "late-pipe.php")
+	kept := b.write("a", "kept.php")
 	os.Remove(gone)
 	os.Remove(link)
 	os.Symlink("/etc/passwd", link)
-	kept := b.write("a", "kept.php")
+	os.Remove(pipe)
+	syscall.Mkfifo(pipe, 0o644)
 	b.closeWindow()
+	// These change after the window.
+	os.Remove(late)
+	os.Symlink("/etc/passwd", late)
+	os.Remove(latePipe)
+	syscall.Mkfifo(latePipe, 0o644)
+	os.Rename(filepath.Join(b.site, "a", "moved"), filepath.Join(b.site, "a", "old"))
+	os.Symlink("old", filepath.Join(b.site, "a", "moved"))
 	b.start(t)
 	waitFor(t, "round", func() bool { _, _, n, _ := b.f.snapshot(); return n == 1 })
 	if checked, _, _, _ := b.f.snapshot(); !slices.Equal(checked, []string{kept}) {
 		t.Fatalf("checked %q", checked)
+	}
+	waitFor(t, "no copies left", func() bool { l, _ := filepath.Glob(filepath.Join(b.dir, "*", "files")); return len(l) == 0 })
+}
+
+func TestFilesWithNamesTheEngineCannotRecord(t *testing.T) {
+	b := newPipeBench(t)
+	b.start(t)
+	p := b.write("a", "bad\nname.php")
+	waitFor(t, "hit", func() bool { return b.snapshot().Hits == 1 })
+	if got := b.unrecorded(); !slices.Equal(got, []string{p}) {
+		t.Fatalf("%q", got)
+	}
+	os.Rename(p, filepath.Join(filepath.Dir(p), "bad.php"))
+	if got := b.unrecorded(); len(got) != 0 {
+		t.Fatalf("%q is gone", got)
+	}
+}
+
+func TestRoundsAreLimitedInBytes(t *testing.T) {
+	b := newPipeBench(t)
+	var items []item
+	for i := range 5 {
+		p := b.write("a", fmt.Sprintf("%d.php", i))
+		os.WriteFile(p, make([]byte, 1000), 0o644)
+		items = append(items, item{"a", p})
+	}
+	dir := filepath.Join(b.dir, "files")
+	copied, rest, err := b.copy(items, dir, 2500)
+	if err != nil || len(copied) != 3 || len(rest) != 2 {
+		t.Fatalf("%d copied, %d left, %v", len(copied), len(rest), err)
+	}
+	// A disk that is full is not the fault of a file.
+	if _, _, err := b.copy(items, "/proc/none", 2500); err == nil {
+		t.Fatal("no error")
 	}
 }
 
@@ -379,8 +440,107 @@ func TestPoisonFileIsIsolated(t *testing.T) {
 	bad := b.write("a", "bad.php")
 	waitFor(t, "all others checked", func() bool { st := b.snapshot(); return st.Checked == 41 && st.Failed == 1 })
 	waitFor(t, "report", func() bool { _, found, _, _ := b.f.snapshot(); return slices.Contains(found, bad) })
-	if len(b.lost) != 0 || b.isFailing() {
+	if len(b.lost) != 0 {
 		t.Fatal("one bad file is no reason for a catch-up scan")
+	}
+	if !b.isFailing() {
+		t.Fatal("a file could not be checked, and nobody hears of it")
+	}
+}
+
+// An account whose files make the engine fail again and again must not hold up the others.
+func TestAccountsThatFailAreCheckedApart(t *testing.T) {
+	b := newPipeBench(t)
+	b.window = time.Hour
+	for i := range 30 {
+		b.write("evil", fmt.Sprintf("poison%d.php", i))
+	}
+	bad := b.write("good", "bad.php")
+	b.closeWindow()
+	b.start(t)
+	waitFor(t, "file of the other account", func() bool { _, found, _, _ := b.f.snapshot(); return slices.Contains(found, bad) })
+	waitFor(t, "all sorted out", func() bool { st := b.snapshot(); return st.Failed == 30 && st.Waiting == 0 })
+	b.pipeline.mu.Lock()
+	evil, good := b.isApart("evil"), b.isApart("good")
+	b.pipeline.mu.Unlock()
+	if !evil || good || len(b.lost) != 0 {
+		t.Fatalf("evil %v, good %v, lost %v", evil, good, b.lost)
+	}
+	// From now on they share no round.
+	b.write("evil", "poison.php")
+	b.write("good", "two.php")
+	b.closeWindow()
+	waitFor(t, "last round", func() bool { return b.snapshot().Failed == 31 })
+	for _, round := range b.f.checks[len(b.f.checks)-2:] {
+		if len(round) != 1 {
+			t.Fatalf("%q", round)
+		}
+	}
+	// After an hour without a failure it is one of the others again.
+	b.pipeline.mu.Lock()
+	b.pipeline.now = func() time.Time { return time.Now().Add(apartFor + time.Minute) }
+	items := b.nextApart()
+	evil = b.isApart("evil")
+	b.pipeline.mu.Unlock()
+	if evil || len(items) != 0 {
+		t.Fatal("still apart")
+	}
+}
+
+func TestReportsThatFailDoNotHoldUpOthers(t *testing.T) {
+	b := newPipeBench(t)
+	b.write("evil", "bad-stuck.php")
+	bad := b.write("good", "bad.php")
+	b.start(t)
+	waitFor(t, "report of the other account", func() bool { _, found, _, _ := b.f.snapshot(); return slices.Contains(found, bad) })
+	waitFor(t, "failure", func() bool {
+		b.pipeline.mu.Lock()
+		defer b.pipeline.mu.Unlock()
+		a := b.reports["evil"]
+		return a != nil && a.tries == 1
+	})
+	later := time.Now()
+	for try := 2; try <= reportTries; try++ {
+		b.pipeline.mu.Lock()
+		later = later.Add(reportRetry + time.Second)
+		at := later
+		b.pipeline.now = func() time.Time { return at }
+		b.pipeline.mu.Unlock()
+		signal(b.wakeRetry)
+		waitFor(t, "next try", func() bool {
+			b.pipeline.mu.Lock()
+			defer b.pipeline.mu.Unlock()
+			return b.reports["evil"].tries == try%reportTries
+		})
+	}
+	waitFor(t, "catch-up of this account", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return slices.Equal(b.lost, []string{"evil"}) })
+	if !b.isFailing() {
+		t.Fatal("malware could not be reported, and nobody hears of it")
+	}
+}
+
+func TestQueuedFilesOfOneAccountDoNotHoldUpWalks(t *testing.T) {
+	b := newPipeBench(t)
+	b.limit = accountShare * 1000
+	many := make([]string, 20)
+	for i := range many {
+		many[i] = fmt.Sprintf("/a/%d", i)
+	}
+	if err := b.addBulk(t.Context(), "a", many); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if b.addBulk(ctx, "a", []string{"/a/x"}) == nil {
+		t.Fatal("more than its share")
+	}
+	if err := b.addBulk(t.Context(), "b", []string{"/b/x"}); err != nil {
+		t.Fatal(err)
+	}
+	b.bulk.drop("a")
+	b.moreRoom()
+	if err := b.addBulk(t.Context(), "a", []string{"/a/x"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -392,7 +552,7 @@ func TestBrokenEngineStops(t *testing.T) {
 		b.write("a", fmt.Sprintf("%d.php", i))
 	}
 	waitFor(t, "catch-up", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(b.lost) == 1 })
-	if _, _, rounds, _ := b.f.snapshot(); rounds > maxFailing || !b.isFailing() {
+	if _, _, rounds, _ := b.f.snapshot(); rounds > 3*(maxFailing+1) || !b.isFailing() {
 		t.Fatalf("%d rounds", rounds)
 	}
 }
@@ -407,7 +567,7 @@ func TestQueueLimitDropsTheBusiestAccount(t *testing.T) {
 	if len(b.lost) == 0 || b.snapshot().Dropped == 0 {
 		t.Fatal("nothing was dropped")
 	}
-	if _, ok := b.open.accounts["small"][small]; !ok {
+	if _, ok := b.open.accounts["small"].paths[small]; !ok || slices.Contains(b.lost, "small") {
 		t.Fatal("the other account lost its file")
 	}
 }
@@ -416,27 +576,34 @@ func TestReportsAreLimitedPerAccount(t *testing.T) {
 	b := newPipeBench(t)
 	now := time.Now()
 	b.now = func() time.Time { return now }
+	takeFound := func() ([]item, time.Duration) {
+		items, wait := b.pipeline.takeFound(false)
+		if len(items) > 0 {
+			b.reports[items[0].account].busy = false
+		}
+		return items, wait
+	}
 	for i := range reportBurst {
 		b.found.add("a", fmt.Sprintf("/a/%d", i))
-		if items, _ := b.takeFound(); len(items) != 1 {
+		if items, _ := takeFound(); len(items) != 1 {
 			t.Fatalf("report %d: %v", i, items)
 		}
 	}
 	b.found.add("a", "/a/x")
 	b.found.add("a", "/a/y")
 	b.found.add("b", "/b/x")
-	if items, _ := b.takeFound(); len(items) != 1 || items[0].account != "b" {
+	if items, _ := takeFound(); len(items) != 1 || items[0].account != "b" {
 		t.Fatalf("%v", items)
 	}
-	if items, wait := b.takeFound(); len(items) != 0 || wait != reportEvery {
+	if items, wait := takeFound(); len(items) != 0 || wait != reportEvery {
 		t.Fatalf("%v %v", items, wait)
 	}
 	now = now.Add(reportEvery)
-	if items, _ := b.takeFound(); len(items) != 2 {
+	if items, _ := takeFound(); len(items) != 2 {
 		t.Fatalf("%v", items)
 	}
 	now = now.Add(reportEvery * (reportBurst + 1))
-	b.takeFound()
+	takeFound()
 	if len(b.reports) != 0 {
 		t.Fatal("idle accounts are not forgotten")
 	}
@@ -495,12 +662,16 @@ type serviceBench struct {
 	stop context.CancelFunc
 }
 
-func startService(t *testing.T, k *fakeKernel) *serviceBench {
+func startService(t *testing.T, k *fakeKernel, prepare ...func(home string)) *serviceBench {
 	t.Helper()
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	b := &serviceBench{k: k, f: &fakeLauncher{}, home: filepath.Join(dir, "home"), done: make(chan error, 1)}
 	k.paths = map[string]string{}
 	os.MkdirAll(filepath.Join(b.home, "bob", "public_html"), 0o755)
+	for _, f := range prepare {
+		f(b.home)
+	}
+	b.f.site = b.home
 	var err error
 	b.Service, err = New(Options{
 		Dir: filepath.Join(dir, "work"), Engine: scanner.Engine{Dir: dir}, Log: quiet(), kernel: k, launch: b.f, window: 30 * time.Millisecond, allowAny: true,
@@ -521,7 +692,7 @@ func startService(t *testing.T, k *fakeKernel) *serviceBench {
 func (b *serviceBench) put(name string) string {
 	p := filepath.Join(b.home, "bob", name)
 	os.MkdirAll(filepath.Dir(p), 0o755)
-	os.WriteFile(p, []byte("content"), 0o644)
+	os.WriteFile(p, []byte(p), 0o644)
 	return p
 }
 
@@ -533,10 +704,7 @@ func TestServiceFullMode(t *testing.T) {
 	k := &fakeKernel{}
 	b := startService(t, k)
 	waitFor(t, "started", func() bool { return b.Status().State == StateOn })
-	waitFor(t, "catch-up scan at the start", func() bool { b.f.mu.Lock(); defer b.f.mu.Unlock(); return len(b.f.other) == 1 })
-	if got := b.f.other[0].args; !slices.Equal(got, []string{"-r", b.home + "/", "1"}) {
-		t.Fatalf("catch-up %v", got)
-	}
+	waitFor(t, "catch-up scan at the start", func() bool { return b.Status().CatchUp.Finished > 0 })
 
 	// A written and a moved file.
 	k.set("d1", filepath.Join(b.home, "bob", "public_html"))
@@ -570,10 +738,20 @@ func TestServiceFullMode(t *testing.T) {
 	k.send(fanMovedTo|fanOnDir, "home", "old")
 	waitFor(t, "large directory", func() bool { return b.Status().Stats.Checked >= before+300 })
 
+	// An account that was moved into place.
+	p5 := filepath.Join(b.home, "ann", "public_html", "bad5.php")
+	os.MkdirAll(filepath.Dir(p5), 0o755)
+	os.WriteFile(p5, []byte(p5), 0o644)
+	k.set("homes", b.home)
+	k.send(fanMovedTo|fanOnDir, "homes", "ann")
+	waitFor(t, "file of a moved account", b.hasFound(p5))
+
 	// An overflow asks for another catch-up scan; it waits for its turn.
 	k.out.Write(rawEvent(fanOverflow, fsID{}, "", "", -1))
+	finished := b.Status().CatchUp.Finished
 	waitFor(t, "catch-up needed", func() bool { return b.Status().CatchUp.Needed })
-	if len(b.f.other) != 1 {
+	time.Sleep(50 * time.Millisecond)
+	if st := b.Status().CatchUp; !st.Needed || st.Finished != finished {
 		t.Fatal("two catch-up scans within an hour")
 	}
 	b.stop()
@@ -598,6 +776,7 @@ func TestServiceLimitedMode(t *testing.T) {
 	}
 	// Written to the account's tmp and moved into the site before the window ends: found under its final path.
 	tmp := b.put("tmp/upload1")
+	os.WriteFile(tmp, []byte("bad"), 0o644)
 	fd := open(tmp)
 	mail := open(b.put("mail/new/1"))
 	b.pipe.window = 200 * time.Millisecond
@@ -654,28 +833,240 @@ func TestUnsupported(t *testing.T) {
 	}
 }
 
-func TestDailyScanSkippedByMonitor(t *testing.T) {
-	k := &fakeKernel{}
-	b := startService(t, k)
-	waitFor(t, "first catch-up", func() bool { return b.Status().CatchUp.Finished > 0 })
-	b.opts.monitor = func(string) bool { return true }
+func TestCatchUp(t *testing.T) {
+	old := time.Now().Add(-72 * time.Hour)
+	var recent, private string
+	b := startService(t, &fakeKernel{}, func(home string) {
+		put := func(name string) string {
+			p := filepath.Join(home, name)
+			os.MkdirAll(filepath.Dir(p), 0o755)
+			os.WriteFile(p, []byte(p), 0o644)
+			return p
+		}
+		recent = put("bob/public_html/a/b/bad.php")
+		put("ann/public_html/one.php")
+		private = put("bob/mail/new/bad-mail")
+		os.Symlink(filepath.Join(home, "ann"), filepath.Join(home, "eve"))
+	})
+	waitFor(t, "recent file", b.hasFound(recent))
+	waitFor(t, "end", func() bool { return b.Status().CatchUp.Finished > 0 })
+	checked, _, _, _ := b.f.snapshot()
+	if len(checked) != 2 || slices.Contains(checked, private) {
+		t.Fatalf("%q", checked)
+	}
+	if got := b.layout().accountsIn(""); !slices.Equal(got, []string{filepath.Join(b.home, "ann"), filepath.Join(b.home, "bob")}) {
+		t.Fatalf("accounts %q", got)
+	}
+
+	// Only what changed since then, by either date.
+	os.Chtimes(recent, old, old)
+	k := &walk{since: time.Now().Add(-time.Hour), filter: fileFilter{any: true}}
+	if !k.changed(recent) {
+		t.Error("the inode changed just now")
+	}
+	k.since = time.Now().Add(time.Hour)
+	if k.changed(recent) {
+		t.Error("nothing changed since then")
+	}
+
+	// With the monitor of the engine its daily scan does not run; a scan of two days takes its place.
+	var days int
 	b.catch.mu.Lock()
+	b.catch.sweep = func(_ context.Context, d int, _ bool, _ []string) []string { days = d; return nil }
 	b.catch.st.Started -= 25 * 3600
+	b.catch.st.Finished = 0
 	b.catch.mu.Unlock()
+	b.opts.monitor = func(string) bool { return true }
 	b.Refresh(nil)
-	waitFor(t, "catch-up instead of the daily scan", func() bool { b.f.mu.Lock(); defer b.f.mu.Unlock(); return len(b.f.other) == 2 })
-	if got := b.f.other[1].args[2]; got != "2" || !b.Status().DailySkipped {
-		t.Fatalf("days %s", got)
+	waitFor(t, "catch-up instead of the daily scan", func() bool { return b.Status().CatchUp.Finished > 0 })
+	if days != 2 || !b.Status().DailySkipped {
+		t.Fatalf("days %d", days)
 	}
 }
 
-func TestCatchUpSurvivesRestart(t *testing.T) {
+func TestCatchUpOfSingleAccounts(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "c.json")
-	c := newCatchUp(file, &fakeLauncher{}, quiet())
-	c.request("x", 2)
-	if st := newCatchUp(file, &fakeLauncher{}, quiet()).state(); !st.Needed || st.Days != 2 {
+	c := newCatchUp(file, quiet())
+	c.every = 0
+	type call struct {
+		all      bool
+		accounts []string
+	}
+	calls := make(chan call)
+	answer := make(chan []string)
+	c.sweep = func(_ context.Context, _ int, all bool, accounts []string) []string {
+		calls <- call{all, accounts}
+		return <-answer
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	c.request("x", "/a", 1)
+	c.request("x", "/b", 1)
+	go func() { c.run(ctx); close(done) }()
+	if got := <-calls; got.all || !slices.Equal(got.accounts, []string{"/a", "/b"}) {
+		t.Fatalf("%+v", got)
+	}
+	// One of them could not be read, and another one was lost meanwhile.
+	c.request("y", "/c", 1)
+	answer <- []string{"/b"}
+	if got := <-calls; got.all || !slices.Equal(got.accounts, []string{"/c", "/b"}) {
+		t.Fatalf("%+v", got)
+	}
+	if st := c.state(); !st.Failed || !st.Needed {
 		t.Fatalf("%+v", st)
 	}
+	c.request("z", "", 1)
+	answer <- nil
+	if got := <-calls; !got.all {
+		t.Fatalf("%+v", got)
+	}
+	answer <- nil
+	waitFor(t, "end", func() bool { st := c.state(); return !st.Needed && !st.Failed && st.Finished > 0 })
+	cancel()
+	<-done
+
+	// A scan that was due when the agent stopped is not forgotten; then it is for everything.
+	c.request("x", "/a", 2)
+	again := newCatchUp(file, quiet())
+	if st := again.state(); !st.Needed || st.Days != 2 || !again.all {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// walkBench reads directories without a kernel and without rounds.
+func walkBench(t *testing.T, accounts ...string) (*Service, string) {
+	t.Helper()
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	home := filepath.Join(dir, "home")
+	for _, a := range accounts {
+		os.MkdirAll(filepath.Join(home, a), 0o755)
+	}
+	s, err := New(Options{
+		Dir: filepath.Join(dir, "work"), Engine: scanner.Engine{Dir: dir}, Log: quiet(), kernel: &fakeKernel{}, launch: &fakeLauncher{}, window: time.Hour, allowAny: true,
+		mounts: func() ([]mount, error) {
+			return []mount{{"/", "ext4"}, {filepath.Join(home, "bob", "drive"), "fuse.x"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lay = layout{bases: []base{{home, baseHomes}}}
+	return s, home
+}
+
+func TestWalkOfDeepAndWideDirectories(t *testing.T) {
+	s, home := walkBench(t, "bob")
+	bob := filepath.Join(home, "bob")
+	want := map[string]bool{}
+	put := func(name string, wanted bool) {
+		p := filepath.Join(bob, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(p), 0o644)
+		if wanted {
+			want[p] = true
+		}
+	}
+	put("site/"+strings.Repeat("d/", 100)+"deep.php", true)
+	put("site/"+strings.Repeat("e/", maxWalkDepth+3)+"deep.php", true)
+	put("site/zz/last.php", true)
+	put("site/a.php", true)
+	put("drive/x.php", false) // on another machine
+	for i := range 3 * walkEntries {
+		put(fmt.Sprintf("site/wide/%d/x.txt", i), i%2 == 0)
+		if i%2 != 0 {
+			os.Remove(filepath.Join(bob, fmt.Sprintf("site/wide/%d/x.txt", i)))
+		}
+	}
+	if err := s.walks.walk(t.Context(), bob, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	set := s.pipe.bulk.accounts[bob]
+	if set == nil {
+		set = s.pipe.open.accounts[bob]
+	}
+	for p := range want {
+		if _, ok := set.paths[p]; !ok {
+			t.Errorf("missed %s", p)
+		}
+	}
+	if len(set.paths) != len(want) {
+		t.Errorf("%d files, want %d", len(set.paths), len(want))
+	}
+}
+
+// The files of one account wait for their turn; a directory of another one is read all the same.
+func TestWalksOfOneAccountDoNotHoldUpOthers(t *testing.T) {
+	s, home := walkBench(t, "big", "small")
+	s.pipe.limit = accountShare * 1000
+	for i := range 2 * walkBatch {
+		os.WriteFile(filepath.Join(home, "big", fmt.Sprintf("%d.php", i)), []byte("x"), 0o644)
+	}
+	p := filepath.Join(home, "small", "x.php")
+	os.WriteFile(p, []byte("x"), 0o644)
+	s.pipe.limit = 1 << 20
+	s.pipe.bulk.add(filepath.Join(home, "big"), strings.Repeat("x", 1<<19)) // its share is used up
+	ctx, cancel := context.WithCancel(t.Context())
+	s.ctx = ctx
+	for range walkers / 2 {
+		s.tree(filepath.Join(home, "big"))
+	}
+	s.tree(filepath.Join(home, "small"))
+	waitFor(t, "file of the other account", func() bool {
+		s.pipe.mu.Lock()
+		defer s.pipe.mu.Unlock()
+		return s.pipe.open.has(filepath.Join(home, "small"))
+	})
+	s.walks.mu.Lock()
+	_, waits := s.walks.pending[filepath.Join(home, "big")]
+	s.walks.mu.Unlock()
+	if !waits {
+		t.Error("the large one is not waiting")
+	}
+	cancel()
+	s.wg.Wait()
+}
+
+func TestTooManyWalksOfOneAccount(t *testing.T) {
+	s, home := walkBench(t, "bob", "ann")
+	for range walkers {
+		s.walks.open <- struct{}{}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s.ctx = ctx
+	for i := range maxOwnWalks + 1 {
+		s.tree(filepath.Join(home, "bob", fmt.Sprint(i)))
+	}
+	if !slices.Equal(s.catch.accounts, []string{filepath.Join(home, "bob")}) {
+		t.Fatalf("%q", s.catch.accounts)
+	}
+	if !s.walks.add(ctx, &s.wg, filepath.Join(home, "ann", "x")) {
+		t.Fatal("no room for another account")
+	}
+	cancel()
+	s.wg.Wait()
+}
+
+func TestOpenReal(t *testing.T) {
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	os.MkdirAll(filepath.Join(dir, "real"), 0o755)
+	os.WriteFile(filepath.Join(dir, "real", "f"), []byte("x"), 0o644)
+	os.Symlink("real", filepath.Join(dir, "link"))
+	os.Symlink("f", filepath.Join(dir, "real", "l"))
+	syscall.Mkfifo(filepath.Join(dir, "real", "p"), 0o644)
+	for p, want := range map[string]bool{"real/f": true, "real/l": false, "real/p": false, "link/f": false, "real": false, "none": false} {
+		f, _, err := openReal(filepath.Join(dir, p), syscall.S_IFREG)
+		if (err == nil) != want {
+			t.Errorf("%s: %v", p, err)
+		}
+		if f != nil {
+			f.Close()
+		}
+	}
+	f, _, err := openReal(filepath.Join(dir, "real"), syscall.S_IFDIR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
 }
 
 func TestUnitArguments(t *testing.T) {

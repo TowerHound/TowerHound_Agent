@@ -17,9 +17,9 @@ import (
 
 const (
 	// catchUpEvery is the least time between two catch-up scans; requests in between are combined.
-	catchUpEvery   = time.Hour
-	catchUpTimeout = 12 * time.Hour
-	dailyEvery     = 24 * time.Hour
+	catchUpEvery = time.Hour
+	maxCatchUp   = 1000 // accounts to remember; with more, all are scanned
+	dailyEvery   = 24 * time.Hour
 )
 
 // CatchUp is the state of the scans that make up for missed changes: everything changed in the last day or two.
@@ -34,41 +34,50 @@ type CatchUp struct {
 
 // catchUp runs the scans. Its state is kept on disk, so a scan that was due when the agent stopped is not forgotten.
 type catchUp struct {
-	file     string
-	launch   launcher
-	log      *slog.Logger
-	roots    func() []string
+	file string
+	log  *slog.Logger
+	// sweep queues what changed in the last days in these accounts, or in all of them, and returns those it did not get
+	// through.
+	sweep    func(ctx context.Context, days int, all bool, accounts []string) []string
 	finished func()
 	now      func() time.Time
 	every    time.Duration
 
-	mu   sync.Mutex
-	st   CatchUp
-	seq  int // requests so far
-	wake chan struct{}
+	mu sync.Mutex
+	st CatchUp
+	// Accounts the next scan is for. This is not kept on disk: a starting agent asks for all of them anyway.
+	all      bool
+	accounts []string
+	wake     chan struct{}
 }
 
-func newCatchUp(file string, l launcher, log *slog.Logger) *catchUp {
-	c := &catchUp{file: file, launch: l, log: log, now: time.Now, every: catchUpEvery, wake: make(chan struct{}, 1),
-		roots: func() []string { return nil }, finished: func() {}}
+func newCatchUp(file string, log *slog.Logger) *catchUp {
+	c := &catchUp{file: file, log: log, now: time.Now, every: catchUpEvery, wake: make(chan struct{}, 1),
+		sweep: func(context.Context, int, bool, []string) []string { return nil }, finished: func() {}}
 	if b, err := os.ReadFile(file); err == nil {
 		_ = json.Unmarshal(b, &c.st)
+		c.all = c.st.Needed
 	}
 	return c
 }
 
-// request asks for a scan of the files changed in the last days.
-func (c *catchUp) request(reason string, days int) {
+// request asks for a scan of the files changed in the last days, in one account or with "" in all of them.
+func (c *catchUp) request(reason, account string, days int) {
 	c.mu.Lock()
 	news := !c.st.Needed || c.st.Reason != reason // otherwise this would be logged with every overflow
-	c.seq++
+	switch {
+	case account == "" || len(c.accounts) >= maxCatchUp:
+		c.all, c.accounts = true, nil
+	case !c.all && !slices.Contains(c.accounts, account):
+		c.accounts = append(c.accounts, account)
+	}
 	c.st.Needed, c.st.Reason, c.st.Days = true, reason, max(days, c.st.Days)
 	if news {
 		c.save()
 	}
 	c.mu.Unlock()
 	if news {
-		c.log.Info("a catch-up scan is needed", "reason", reason)
+		c.log.Info("a catch-up scan is needed", "reason", reason, "account", account)
 	}
 	signal(c.wake)
 }
@@ -90,7 +99,7 @@ func (c *catchUp) state() CatchUp {
 func (c *catchUp) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		c.mu.Lock()
-		st, seq := c.st, c.seq
+		st := c.st
 		c.mu.Unlock()
 		if !st.Needed {
 			select {
@@ -110,17 +119,23 @@ func (c *catchUp) run(ctx context.Context) {
 		c.mu.Lock()
 		c.st.Started = c.now().Unix()
 		c.save()
+		all, accounts := c.all, c.accounts
+		c.all, c.accounts = false, nil
 		c.mu.Unlock()
-		ok := c.scan(ctx, max(st.Days, 1))
+		days := max(st.Days, 1)
+		c.log.Info("catch-up scan started", "days", days, "all_accounts", all, "accounts", len(accounts))
+		failed := c.sweep(ctx, days, all, accounts)
 		if ctx.Err() != nil {
 			return // still needed: it starts over with the agent
 		}
 		c.mu.Lock()
-		c.st.Failed = !ok
-		if ok {
+		if c.st.Failed = len(failed) > 0; !c.st.Failed {
 			c.st.Finished = c.now().Unix()
 		}
-		if ok && c.seq == seq { // nothing was missed meanwhile
+		if !c.all {
+			c.accounts = append(c.accounts, failed...)
+		}
+		if !c.all && len(c.accounts) == 0 { // nothing was missed meanwhile
 			c.st.Needed, c.st.Reason, c.st.Days = false, "", 0
 		}
 		c.save()
@@ -129,20 +144,33 @@ func (c *catchUp) run(ctx context.Context) {
 	}
 }
 
-// scan runs one scan per directory with sites, like the daily scan of the engine and with its settings.
-func (c *catchUp) scan(ctx context.Context, days int) bool {
-	ok := true
-	for _, root := range c.roots() {
-		if ctx.Err() != nil {
-			return false
-		}
-		c.log.Info("catch-up scan started", "path", root, "days", days)
-		if _, err := c.launch.run(ctx, job{kind: "catch-up", args: []string{"-r", root, strconv.Itoa(days)}, timeout: catchUpTimeout, weight: 50, nice: 10, leave: true}); err != nil {
-			c.log.Warn("catch-up scan failed", "path", root, "err", err)
-			ok = false
-		}
+// sweep queues the files changed in the last days, account by account. The rounds check them like files that were just
+// written. An account that cannot be read as a whole does not hold up the others; it is returned and tried again.
+func (s *Service) sweep(ctx context.Context, days int, all bool, accounts []string) []string {
+	if all {
+		accounts = s.layout().accountsIn("")
 	}
-	return ok
+	since := s.catch.now().Add(-time.Duration(days) * 24 * time.Hour)
+	slots := make(chan struct{}, sweepers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []string
+	for _, account := range accounts {
+		if !take(ctx, slots) {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := s.walks.walk(ctx, account, since); err != nil && ctx.Err() == nil {
+				s.log.Warn("the catch-up scan of an account is incomplete", "account", account, "err", err)
+				mu.Lock()
+				failed = append(failed, account)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return failed
 }
 
 // scanRoots returns the outermost directories with sites, with a trailing slash.

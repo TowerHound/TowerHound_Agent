@@ -328,6 +328,9 @@ type RealtimeInfo struct {
 	// agent runs a catch-up scan every day instead.
 	DailyScanSkipped bool                `json:"daily_scan_skipped"`
 	Unwatched        []RealtimeUnwatched `json:"unwatched,omitempty"`
+	// Unrecorded are files with malware whose name the scanner engine cannot record (a line break in it), so that no
+	// report has them.
+	Unrecorded []string `json:"unrecorded,omitempty"`
 }
 
 // RealtimeCatchUp is the state of the catch-up scans.

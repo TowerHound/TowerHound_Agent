@@ -18,7 +18,7 @@ import (
 
 // job is one run of the scanner engine.
 type job struct {
-	kind    string // "check", "report" or "catch-up"; part of the unit's name
+	kind    string // "check" or "report"; part of the unit's name
 	args    []string
 	timeout time.Duration
 	memory  string // MemoryMax; empty = no limit
@@ -32,7 +32,6 @@ type job struct {
 	readOnly []string
 	offline  bool // no network
 	silent   bool // may be killed at any time: it leaves nothing behind
-	leave    bool // a stopping agent does not wait for it, it goes on alone
 }
 
 // launcher runs a job and returns its standard output; tests replace it.
@@ -93,6 +92,7 @@ func (l *systemdLauncher) argv(unit string, j job) []string {
 	if j.offline {
 		args = append(args, "-p", "PrivateNetwork=yes")
 	}
+	args = append(args, "-p", "TimeoutStopSec=10")
 	if j.silent {
 		// On SIGTERM the engine would file the interrupted run in the scan history.
 		args = append(args, "-p", "KillSignal=SIGKILL")
@@ -145,7 +145,7 @@ func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
 			stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			_ = exec.CommandContext(stop, l.ctl, "stop", unit+".service").Run()
 			cancel()
-		} else if !j.leave {
+		} else {
 			select {
 			case <-done:
 				return nil, ctx.Err()

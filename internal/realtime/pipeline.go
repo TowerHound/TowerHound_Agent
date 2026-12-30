@@ -2,9 +2,12 @@ package realtime
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,30 +22,43 @@ const (
 
 	// An account with more changed files than this in one window is restoring or deploying a site: its files go into the
 	// bulk queue, so that a file uploaded elsewhere meanwhile is still checked within the minute.
-	bulkFrom      = 100
-	quickChunk    = 200
-	bulkChunk     = 1000
-	quickWorkers  = 1 // workers of the engine per run
-	bulkWorkers   = 2
-	checkMemory   = "512M"
-	quickTimeout  = 2 * time.Minute
-	bulkTimeout   = 10 * time.Minute
-	reportTimeout = 10 * time.Minute
+	bulkFrom     = 100
+	quickChunk   = 200
+	bulkChunk    = 1000
+	quickWorkers = 1 // workers of the engine per run
+	bulkWorkers  = 2
+	checkMemory  = "512M"
+	quickTimeout = 2 * time.Minute
+	bulkTimeout  = 10 * time.Minute
 
-	// maxQueued bounds the memory of the queues, about 100,000 files.
-	maxQueued = 16 << 20
+	// A report gets this long, plus a fifth of a second per file. The others wait during the first try and not during the
+	// next ones, which have more time.
+	reportFirst = 45 * time.Second
+	reportAgain = 3 * time.Minute
+
+	// The engine reads copies of the files. These bound the space they take up at a time.
+	quickCopies = 64 << 20
+	bulkCopies  = 256 << 20
+
+	// maxQueued bounds the memory of the queues, about 100,000 files; one account may fill this part of it with files that
+	// are walked rather than reported by the kernel.
+	maxQueued    = 16 << 20
+	accountShare = 16
 
 	// An account whose files are found again and again gets this many reports at once, then one per reportEvery with
 	// everything found meanwhile. A malicious file that rewrites itself would otherwise fill the scan history.
 	reportBurst = 10
 	reportEvery = 15 * time.Minute
-	reportChunk = 2000
+	reportChunk = 1000
 	reportTries = 3
 	reportRetry = time.Minute
 
-	// Splitting a round finds one bad file within about ten failures. Longer series mean that the engine itself fails:
-	// the files are left to a catch-up scan and the next try is made after a while.
-	maxFailing = 12
+	// apartFor is how long the files of an account are checked and reported apart from the others after a failure.
+	apartFor = time.Hour
+
+	// After so many failed rounds in a row the engine is tried with a file of the agent. If that fails too, the engine is
+	// the cause and not a file: the changed files are left to a catch-up scan and the next try is made after a while.
+	maxFailing = 4
 	brokenWait = 5 * time.Minute
 )
 
@@ -63,8 +79,8 @@ type pipeline struct {
 	limit    int
 	// release makes the watcher report the files it keeps open; called when a window ends.
 	release func()
-	// lost asks for a catch-up scan.
-	lost func(reason string)
+	// lost asks for a catch-up scan of an account, or with "" of all.
+	lost func(reason, account string)
 	// reported is called after a scan with findings was filed.
 	reported func()
 	now      func() time.Time
@@ -76,37 +92,49 @@ type pipeline struct {
 	quick     queue
 	bulk      queue
 	found     queue
+	apart     map[string]*apart // accounts that are checked on their own
 	reports   map[string]*allowance
-	failing   int  // failed rounds in a row
-	broken    bool // too many of them
-	tries     int  // failed reports in a row
-	retryAt   time.Time
+	failing   int           // failed rounds in a row
+	brokenAt  time.Time     // the engine itself failed then and has not worked since
+	leftAt    time.Time     // files of an account were last left unchecked or unreported
+	nameless  []string      // files with hits the engine cannot record
 	room      chan struct{} // closed when a queue became shorter
 	stats     Stats
 	wakeQuick chan struct{}
 	wakeBulk  chan struct{}
+	wakeApart chan struct{}
 	wakeSend  chan struct{}
+	wakeRetry chan struct{}
+}
+
+// apart is an account that took part in a failed round.
+type apart struct {
+	until time.Time
+	fails int       // rounds of its own that failed
+	last  time.Time // last round of its own
+	// batch are the files of its last failed round that are not checked yet. One of them is the likely cause.
+	batch []item
 }
 
 // Stats counts what the pipeline did since it was started.
 type Stats struct {
-	Checked    int64 // files
-	Rounds     int64
-	Hits       int64 // files with hits
-	Failed     int64 // files the engine could not check
-	Dropped    int64 // files left to a catch-up scan
-	LastRound  time.Time
-	LastFailed time.Time // last round that failed
-	Waiting    int       // files queued now
+	Checked   int64 // files
+	Rounds    int64
+	Hits      int64 // files with hits
+	Failed    int64 // files the engine could not check
+	Dropped   int64 // files left to a catch-up scan
+	LastRound time.Time
+	Waiting   int // files queued now
 }
 
 func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 	return &pipeline{
 		dir: dir, launch: l, log: log, window: defaultWindow, limit: maxQueued, now: time.Now,
 		filter:  func() fileFilter { return fileFilter{} },
-		release: func() {}, lost: func(string) {}, reported: func() {},
-		reports: map[string]*allowance{}, room: make(chan struct{}),
-		wakeQuick: make(chan struct{}, 1), wakeBulk: make(chan struct{}, 1), wakeSend: make(chan struct{}, 1),
+		release: func() {}, lost: func(string, string) {}, reported: func() {},
+		apart: map[string]*apart{}, reports: map[string]*allowance{}, room: make(chan struct{}),
+		wakeQuick: make(chan struct{}, 1), wakeBulk: make(chan struct{}, 1), wakeApart: make(chan struct{}, 1),
+		wakeSend: make(chan struct{}, 1), wakeRetry: make(chan struct{}, 1),
 	}
 }
 
@@ -122,11 +150,9 @@ func (p *pipeline) add(account, file string) {
 	p.mu.Lock()
 	p.open.add(account, file)
 	p.arm()
-	reason := p.trim()
+	dropped := p.trim()
 	p.mu.Unlock()
-	if reason != "" {
-		p.lost(reason)
-	}
+	p.left(dropped)
 }
 
 // touch starts a window without a file (limited mode).
@@ -144,9 +170,10 @@ func (p *pipeline) arm() {
 	}
 }
 
-// trim drops the files of the busiest account while too many are queued. The caller holds mu.
-func (p *pipeline) trim() string {
-	reason := ""
+// trim drops the files of the account that takes up the most memory while too much is queued, and returns whose files
+// that were. The caller holds mu.
+func (p *pipeline) trim() []string {
+	var dropped []string
 	for p.open.bytes+p.quick.bytes+p.bulk.bytes+p.found.bytes > p.limit {
 		q, account, most := &p.open, "", 0
 		for _, c := range []*queue{&p.open, &p.bulk, &p.quick, &p.found} {
@@ -157,11 +184,26 @@ func (p *pipeline) trim() string {
 		if most == 0 {
 			break
 		}
-		q.drop(account)
-		p.stats.Dropped += int64(most)
-		reason = "too many changed files"
+		p.stats.Dropped += int64(q.drop(account))
+		dropped = append(dropped, account)
 	}
-	return reason
+	if len(dropped) > 0 {
+		p.moreRoom()
+	}
+	return dropped
+}
+
+// left leaves the files of these accounts to a catch-up scan.
+func (p *pipeline) left(dropped []string) {
+	for _, account := range dropped {
+		p.lost("too many changed files", account)
+	}
+}
+
+// moreRoom wakes those who wait for a shorter queue. The caller holds mu.
+func (p *pipeline) moreRoom() {
+	close(p.room)
+	p.room = make(chan struct{})
 }
 
 // closeWindow moves the files of the window into the queues.
@@ -170,47 +212,55 @@ func (p *pipeline) closeWindow() {
 	defer p.closing.Unlock()
 	p.release()
 	p.mu.Lock()
-	files := p.open
+	changed := p.open
 	p.open, p.armed = queue{}, false
 	p.mu.Unlock()
 
 	filter, dirs := p.filter(), dirCheck{}
-	for _, set := range files.accounts {
-		for f := range set {
+	for _, set := range changed.accounts {
+		for f := range set.paths {
 			if !filter.keep(f, dirs) {
-				if !listable(f) {
-					p.log.Warn("a changed file cannot be scanned because of its name", "path", f)
-				}
-				delete(set, f)
+				delete(set.paths, f)
 			}
 		}
 	}
 	// All at once, so that small changes of several accounts share a round.
 	p.mu.Lock()
-	for account, set := range files.accounts {
+	for account, set := range changed.accounts {
 		q := &p.quick
-		if len(set) > bulkFrom {
+		if len(set.paths) > bulkFrom {
 			q = &p.bulk
 		}
-		for f := range set {
+		for f := range set.paths {
 			q.add(account, f)
 		}
 	}
 	p.mu.Unlock()
-	signal(p.wakeQuick)
-	signal(p.wakeBulk)
+	p.wake()
 }
 
-// addBulk queues files that are walked rather than reported by the kernel; it waits while the queues are half full.
-func (p *pipeline) addBulk(ctx context.Context, items []item) error {
+// wake tells the rounds that there are files.
+func (p *pipeline) wake() {
+	signal(p.wakeQuick)
+	signal(p.wakeBulk)
+	signal(p.wakeApart)
+}
+
+// addBulk queues files of one account that are walked rather than reported by the kernel. It waits while the account has
+// its share of the queue, or anything in it while the queues are half full. The files of others alone are no reason.
+func (p *pipeline) addBulk(ctx context.Context, account string, paths []string) error {
 	for {
 		p.mu.Lock()
-		if p.open.bytes+p.quick.bytes+p.bulk.bytes < p.limit/2 {
-			for _, it := range items {
-				p.bulk.add(it.account, it.path)
+		has, total := p.bulk.size(account), p.open.bytes+p.quick.bytes+p.bulk.bytes
+		if has == 0 || has < p.limit/accountShare && total < p.limit/2 {
+			for _, f := range paths {
+				p.bulk.add(account, f)
 			}
+			dropped := p.trim()
 			p.mu.Unlock()
+			p.left(dropped)
 			signal(p.wakeBulk)
+			signal(p.wakeApart)
 			return nil
 		}
 		room := p.room
@@ -226,117 +276,278 @@ func (p *pipeline) addBulk(ctx context.Context, items []item) error {
 // run works off the queues until the context ends.
 func (p *pipeline) run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Go(func() {
-		p.work(ctx, &p.quick, p.wakeQuick, checkRun{name: "quick", chunk: quickChunk, share: bulkFrom, workers: quickWorkers, timeout: quickTimeout, weight: 100, nice: 5})
-	})
-	wg.Go(func() {
-		p.work(ctx, &p.bulk, p.wakeBulk, checkRun{name: "bulk", chunk: bulkChunk, share: bulkChunk, workers: bulkWorkers, timeout: bulkTimeout, weight: 20, nice: 19})
-	})
-	wg.Go(func() { p.send(ctx) })
+	for _, l := range []lane{
+		{name: "quick", next: p.nextQuick, wake: p.wakeQuick, copies: quickCopies, workers: quickWorkers, timeout: quickTimeout, weight: 100, nice: 5},
+		{name: "bulk", next: p.nextBulk, wake: p.wakeBulk, copies: bulkCopies, workers: bulkWorkers, timeout: bulkTimeout, weight: 20, nice: 19},
+		{name: "apart", next: p.nextApart, wake: p.wakeApart, copies: quickCopies, workers: quickWorkers, timeout: quickTimeout, weight: 50, nice: 10, apart: true},
+	} {
+		wg.Go(func() { p.work(ctx, l) })
+	}
+	wg.Go(func() { p.send(ctx, false, p.wakeSend, "report") })
+	wg.Go(func() { p.send(ctx, true, p.wakeRetry, "retry") })
 	wg.Wait()
 }
 
-// checkRun are the settings of a queue's rounds.
-type checkRun struct {
+// lane is one of the lines of rounds that run side by side.
+type lane struct {
 	name         string
-	chunk, share int // files per round, and per account of a round
+	next         func() []item // the files of the next round; the caller holds mu
+	wake         chan struct{}
+	copies       int64 // bytes per round
 	workers      int
 	timeout      time.Duration
 	weight, nice int
+	apart        bool // rounds of one account
 }
 
-func (p *pipeline) work(ctx context.Context, q *queue, wake chan struct{}, r checkRun) {
+func (p *pipeline) nextQuick() []item { return p.quick.take(quickChunk, bulkFrom, p.isApart) }
+func (p *pipeline) nextBulk() []item  { return p.bulk.take(bulkChunk, bulkChunk, p.isApart) }
+
+func (p *pipeline) isApart(account string) bool { return p.apart[account] != nil }
+
+// nextApart returns the files of one account that took part in a failed round: of the one with the fewest failures of its
+// own, so that those who were only in the wrong round are done first. After a failure the half of its files is tried until
+// the one that makes the engine fail is alone.
+func (p *pipeline) nextApart() []item {
+	now := p.now()
+	account, best := "", (*apart)(nil)
+	for a, s := range p.apart {
+		if len(s.batch) == 0 && now.After(s.until) {
+			delete(p.apart, a)
+			signal(p.wakeQuick)
+			signal(p.wakeBulk)
+			continue
+		}
+		if len(s.batch) == 0 && !p.quick.has(a) && !p.bulk.has(a) {
+			continue
+		}
+		if best == nil || s.fails < best.fails || s.fails == best.fails && s.last.Before(best.last) {
+			account, best = a, s
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	best.last = now
+	if n := len(best.batch); n > 0 {
+		half := (n + 1) / 2
+		items := best.batch[:half:half]
+		best.batch = best.batch[half:]
+		return items
+	}
+	items := p.quick.takeFrom(account, quickChunk)
+	return append(items, p.bulk.takeFrom(account, quickChunk-len(items))...)
+}
+
+func (p *pipeline) work(ctx context.Context, l lane) {
 	for ctx.Err() == nil {
 		p.mu.Lock()
-		items := q.take(r.chunk, r.share)
+		if wait := p.brokenAt.Add(brokenWait).Sub(p.now()); !p.brokenAt.IsZero() && wait > 0 {
+			p.mu.Unlock()
+			pause(ctx, wait)
+			continue
+		}
+		items := l.next()
 		if len(items) > 0 {
-			close(p.room)
-			p.room = make(chan struct{})
+			p.moreRoom()
 		}
 		p.mu.Unlock()
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
 				return
-			case <-wake:
+			case <-l.wake:
 			}
 			continue
 		}
-		p.check(ctx, items, r)
+		p.check(ctx, items, l)
 	}
 }
 
-// check scans the files without leaving a record. A round that fails is split until the file that makes the engine fail
-// is alone; the halves go through the bulk queue.
-func (p *pipeline) check(ctx context.Context, items []item, r checkRun) {
-	for ctx.Err() == nil && len(items) > 0 {
-		work := filepath.Join(p.dir, r.name)
-		out, err := p.scan(ctx, "check-", items, job{
-			kind: "check", args: []string{"--hook-scan", "-co", overrides(r.workers), "-f"}, timeout: min(r.timeout, time.Minute+time.Duration(len(items))*time.Second/2),
-			memory: checkMemory, weight: r.weight, nice: r.nice, private: []string{"tmp", "sess"}, work: work, offline: true, silent: true,
-		})
-		if ctx.Err() != nil {
-			return
-		}
-		hit, ok := verdict(out)
-		broken := false
+// check scans copies of the files without leaving a record. The engine gets no path of a site, since what is there can
+// change at any moment.
+func (p *pipeline) check(ctx context.Context, items []item, l lane) {
+	dir := filepath.Join(p.dir, l.name, "files")
+	defer os.RemoveAll(dir)
+	copied, rest, err := p.copy(items, dir, l.copies)
+	if len(rest) > 0 {
 		p.mu.Lock()
-		p.stats.Rounds++
-		p.stats.LastRound = p.now()
-		if ok {
-			p.stats.Checked += int64(len(items))
-			p.failing, p.broken = 0, false
-		} else {
-			p.stats.LastFailed = p.now()
-			if p.failing++; p.failing >= maxFailing {
-				broken, p.broken = true, true
-				p.failing = 0
-				p.stats.Dropped += int64(len(items))
-			} else if len(items) == 1 {
-				p.stats.Failed++
-			}
+		for _, it := range rest {
+			p.bulk.add(it.account, it.path)
 		}
 		p.mu.Unlock()
+		p.wake()
+	}
+	if len(copied) == 0 && err == nil {
+		return // all gone
+	}
+	var hits []item
+	if err == nil {
+		hits, err = p.scan(ctx, dir, copied, l)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if err == nil {
+		p.checked(copied, l)
+		p.hits(hits)
+		return
+	}
+	p.failed(ctx, copied, l, err)
+}
+
+// copy puts copies of the files into dir, named by their place in the returned list, until limit bytes are reached. The
+// rest is left for another round.
+func (p *pipeline) copy(items []item, dir string, limit int64) (copied, rest []item, err error) {
+	if err := os.RemoveAll(dir); err != nil {
+		return items, nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return items, nil, err
+	}
+	filter, size := p.filter(), int64(0)
+	for i, it := range items {
+		if size > limit {
+			return copied, items[i:], nil
+		}
+		n, err := copyFile(it.path, copyName(dir, len(copied)), filter)
 		switch {
-		case ok && hit:
-			p.hits(items, hitPaths(work))
-			return
-		case ok:
-			return
-		case broken:
-			p.log.Error("the scanner engine keeps failing; changed files are left to a catch-up scan", "err", err)
-			p.lost("the scanner engine failed")
-			pause(ctx, brokenWait)
-			return
-		case len(items) == 1:
-			p.log.Warn("a changed file could not be scanned", "path", items[0].path, "err", err)
-			return
+		case errors.Is(err, errSkip):
+		case errors.Is(err, errHeld):
+			p.add(it.account, it.path)
+		case err != nil:
+			return items, nil, fmt.Errorf("copying changed files: %w", err)
+		default:
+			copied = append(copied, it)
+			size += n
 		}
-		p.log.Warn("a scan of changed files failed; trying again with fewer files", "files", len(items), "err", err)
-		if r.name == "quick" {
-			p.mu.Lock()
-			for _, it := range items {
-				p.bulk.add(it.account, it.path)
-			}
-			p.mu.Unlock()
-			signal(p.wakeBulk)
-			return
+	}
+	return copied, nil, nil
+}
+
+func copyName(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("%06d", i)) }
+
+// scan runs the engine on the copies in dir and returns the files with hits.
+func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) ([]item, error) {
+	paths := make([]string, len(copied))
+	for i := range copied {
+		paths[i] = copyName(dir, i)
+	}
+	work := filepath.Join(p.dir, l.name)
+	out, err := p.launchList(ctx, "check-", paths, job{
+		kind: "check", args: []string{"--hook-scan", "-co", overrides(l.workers), "-f"}, timeout: min(l.timeout, time.Minute+time.Duration(len(copied))*time.Second/2),
+		memory: checkMemory, weight: l.weight, nice: l.nice, private: []string{"tmp", "sess"}, work: work, offline: true, silent: true,
+	})
+	hit, ok := verdict(out)
+	if !ok {
+		if err == nil {
+			err = errNoVerdict
 		}
-		half := len(items) / 2
-		p.check(ctx, items[:half], r)
-		items = items[half:]
+		return nil, err
+	}
+	if !hit {
+		return nil, nil
+	}
+	var hits []item
+	seen := map[int]bool{}
+	for _, f := range hitPaths(work) {
+		if i, err := strconv.Atoi(filepath.Base(f)); err == nil && i >= 0 && i < len(copied) && filepath.Dir(f) == dir && !seen[i] {
+			seen[i] = true
+			hits = append(hits, copied[i])
+		}
+	}
+	if len(hits) == 0 {
+		return copied, nil // the scan on record tells which
+	}
+	return hits, nil
+}
+
+var errNoVerdict = errors.New("the scanner engine gave no result")
+
+// checked counts a round that worked.
+func (p *pipeline) checked(items []item, l lane) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stats.Rounds++
+	p.stats.LastRound = p.now()
+	p.stats.Checked += int64(len(items))
+	p.failing, p.brokenAt = 0, time.Time{}
+	if a := p.apart[items[0].account]; l.apart && a != nil && a.fails == 0 && len(a.batch) == 0 {
+		delete(p.apart, items[0].account) // it was only in the wrong round
+		signal(p.wakeQuick)
+		signal(p.wakeBulk)
 	}
 }
 
-// scan writes the list and runs the job on it.
-func (p *pipeline) scan(ctx context.Context, prefix string, items []item, j job) ([]byte, error) {
-	list := filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(p.now()))+".list")
-	var b strings.Builder
+// failed sorts out a round that did not work. Its accounts go on apart from the others and from each other.
+func (p *pipeline) failed(ctx context.Context, items []item, l lane, err error) {
+	accounts := map[string][]item{}
 	for _, it := range items {
-		b.WriteString(it.path)
-		b.WriteByte('\n')
+		accounts[it.account] = append(accounts[it.account], it)
 	}
-	if err := os.WriteFile(list, []byte(b.String()), 0o600); err != nil {
+	p.mu.Lock()
+	now := p.now()
+	p.stats.Rounds++
+	p.stats.LastRound = now
+	p.failing++
+	test := p.failing%maxFailing == 0
+	for account, list := range accounts {
+		a := p.apart[account]
+		if a == nil {
+			a = &apart{}
+			p.apart[account] = a
+		}
+		a.until = now.Add(apartFor)
+		switch {
+		case len(accounts) > 1:
+			for _, it := range list {
+				p.bulk.add(it.account, it.path)
+			}
+		case len(list) == 1:
+			a.fails++
+			p.stats.Failed++
+			p.leftAt = now
+			p.log.Warn("a changed file could not be scanned", "path", list[0].path, "err", err)
+		default:
+			a.fails++
+			for _, it := range a.batch { // the cause is in the half that failed
+				p.bulk.add(it.account, it.path)
+			}
+			a.batch = list
+		}
+	}
+	p.mu.Unlock()
+	if len(items) > 1 {
+		p.log.Warn("a scan of changed files failed; trying again with fewer files", "files", len(items), "accounts", len(accounts), "err", err)
+	}
+	if test && !p.works(ctx, l) && ctx.Err() == nil {
+		p.mu.Lock()
+		p.brokenAt, p.failing = p.now(), 0
+		for account, a := range p.apart {
+			p.stats.Dropped += int64(len(a.batch))
+			delete(p.apart, account)
+		}
+		p.mu.Unlock()
+		p.log.Error("the scanner engine keeps failing; changed files are left to a catch-up scan", "err", err)
+		p.lost("the scanner engine failed", "")
+	}
+	p.wake()
+}
+
+// works tries the engine with a file of the agent.
+func (p *pipeline) works(ctx context.Context, l lane) bool {
+	dir := filepath.Join(p.dir, l.name, "files")
+	if os.RemoveAll(dir) != nil || os.MkdirAll(dir, 0o700) != nil || os.WriteFile(copyName(dir, 0), []byte("TowerHound tries the scanner engine.\n"), 0o600) != nil {
+		return false
+	}
+	_, err := p.scan(ctx, dir, []item{{}}, l)
+	return err == nil
+}
+
+// launchList writes a list of files and runs the job on it.
+func (p *pipeline) launchList(ctx context.Context, prefix string, paths []string, j job) ([]byte, error) {
+	list := filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(p.now()))+".list")
+	if err := os.WriteFile(list, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	defer os.Remove(list)
@@ -345,36 +556,58 @@ func (p *pipeline) scan(ctx context.Context, prefix string, items []item, j job)
 	return p.launch.run(ctx, j)
 }
 
-// hits queues a report for the accounts that have hits: all their files of the round are scanned again, now on record.
-func (p *pipeline) hits(items []item, paths []string) {
-	hit, accounts := map[string]bool{}, map[string]bool{}
-	for _, f := range paths {
-		hit[f] = true
-	}
-	for _, it := range items {
-		if hit[it.path] {
-			accounts[it.account] = true
-		}
+// hits queues the files with hits: they are scanned again, now on record and under their own path.
+func (p *pipeline) hits(items []item) {
+	if len(items) == 0 {
+		return
 	}
 	p.mu.Lock()
 	for _, it := range items {
-		if len(accounts) == 0 || accounts[it.account] {
+		if listable(it.path) {
 			p.found.add(it.account, it.path)
+			continue
+		}
+		p.log.Warn("malware found in a file whose name the scanner engine cannot record", "path", it.path)
+		if !slices.Contains(p.nameless, it.path) {
+			p.nameless = append(p.nameless, it.path)
+			p.nameless = p.nameless[max(0, len(p.nameless)-maxNameless):]
 		}
 	}
-	p.stats.Hits += int64(max(1, len(paths)))
-	reason := p.trim()
+	p.stats.Hits += int64(len(items))
+	dropped := p.trim()
 	p.mu.Unlock()
-	if reason != "" {
-		p.lost(reason)
-	}
+	p.left(dropped)
 	signal(p.wakeSend)
+	signal(p.wakeRetry)
+}
+
+// maxNameless bounds the files with hits that are remembered because they cannot be recorded.
+const maxNameless = 20
+
+// unrecorded returns the files with hits that the engine cannot record and that are still there.
+func (p *pipeline) unrecorded() []string {
+	p.mu.Lock()
+	list := slices.Clone(p.nameless)
+	p.mu.Unlock()
+	if len(list) == 0 {
+		return nil
+	}
+	filter, dirs := p.filter(), dirCheck{}
+	gone := map[string]bool{}
+	list = slices.DeleteFunc(list, func(f string) bool { gone[f] = !filter.keep(f, dirs); return gone[f] })
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.nameless = slices.DeleteFunc(p.nameless, func(f string) bool { return gone[f] })
+	return list
 }
 
 // allowance limits the reports of an account.
 type allowance struct {
-	left  int
-	since time.Time // when left was last raised
+	left     int
+	since    time.Time // when left was last raised
+	tries    int       // failed reports in a row
+	failedAt time.Time // last failed report
+	busy     bool      // a report of it is running
 }
 
 func (a *allowance) refill(now time.Time) {
@@ -387,51 +620,62 @@ func (a *allowance) refill(now time.Time) {
 	}
 }
 
-// takeFound returns the files to report now, or how long to wait for the next ones (0 = until something is found).
-func (p *pipeline) takeFound() ([]item, time.Duration) {
+// retries reports whether the reports of the account failed lately. They are filed apart from those of the others.
+func (a *allowance) retries(now time.Time) bool {
+	return !a.failedAt.IsZero() && now.Sub(a.failedAt) < apartFor
+}
+
+// takeFound returns the files of the account whose turn it is, or how long to wait for the next ones (0 = until something
+// is found).
+func (p *pipeline) takeFound(retry bool) ([]item, time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	for account, a := range p.reports {
-		if a.refill(now); a.left == reportBurst {
+		if a.refill(now); a.left == reportBurst && !a.busy && !a.retries(now) {
 			delete(p.reports, account)
 		}
 	}
-	if wait := p.retryAt.Sub(now); wait > 0 {
-		return nil, wait
-	}
-	var ready queue
 	var wait time.Duration
-	for account, set := range p.found.accounts {
+	for _, account := range p.found.order {
 		a := p.reports[account]
 		if a == nil {
 			a = &allowance{left: reportBurst, since: now}
 			p.reports[account] = a
 		}
+		if a.busy {
+			continue
+		}
+		if a.retries(now) != retry {
+			if wait == 0 {
+				wait = reportEvery // it may have changed lines by then
+			}
+			continue
+		}
+		at := now
 		if a.left == 0 {
-			if d := a.since.Add(reportEvery).Sub(now); wait == 0 || d < wait {
+			at = a.since.Add(reportEvery)
+		}
+		if again := a.failedAt.Add(reportRetry); a.tries > 0 && again.After(at) {
+			at = again
+		}
+		if d := at.Sub(now); d > 0 {
+			if wait == 0 || d < wait {
 				wait = d
 			}
 			continue
 		}
-		if ready.files > 0 && ready.files+len(set) > reportChunk {
-			continue
-		}
-		a.left--
-		for f := range set {
-			ready.add(account, f)
-		}
+		a.left = max(0, a.left-1)
+		a.busy = true
+		return p.found.takeFrom(account, reportChunk), 0
 	}
-	for account := range ready.accounts {
-		p.found.drop(account)
-	}
-	return ready.take(ready.files, ready.files), wait
+	return nil, wait
 }
 
 // send files the scans with findings, one at a time.
-func (p *pipeline) send(ctx context.Context) {
+func (p *pipeline) send(ctx context.Context, retry bool, wake chan struct{}, name string) {
 	for ctx.Err() == nil {
-		items, wait := p.takeFound()
+		items, wait := p.takeFound(retry)
 		if len(items) == 0 {
 			var timer <-chan time.Time
 			if wait > 0 {
@@ -440,65 +684,77 @@ func (p *pipeline) send(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-p.wakeSend:
+			case <-wake:
 			case <-timer:
 			}
 			continue
 		}
-		p.report(ctx, items)
+		p.report(ctx, items, retry, name)
 	}
 }
 
-func (p *pipeline) report(ctx context.Context, items []item) {
+// report scans files of one account on record.
+func (p *pipeline) report(ctx context.Context, items []item, retry bool, name string) {
+	account := items[0].account
 	filter, dirs := p.filter(), dirCheck{}
-	kept := items[:0:0]
+	var paths []string
 	for _, it := range items {
 		if filter.keep(it.path, dirs) {
-			kept = append(kept, it)
+			paths = append(paths, it.path)
 		}
 	}
-	if len(kept) == 0 {
-		return // deleted or replaced meanwhile
+	var err error
+	if len(paths) > 0 { // otherwise deleted or replaced meanwhile
+		timeout := reportFirst
+		if retry {
+			timeout = reportAgain
+		}
+		_, err = p.launchList(ctx, "found-", paths, job{
+			kind: "report", args: []string{"-co", overrides(quickWorkers), "-f"}, timeout: timeout + time.Duration(len(paths))*time.Second/5,
+			memory: checkMemory, weight: 100, nice: 5, private: []string{"tmp"}, work: filepath.Join(p.dir, name),
+		})
 	}
-	_, err := p.scan(ctx, "found-", kept, job{
-		kind: "report", args: []string{"-co", overrides(quickWorkers), "-f"}, timeout: reportTimeout,
-		memory: checkMemory, weight: 100, nice: 5, private: []string{"tmp"}, work: filepath.Join(p.dir, "report"),
-	})
 	if ctx.Err() != nil {
 		return
 	}
-	if err == nil {
-		p.mu.Lock()
-		p.tries, p.broken = 0, false
-		p.mu.Unlock()
-		p.log.Info("malware found in changed files", "files_scanned", len(kept))
-		p.reported()
-		return
-	}
-	p.log.Warn("could not file the scan of changed files with findings", "err", err)
 	p.mu.Lock()
-	p.stats.LastFailed = p.now()
-	p.tries++
-	giveUp := p.tries >= reportTries
-	if giveUp {
-		p.tries, p.broken = 0, true
+	a := p.reports[account]
+	a.busy = false
+	giveUp := false
+	if err == nil {
+		a.tries = 0
 	} else {
-		for _, it := range kept {
-			p.found.add(it.account, it.path)
+		a.failedAt = p.now()
+		if a.tries++; a.tries >= reportTries {
+			giveUp, a.tries, p.leftAt = true, 0, p.now()
+			p.stats.Dropped += int64(len(paths))
+		} else {
+			for _, f := range paths {
+				p.found.add(account, f)
+			}
 		}
-		p.retryAt = p.now().Add(reportRetry)
 	}
 	p.mu.Unlock()
-	if giveUp {
-		p.lost("a scan with findings failed")
+	signal(p.wakeSend)
+	signal(p.wakeRetry)
+	switch {
+	case err != nil:
+		p.log.Warn("could not file the scan of changed files with findings", "account", account, "err", err)
+		if giveUp {
+			p.lost("a scan with findings failed", account)
+		}
+	case len(paths) > 0:
+		p.log.Info("malware found in changed files", "files_scanned", len(paths))
+		p.reported()
 	}
 }
 
-// isFailing reports whether the engine failed lately and has not worked since.
+// isFailing reports whether changed files could not be checked or reported lately.
 func (p *pipeline) isFailing() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.broken && p.now().Sub(p.stats.LastFailed) < failingFor
+	lately := func(t time.Time) bool { return !t.IsZero() && p.now().Sub(t) < failingFor }
+	return lately(p.brokenAt) || lately(p.leftAt)
 }
 
 func (p *pipeline) snapshot() Stats {
@@ -506,5 +762,8 @@ func (p *pipeline) snapshot() Stats {
 	defer p.mu.Unlock()
 	s := p.stats
 	s.Waiting = p.open.files + p.quick.files + p.bulk.files + p.found.files
+	for _, a := range p.apart {
+		s.Waiting += len(a.batch)
+	}
 	return s
 }
