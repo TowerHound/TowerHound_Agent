@@ -60,14 +60,14 @@ func newCatchUp(file string, l launcher, log *slog.Logger) *catchUp {
 // request asks for a scan of the files changed in the last days.
 func (c *catchUp) request(reason string, days int) {
 	c.mu.Lock()
-	first := !c.st.Needed
+	news := !c.st.Needed || c.st.Reason != reason // otherwise this would be logged with every overflow
 	c.seq++
 	c.st.Needed, c.st.Reason, c.st.Days = true, reason, max(days, c.st.Days)
-	if first {
+	if news {
 		c.save()
 	}
 	c.mu.Unlock()
-	if first {
+	if news {
 		c.log.Info("a catch-up scan is needed", "reason", reason)
 	}
 	signal(c.wake)
