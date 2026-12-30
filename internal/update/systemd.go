@@ -64,8 +64,12 @@ func (Systemd) ScopeArgv(unit string, background bool, argv []string) []string {
 	if run == "" {
 		return argv
 	}
+	return scopeArgv(run, unit, background && systemdVersion(run) >= weightVersion, argv)
+}
+
+func scopeArgv(run, unit string, weights bool, argv []string) []string {
 	args := []string{run, "--scope", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound command"}
-	if background && systemdVersion(run) >= weightVersion {
+	if weights {
 		args = append(args, "-p", "CPUWeight=10", "-p", "IOWeight=10")
 	}
 	return append(append(args, "--"), argv...)
