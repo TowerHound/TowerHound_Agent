@@ -26,10 +26,11 @@ const (
 	CodeTimeout     = "timeout"
 )
 
-// Timeouts per action (protocol §6.4).
+// Timeouts per action (protocol §6.4). Scans only start within theirs and go on in the background; on a busy server even
+// that takes a while at their low priority.
 var Timeouts = map[string]time.Duration{
-	policy.ScanAll:    60 * time.Second,
-	policy.ScanRecent: 60 * time.Second,
+	policy.ScanAll:    5 * time.Minute,
+	policy.ScanRecent: 5 * time.Minute,
 	policy.Kill:       2 * time.Minute,
 	policy.Quarantine: 30 * time.Minute,
 	policy.Clean:      2 * time.Hour,
@@ -79,8 +80,9 @@ type Executor struct {
 	// Runner reads list/report output; Engine if nil.
 	Runner scanner.Runner
 	// Wrap optionally wraps the final argv (e.g. to start it in its own systemd scope so a background scan
-	// survives an agent restart). nil runs the engine directly.
-	Wrap func(id string, argv []string) []string
+	// survives an agent restart). background is set for scans, which must stay behind the sites. nil runs the engine
+	// directly.
+	Wrap func(id string, background bool, argv []string) []string
 	// Root is a fake root directory for file checks in tests; empty in production.
 	Root string
 	// ScanLookup is how long to look for the started scan in the list output (15 s if zero).
@@ -187,8 +189,12 @@ func (x *Executor) run(ctx context.Context, id string, v *Validated) Outcome {
 	defer cancel()
 
 	argv := append([]string{x.Engine.Bin()}, v.Argv[1:]...)
+	background := Background(v.Action)
+	if background {
+		argv = niceArgv(argv)
+	}
 	if x.Wrap != nil {
-		argv = x.Wrap(id, argv)
+		argv = x.Wrap(id, background, argv)
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
@@ -199,7 +205,14 @@ func (x *Executor) run(ctx context.Context, id string, v *Validated) Outcome {
 	tail := &tailBuffer{max: MaxOutput}
 	cmd.Stdout, cmd.Stderr = tail, tail
 
-	err := cmd.Run()
+	start := cmd.Start
+	if background {
+		start = func() error { return startBackground(cmd) }
+	}
+	err := start()
+	if err == nil {
+		err = cmd.Wait()
+	}
 	text, truncated := tail.String()
 	out := Outcome{Output: text, OutputTruncated: truncated}
 	if cmd.ProcessState == nil {

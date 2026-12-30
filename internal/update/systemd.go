@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -56,13 +57,36 @@ func (Systemd) ScheduleGuard(ctx context.Context, unit string, delay time.Durati
 
 // ScopeArgv wraps argv so it runs in its own transient scope unit. The process keeps the agent's sandbox (it is
 // started from the agent), but its cgroup no longer belongs to the agent's unit: a background scan it starts is
-// not killed when the agent restarts (e.g. after a self-update).
-func (Systemd) ScopeArgv(unit string, argv []string) []string {
+// not killed when the agent restarts (e.g. after a self-update). With background set, the scope gets a tenth of the CPU
+// and disk share of a normal service while others want them, and everything that is left otherwise.
+func (Systemd) ScopeArgv(unit string, background bool, argv []string) []string {
 	run := findBin("/usr/bin/systemd-run", "/bin/systemd-run")
 	if run == "" {
 		return argv
 	}
-	return append([]string{run, "--scope", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound command", "--"}, argv...)
+	args := []string{run, "--scope", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound command"}
+	if background && systemdVersion(run) >= weightVersion {
+		args = append(args, "-p", "CPUWeight=10", "-p", "IOWeight=10")
+	}
+	return append(append(args, "--"), argv...)
+}
+
+// weightVersion is the first systemd that knows CPUWeight. An older one refuses to start a unit with it.
+const weightVersion = 232
+
+var systemdVersionLine = regexp.MustCompile(`^systemd (\d+)`)
+
+// systemdVersion returns the version `systemd-run --version` prints, or 0.
+func systemdVersion(run string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, run, "--version").Output()
+	m := systemdVersionLine.FindSubmatch(out)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(string(m[1]))
+	return n
 }
 
 // Restart restarts the agent service (clearing a start-limit failure first).
