@@ -28,7 +28,7 @@ const (
 	quickWorkers = 1 // workers of the engine per run
 	bulkWorkers  = 2
 	checkMemory  = "512M"
-	quickTimeout = 2 * time.Minute
+	quickTimeout = 3 * time.Minute
 	bulkTimeout  = 10 * time.Minute
 
 	// A report gets this long, plus a fifth of a second per file. The others wait during the first try and not during the
