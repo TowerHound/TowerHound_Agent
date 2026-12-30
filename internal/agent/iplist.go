@@ -26,7 +26,7 @@ import (
 //
 // The panel switches the list on per server with a signed ip_list command. This loop downloads the signed list, keeps it in
 // a firewall table of its own and takes it out again: when it is switched off in the panel or on the server, when the API
-// cannot be reached any more, when the list is too old, and when the agent stops.
+// has none for this server (any more), when it cannot be reached, when the list is too old, and when the agent stops.
 
 const (
 	ipListTick      = 5 * time.Second
@@ -194,7 +194,8 @@ func (a *Agent) ipListOff() string {
 	// Never shorter than two heartbeats, or a healthy server would drop the list in between.
 	limit := max(ipListAPITimeout, time.Duration(2*a.getIntervals().Heartbeat+30)*time.Second)
 	switch {
-	case s.list == nil:
+	case s.list == nil || a.ipListOffer.Load() == 0:
+		// Without an offer the server is not to use a list (any more), for example because the plan ended.
 		return ipListOffNone
 	case s.list.Expired(a.Client.Now()):
 		return ipListOffExpired

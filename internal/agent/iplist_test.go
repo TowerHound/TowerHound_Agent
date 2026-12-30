@@ -94,6 +94,7 @@ func (b *listBench) restart() {
 	b.a.Firewall.Startup(context.Background())
 	b.a.ipsMayBlock.Store(true)
 	b.contact(0)
+	b.a.ipListOffer.Store(0)
 	b.a.loadIPList()
 }
 
@@ -182,9 +183,11 @@ func TestKnownBadAddressesFollowThePanel(t *testing.T) {
 	if local = ReadIPList(b.a.Paths); !local.Enabled || local.Version != 6 || local.Ranges != 1 || local.Sources[0].Notice != "CC BY 4.0" {
 		t.Fatalf("%+v", local)
 	}
-	// After a restart the stored list is used at once, without the API.
+	// After a restart the stored list is used with the first heartbeat, without another download.
 	b.answer, b.nft.list = nil, ""
 	b.restart()
+	b.round(ipListOffNone, false)
+	b.offer(6)
 	b.round("", true)
 
 	b.command(false)
@@ -210,6 +213,11 @@ func TestKnownBadAddressesAreLiftedWhenNobodyCouldSwitchThemOff(t *testing.T) {
 	b.contact(ipListAPITimeout + time.Second)
 	b.round(blockOffAPI, false)
 	b.contact(0)
+	b.round("", true)
+
+	b.a.offerIPList(&api.HeartbeatResponse{}) // the API has no list for this server any more
+	b.round(ipListOffNone, false)
+	b.offer(5)
 	b.round("", true)
 
 	b.a.ipsMayBlock.Store(false) // policy.toml

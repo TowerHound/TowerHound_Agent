@@ -562,8 +562,8 @@ WordPress sites with the TowerHound plugin can use.
   of this server, those the users of the panel opened it from in the last 30 days, and the allow list of the server in the
   panel. An address or CIDR block that a port access rule allows on a port keeps its access to that port.
 - **Never for good.** The kernel applies the list for 15 minutes after the agent last confirmed it: if the agent hangs or is
-  killed, everybody is let in again. The same happens when the API did not answer for 15 minutes, when the agent stops,
-  and when the list is older than 30 days.
+  killed, everybody is let in again. The same happens when the API did not answer for 15 minutes or says that it has no
+  list for this server (the plan ended), when the agent stops, and when the list is older than 30 days.
 - **Locked out?** Opening the panel from the listed address lets it in, within 15 minutes; so does an entry in the allow list,
   at once. On the server's console `towerhound-agent firewall off` removes every table.
 - **Size.** 5,000 single addresses take about 2 MB of kernel memory and 100,000, the most the agent loads, 37 MB. While it loads
