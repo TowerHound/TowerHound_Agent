@@ -8,8 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 )
 
 // DefaultDir is where the agent expects the scanner engine (agent.toml scanner_dir).
@@ -54,36 +58,54 @@ func (m Engine) IgnoreListFile() string { return filepath.Join(m.dir(), "ignore_
 
 // IgnoreOwnDir adds the engine directory to the engine's ignore list unless it is already there. The engine ships
 // cleanup rules and signature data that contain the patterns it looks for; a scan that covers the engine directory
-// (user mode installs it under the scanned home directory) would report those files as malware. Nothing is done
-// while the engine is not installed. Reports whether the list was changed.
+// (user mode installs it under the scanned home directory) would report those files as malware. The lines of the list
+// are patterns that match anywhere in a path, so entries for the engine's own files are tied to the start of the path:
+// they must not cover a directory of a site that looks like them. Other entries stay as they are. Nothing is done while
+// the engine is not installed. Reports whether the list was changed.
 func (m Engine) IgnoreOwnDir() (bool, error) {
 	if !m.Available() {
 		return false, nil
 	}
 	dir := filepath.Clean(m.dir())
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false, err
+	}
+	own := func(p string) bool {
+		if p == dir {
+			return true
+		}
+		p, err := filepath.EvalSymlinks(p) // also the link to its entry point
+		return err == nil && (p == real || strings.HasPrefix(p, real+"/"))
+	}
+	pattern := func(p string) string { return "^" + regexp.QuoteMeta(p) + "(/|$)" }
+
 	list := m.IgnoreListFile()
 	b, err := os.ReadFile(list)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if line = strings.TrimSpace(line); line != "" && filepath.Clean(line) == dir {
-			return false, nil
+	mode := os.FileMode(0o640)
+	if st, err := os.Stat(list); err == nil {
+		mode = st.Mode().Perm()
+	}
+	var lines []string
+	if text := strings.TrimSuffix(string(b), "\n"); text != "" {
+		lines = strings.Split(text, "\n")
+	}
+	changed := false
+	for i, line := range lines {
+		if p := strings.TrimSpace(line); filepath.IsAbs(p) && own(filepath.Clean(p)) {
+			lines[i], changed = pattern(filepath.Clean(p)), true
 		}
 	}
-	entry := dir + "\n"
-	if len(b) > 0 && b[len(b)-1] != '\n' {
-		entry = "\n" + entry
+	if !slices.Contains(lines, pattern(dir)) {
+		lines, changed = append(lines, pattern(dir)), true
 	}
-	f, err := os.OpenFile(list, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640)
-	if err != nil {
-		return false, err
+	if !changed {
+		return false, nil
 	}
-	if _, err := f.WriteString(entry); err != nil {
-		f.Close()
-		return false, err
-	}
-	return true, f.Close()
+	return true, fsutil.WriteFileAtomic(list, []byte(strings.Join(lines, "\n")+"\n"), mode)
 }
 
 // Available reports whether the binary exists and is executable.

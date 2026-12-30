@@ -252,6 +252,8 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: the running decisions, those waiting for delivery, earlier offences (30 days), the circuit breaker; removed when the scoring is off. Not a list to load: nobody is blocked after a restart |
 | `/var/lib/towerhound/ip-list-policy.json` (0600) | [Known bad addresses](#known-bad-addresses): the setting as received from the panel with the addresses it never applies to, bound to the agent ID |
 | `/var/lib/towerhound/ip-list.json` (0600) | The signed list of known bad addresses; when it is switched off only the number of its version stays |
+| `/var/lib/towerhound/realtime.json` (0600) | [Real-time protection](#real-time-protection): the setting as received from the panel, bound to the agent ID, and the last state |
+| `/var/lib/towerhound/realtime/` (0700) | File lists, copies of changed files and working directories of the running rounds, state of the catch-up scans |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
 | `/var/lib/towerhound/update.json` (+ `update.lock`) | Self-update state: pending update, last attempt, rolled back versions |
 | `/var/lib/towerhound/revoked-keys` | Release key IDs revoked by a signed manifest (`revoke_key_ids`) |
@@ -576,6 +578,54 @@ WordPress sites with the TowerHound plugin can use.
 It needs what the [port access rules](#port-access-rules-firewall) need, the permission `firewall_apply` in `policy.toml` and
 `[firewall] enabled`.
 
+## Real-time protection
+
+Files that are written or moved into the sites are scanned within about a minute. The panel switches it on per server; the
+heartbeat response repeats the setting, so it also ends with the plan. It needs root and systemd.
+
+How it works (`internal/realtime`):
+
+1. **Watching.** The kernel reports changed files (fanotify, whole file systems, so the number of directories does not
+   matter). Nothing runs while the disk is quiet.
+   - *Full mode* (Linux 5.9 or later): written and moved files by directory and name. A directory that is moved into a
+     site is read as a whole.
+   - *Limited mode* (older kernels, e.g. version 8 of the enterprise distributions): written files only. They are kept open
+     until the window ends, so a file that is uploaded elsewhere and then moved into place is found where it ends up. An
+     existing directory that is moved into a site is not seen; the weekly full scan finds it.
+   - Watched are the scan roots without mail, logs, statistics and the private directories of the accounts. In cache,
+     session and temporary directories of a site only files that a web server or a shell may run are scanned.
+2. **Checking.** Changes are collected for 15 seconds and checked in a round that leaves no record. An account with more
+   than 100 changed files goes through a queue of its own, so that a restore does not hold up an upload elsewhere. The
+   agent applies the limits of the daily scan itself: no files of root, none above 2 MB, and the engine's lists of ignored
+   paths and name endings. An ignored path of the server itself (e.g. `/usr/local/tool`) covers only that place, not a
+   directory of a site with the same path in its own. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
+   after the round). After a failed round its accounts go on one by one, apart from all others for an hour; a file the
+   engine cannot check makes the state `error` for half an hour.
+3. **Reporting.** Only files with hits are scanned again on record, one scan per account. That scan reaches the panel like
+   every other one and can be used to quarantine; nothing is ever quarantined by itself. An account gets ten such scans at
+   once, then one every 15 minutes. The agent reads the record of each scan: a file that is missing in it, because it
+   changed meanwhile, is checked again up to three times. The heartbeat names the files with malware that no record has:
+   those still in place, all of an account where this happens three times within a day, and files whose name the engine
+   cannot record (a line break or invalid UTF-8).
+4. **Making up.** After a start of the agent, an overflow of the kernel's queue, too many open or queued files, or a
+   failing engine, the files that changed in the last day are queued and checked in the same way (at most once an hour).
+   This is done account by account and, when only one account missed something, for this one only. If an account cannot be
+   read as a whole, the others go on, the state is `error` and the account is tried again.
+
+Each run of the scanner engine is a transient systemd service (`towerhound-realtime-*`): at most 512 MB, no network for
+the checks, the sites read-only, its own temporary directory. When the protection is switched on for the first time, two
+engine settings are written once: the daily scan covers two days instead of one (a longer period stays) and hits of checks
+send no daily mail. They stay when it is switched off.
+
+If the engine's own file monitor runs, the engine skips its daily scan. The agent reports that and scans the files of the
+last two days itself, once a day.
+
+Known limits: a file that is kept open for writing is seen when it is closed; a hard link to an existing file raises no
+event; network file systems cannot be watched and are reported.
+
+`towerhound-agent status` shows the state: `on`, `limited`, `unsupported` or `error` with a reason (`kernel`,
+`not_permitted`, `file_system`, `systemd_missing`, `user_mode`, `no_sites`, `scanner_missing`, `scan_failing`, `failed`).
+
 ## Port access rules (firewall)
 
 The panel can allow or block an IP address, a CIDR block or a country per port (TCP, UDP or both). Rule sets arrive
@@ -648,6 +698,10 @@ enabled = true          # false: no port access rules are loaded and no address 
 [ips]
 enabled = true          # false: no attack scoring, whatever the panel says (agents before the scoring refuse this section)
 
+[realtime]
+enabled = true          # false: no files are watched, whatever the panel says (agents before real-time protection refuse
+                        # this section)
+
 [apps]
 enabled = true          # false: no project files are read (agents before the inventory refuse this section)
 settings = true         # false: .env and other settings are not read, the web server is not asked for private files
@@ -671,6 +725,7 @@ exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme
   visitor address from the summary, `exclude_sites` skips sites, `trusted_proxies` names your own proxies.
 - `[ssh]` `enabled = false` stops reading failed SSH logins; nothing read before that is sent any more, except batches
   that were already waiting for delivery.
+- `[realtime]` `enabled = false`, or an `allow` list without `scan_recent`, keeps real-time protection off.
 - File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor`, no health metrics and
   no project inventory, with the error reported in the heartbeat.
 
@@ -721,6 +776,7 @@ already had it enabled keeps it).
 | `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the tables of the automatically blocked and of the known bad addresses |
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
+| `internal/realtime` | Real-time protection: kernel events, moved directories, queues, rounds of the scanner engine, catch-up scans |
 | `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |

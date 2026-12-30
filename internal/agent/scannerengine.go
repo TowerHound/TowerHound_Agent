@@ -57,6 +57,7 @@ type ScannerMeta struct {
 	Version               string `json:"version,omitempty"`
 	BundleSHA256          string `json:"bundle_sha256,omitempty"`
 	EnsuredAt             int64  `json:"ensured_at,omitempty"`
+	RealtimeSettings      bool   `json:"realtime_settings,omitempty"` // engine.RealtimeSettings were written
 }
 
 func readScannerMeta(paths config.Paths) ScannerMeta {
@@ -114,6 +115,9 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	m := scanner.Engine{Dir: cfg.ScannerDir, BinPath: cfg.ScannerBin}
 	if !m.Available() {
 		return res, errors.New("scanner engine is installed but its entry point is not executable")
+	}
+	if _, err := m.IgnoreOwnDir(); err != nil {
+		log.Warn("could not exclude the scanner engine directory from scans", "file", m.IgnoreListFile(), "err", err)
 	}
 	if _, err := scanner.ReadList(ctx, m); err != nil {
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)

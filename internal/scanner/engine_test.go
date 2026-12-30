@@ -3,6 +3,7 @@ package scanner
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 )
@@ -50,21 +51,30 @@ func TestIgnoreOwnDirAddsTheEngineDirectoryOnce(t *testing.T) {
 	}
 
 	os.WriteFile(filepath.Join(dir, DefaultBinName), []byte("#!/bin/sh\n"), 0o755)
-	os.WriteFile(e.IgnoreListFile(), []byte("/usr/local/other\n/opt/site/cache"), 0o640)
+	link := filepath.Join(t.TempDir(), "entry")
+	os.Symlink(filepath.Join(dir, DefaultBinName), link)
+	os.WriteFile(e.IgnoreListFile(), []byte("/usr/local/other\n"+link+"\n/opt/site/cache"), 0o640)
 	if added, err := e.IgnoreOwnDir(); !added || err != nil {
 		t.Fatalf("first call: added=%v err=%v", added, err)
 	}
 	if added, err := e.IgnoreOwnDir(); added || err != nil {
 		t.Fatalf("second call: added=%v err=%v", added, err)
 	}
+	own := func(p string) string { return "^" + regexp.QuoteMeta(p) + "(/|$)\n" }
 	b, _ := os.ReadFile(e.IgnoreListFile())
-	if want := "/usr/local/other\n/opt/site/cache\n" + dir + "\n"; string(b) != want {
+	if want := "/usr/local/other\n" + own(link) + "/opt/site/cache\n" + own(dir); string(b) != want {
 		t.Fatalf("ignore list = %q, want %q", b, want)
 	}
+	if st, _ := os.Stat(e.IgnoreListFile()); st.Mode().Perm() != 0o640 {
+		t.Fatalf("mode %v", st.Mode())
+	}
 
-	// An entry written with a trailing slash counts as present.
+	// An entry from before is replaced, also with a trailing slash.
 	os.WriteFile(e.IgnoreListFile(), []byte(dir+"/\n"), 0o640)
-	if added, err := e.IgnoreOwnDir(); added || err != nil {
-		t.Fatalf("existing entry with a slash: added=%v err=%v", added, err)
+	if added, err := e.IgnoreOwnDir(); !added || err != nil {
+		t.Fatalf("existing entry: added=%v err=%v", added, err)
+	}
+	if b, _ := os.ReadFile(e.IgnoreListFile()); string(b) != own(dir) {
+		t.Fatalf("ignore list = %q", b)
 	}
 }

@@ -75,6 +75,19 @@ var DefaultSettings = []string{
 	"autoupdate_version=0",
 }
 
+// ScanDays is the setting for how many days the engine's daily scan looks back.
+const ScanDays = "scan_days"
+
+// RealtimeScanDays is its value with real-time protection.
+const RealtimeScanDays = 2
+
+// RealtimeSettings are written once when real-time protection is switched on: the daily scan covers two days, and hits of
+// silent checks raise no daily mail of their own (they are scanned again on record and reported like every scan).
+var RealtimeSettings = []string{
+	"scan_days=2",
+	"cron_digest_hook=0",
+}
+
 // ErrNoBundle means the binary was built without the engine tag and no bundle file was given.
 var ErrNoBundle = errors.New("this build does not include the scanner engine bundle; use --bundle FILE or a release build")
 
