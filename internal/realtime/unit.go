@@ -98,6 +98,9 @@ func (l *systemdLauncher) argv(unit string, j job) []string {
 		args = append(args, "-p", "KillSignal=SIGKILL")
 	}
 	for _, r := range j.readOnly {
+		if strings.ContainsAny(r, " \t\"'\\") {
+			continue // the value is a list with its own quoting; this is a second safeguard only
+		}
 		args = append(args, "-p", "ReadOnlyPaths=-"+r)
 	}
 	for _, name := range j.private {
@@ -153,10 +156,16 @@ func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
 		<-done
 		return nil, ctx.Err()
 	}
-	if err != nil {
+	if err != nil && !foundHits(err) {
 		return out.Bytes(), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(errOut.Bytes())))
 	}
 	return out.Bytes(), nil
+}
+
+// foundHits reports whether the engine finished its scan and found something: it exits with 2 then.
+func foundHits(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 2
 }
 
 // tail keeps the last bytes written to it.

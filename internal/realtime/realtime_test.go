@@ -699,3 +699,34 @@ func TestVerdict(t *testing.T) {
 		}
 	}
 }
+
+// The engine exits with 2 after a scan with hits. That is no failure: the scan would be filed again and again.
+func TestExitCodeOfAScanWithHits(t *testing.T) {
+	dir := t.TempDir()
+	run := func(code string) error {
+		// Stands in for systemd-run, which passes on the exit code of the service.
+		script := filepath.Join(dir, "systemd-run-"+code)
+		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit "+code+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		l := &systemdLauncher{engine: scanner.Engine{Dir: dir}, run_: script, ctl: "/bin/true"}
+		_, err := l.run(t.Context(), job{kind: "report", timeout: time.Minute, readOnly: []string{"/srv/with space"}})
+		return err
+	}
+	for _, code := range []string{"0", "2"} {
+		if err := run(code); err != nil {
+			t.Errorf("exit %s: %v", code, err)
+		}
+	}
+	if run("1") == nil {
+		t.Error("exit 1 is a failure")
+	}
+}
+
+func TestUnitSkipsPathsThatNeedQuoting(t *testing.T) {
+	l := &systemdLauncher{engine: scanner.Engine{Dir: "/opt/engine"}, run_: "systemd-run"}
+	argv := strings.Join(l.argv("u", job{readOnly: []string{"/home", "/srv/with space"}}), "|")
+	if !strings.Contains(argv, "|ReadOnlyPaths=-/home|") || strings.Contains(argv, "space") {
+		t.Error(argv)
+	}
+}
