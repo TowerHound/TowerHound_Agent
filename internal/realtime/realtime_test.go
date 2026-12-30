@@ -467,15 +467,19 @@ func TestAccountsThatFailAreCheckedApart(t *testing.T) {
 		t.Fatalf("evil %v, good %v, lost %v", evil, good, b.lost)
 	}
 	// From now on they share no round.
+	_, _, before, _ := b.f.snapshot()
 	b.write("evil", "poison.php")
 	b.write("good", "two.php")
 	b.closeWindow()
-	waitFor(t, "last round", func() bool { return b.snapshot().Failed == 31 })
-	for _, round := range b.f.checks[len(b.f.checks)-2:] {
+	waitFor(t, "last round", func() bool { st := b.snapshot(); return st.Failed == 31 && st.Waiting == 0 })
+	waitFor(t, "both rounds", func() bool { _, _, n, _ := b.f.snapshot(); return n >= before+2 })
+	b.f.mu.Lock()
+	for _, round := range b.f.checks[before:] {
 		if len(round) != 1 {
-			t.Fatalf("%q", round)
+			t.Errorf("%q", round)
 		}
 	}
+	b.f.mu.Unlock()
 	// After an hour without a failure it is one of the others again.
 	b.pipeline.mu.Lock()
 	b.pipeline.now = func() time.Time { return time.Now().Add(apartFor + time.Minute) }
