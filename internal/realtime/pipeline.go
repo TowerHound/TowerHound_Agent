@@ -33,7 +33,7 @@ const (
 
 	// A report gets this long, plus a fifth of a second per file. The others wait during the first try and not during the
 	// next ones, which have more time.
-	reportFirst = 45 * time.Second
+	reportFirst = 75 * time.Second
 	reportAgain = 3 * time.Minute
 
 	// The engine reads copies of the files. These bound the space they take up at a time.
@@ -546,7 +546,7 @@ func (p *pipeline) works(ctx context.Context, l lane) bool {
 
 // launchList writes a list of files and runs the job on it.
 func (p *pipeline) launchList(ctx context.Context, prefix string, paths []string, j job) ([]byte, error) {
-	list := filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(p.now()))+".list")
+	list := filepath.Join(p.dir, prefix+strings.ToLower(ulid.New(time.Now()))+".list")
 	if err := os.WriteFile(list, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		return nil, err
 	}
@@ -656,7 +656,7 @@ func (p *pipeline) takeFound(retry bool) ([]item, time.Duration) {
 		if a.left == 0 {
 			at = a.since.Add(reportEvery)
 		}
-		if again := a.failedAt.Add(reportRetry); a.tries > 0 && again.After(at) {
+		if again := a.failedAt.Add(reportRetry); a.tries > 1 && again.After(at) {
 			at = again
 		}
 		if d := at.Sub(now); d > 0 {

@@ -497,10 +497,10 @@ func TestReportsThatFailDoNotHoldUpOthers(t *testing.T) {
 		b.pipeline.mu.Lock()
 		defer b.pipeline.mu.Unlock()
 		a := b.reports["evil"]
-		return a != nil && a.tries == 1
+		return a != nil && a.tries == 2 && !a.busy
 	})
 	later := time.Now()
-	for try := 2; try <= reportTries; try++ {
+	for try := 3; try <= reportTries; try++ {
 		b.pipeline.mu.Lock()
 		later = later.Add(reportRetry + time.Second)
 		at := later

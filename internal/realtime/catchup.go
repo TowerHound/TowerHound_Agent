@@ -123,7 +123,7 @@ func (c *catchUp) run(ctx context.Context) {
 		c.all, c.accounts = false, nil
 		c.mu.Unlock()
 		days := max(st.Days, 1)
-		c.log.Info("catch-up scan started", "days", days, "all_accounts", all, "accounts", len(accounts))
+		c.log.Info("catch-up scan started", "days", days, "all_accounts", all)
 		failed := c.sweep(ctx, days, all, accounts)
 		if ctx.Err() != nil {
 			return // still needed: it starts over with the agent
