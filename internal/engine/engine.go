@@ -8,6 +8,8 @@
 //
 //	setup ensure|remove --prefix DIR ...    (non-root: install into DIR for the current user only)
 //
+// A user install (--prefix) marks DIR as its own, see InstalledByBundle.
+//
 // setup writes progress to stderr and a single JSON object as the last line of stdout. Exit code 3 from ensure means
 // the installed engine is older than the bundled minimum and --no-upgrade was given.
 package engine
@@ -29,6 +31,8 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -204,7 +208,35 @@ func ShippedIgnores(bundle []byte) ([]string, error) {
 	}
 }
 
-// Remove uninstalls the engine; a non-empty quarantine is copied to quarantineBackup first.
+// Marks of a user install in the engine directory: setupMark is written by every install, foundMark if there already
+// was an engine that the setup had not installed.
+const (
+	setupMark = ".towerhound-setup"
+	foundMark = ".towerhound-found"
+)
+
+// InstalledByBundle reports whether the engine of a user install in dir comes from the bundle. It also holds for an
+// install that failed halfway, which Ensure returned an error for: the engine is there, or its parts are in a directory
+// next to dir (<dir>.new.<pid>, <dir>.old.<pid>).
+func InstalledByBundle(dir string) bool {
+	exists := func(elem ...string) bool {
+		_, err := os.Lstat(filepath.Join(elem...))
+		return err == nil
+	}
+	parts, _ := filepath.Glob(dir + ".*.*")
+	parts = slices.DeleteFunc(parts, func(p string) bool { return !partSuffix.MatchString(strings.TrimPrefix(p, dir)) })
+	if exists(dir, foundMark) || slices.ContainsFunc(parts, func(p string) bool { return exists(p, foundMark) }) {
+		return false
+	}
+	if exists(dir) {
+		return exists(dir, setupMark)
+	}
+	return len(parts) > 0
+}
+
+var partSuffix = regexp.MustCompile(`^\.(old|new)\.[0-9]{1,7}(\.[0-9]+)?$`)
+
+// Remove uninstalls the engine; a non-empty quarantine is moved or copied to quarantineBackup first.
 func Remove(ctx context.Context, o Options, quarantineBackup string) (*RemoveResult, error) {
 	var res RemoveResult
 	args := []string{"remove", "--quarantine-backup", quarantineBackup}

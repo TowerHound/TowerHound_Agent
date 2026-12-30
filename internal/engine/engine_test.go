@@ -221,3 +221,34 @@ func TestShippedIgnores(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInstalledByBundle(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		files []string // under the directory that holds the engine directory "scanner"
+		want  bool
+	}{
+		{"nothing there", nil, false},
+		{"installed", []string{"scanner/.towerhound-setup"}, true},
+		{"not from the bundle", []string{"scanner/bin"}, false},
+		{"was there before the bundle", []string{"scanner/.towerhound-setup", "scanner/.towerhound-found"}, false},
+		{"first install stopped", []string{"scanner.new.123/bin"}, true},
+		{"removal stopped", []string{"scanner.old.123.0/.towerhound-setup"}, true},
+		{"upgrade stopped, was there before", []string{"scanner.old.123/.towerhound-found", "scanner.new.123/bin"}, false},
+		{"other directories", []string{"scanner.old.backup/bin", "scanner.old.20261230/bin", "scanner2/.towerhound-setup"}, false},
+	} {
+		dir := t.TempDir()
+		for _, f := range c.files {
+			f = filepath.Join(dir, f)
+			if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(f, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := InstalledByBundle(filepath.Join(dir, "scanner")); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

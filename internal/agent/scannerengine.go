@@ -68,6 +68,30 @@ func readScannerMeta(paths config.Paths) ScannerMeta {
 	return m
 }
 
+// scannerInstalledByAgent reports whether the agent installed the scanner engine: scanner.json says so or, in user mode,
+// the engine directory does. scanner.json misses it when the first setup installed the engine but failed afterwards. What
+// the directory says is recorded, so that an uninstall that stops halfway can be repeated.
+func scannerInstalledByAgent(paths config.Paths, o engine.Options, log *slog.Logger) bool {
+	meta := readScannerMeta(paths)
+	if meta.InstalledByTowerHound {
+		return true
+	}
+	o = engineOptions(paths, o)
+	if o.Prefix == "" || !engine.InstalledByBundle(o.Prefix) {
+		return false
+	}
+	meta.InstalledByTowerHound = true
+	if err := writeScannerMeta(paths, meta); err != nil {
+		log.Warn("cannot update the scanner engine record", "file", paths.ScannerMetaFile(), "err", err)
+	}
+	return true
+}
+
+func writeScannerMeta(paths config.Paths, m ScannerMeta) error {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	return fsutil.WriteFileAtomic(paths.ScannerMetaFile(), append(b, '\n'), 0o600)
+}
+
 // EnsureScanner installs, upgrades and configures the scanner engine from the bundle (engine.Ensure), records the
 // result in scanner.json, points agent.toml scanner_dir/scanner_bin at the engine and checks that the agent can read
 // the engine's report list.
@@ -89,8 +113,7 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		meta.BundleSHA256 = engine.Pinned().SHA256
 	}
 	meta.EnsuredAt = time.Now().Unix()
-	b, _ := json.MarshalIndent(meta, "", "  ")
-	if err := fsutil.WriteFileAtomic(paths.ScannerMetaFile(), append(b, '\n'), 0o600); err != nil {
+	if err := writeScannerMeta(paths, meta); err != nil {
 		return res, err
 	}
 

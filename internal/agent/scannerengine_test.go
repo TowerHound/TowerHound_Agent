@@ -161,6 +161,32 @@ func TestUninstallKeepsPreexistingEngine(t *testing.T) {
 	}
 }
 
+// A first setup that installed the engine but failed afterwards leaves no record; the engine directory of a user install
+// still says whose engine it is.
+func TestUserInstallOwnershipWithoutRecord(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, found := range []bool{false, true} {
+		dir := t.TempDir()
+		paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+		if err := paths.EnsureDirs(); err != nil {
+			t.Fatal(err)
+		}
+		o := engine.Options{Prefix: filepath.Join(dir, "scanner")}
+		os.MkdirAll(o.Prefix, 0o700)
+		os.WriteFile(filepath.Join(o.Prefix, ".towerhound-setup"), nil, 0o600)
+		if found {
+			os.WriteFile(filepath.Join(o.Prefix, ".towerhound-found"), nil, 0o600)
+		}
+		if got := scannerInstalledByAgent(paths, o, log); got == found {
+			t.Fatalf("engine was there before: %v, installed by the agent: %v", found, got)
+		}
+		// Recorded, so that a repeated uninstall still knows after the directory is gone.
+		if got := readScannerMeta(paths).InstalledByTowerHound; got == found {
+			t.Fatalf("engine was there before: %v, recorded: %v", found, got)
+		}
+	}
+}
+
 func TestDropInRejectsUnsafeEngineDir(t *testing.T) {
 	fakeSystemd(t, t.TempDir())
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

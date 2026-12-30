@@ -79,6 +79,11 @@ leave that directory) and only relies on this contract:
 | `setup ensure [--no-upgrade] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place, then write the settings into the engine configuration |
 | `setup remove --quarantine-backup DIR` | Uninstall the engine; a non-empty quarantine is copied to `DIR` first |
 
+With `--prefix DIR` (user mode) both work on an engine in `DIR` without root. `setup` marks that directory with
+`.towerhound-setup`, and with `.towerhound-found` if there already was an engine that it had not installed; `uninstall`
+reads the marks, so it also removes the engine of an install that failed halfway. `setup remove` ends the scans that
+still run there and moves the quarantine to the backup directory.
+
 `setup` prints progress on stderr and one JSON object as the last stdout line (`action`, `version`,
 `previous_version`, `installed_by_bundle`, `engine_dir`, `engine_bin`, `settings_changed`, or `error`). Exit code 3
 means "upgrade required but `--no-upgrade` was given".
@@ -222,7 +227,7 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found; whether the [known bad addresses](#known-bad-addresses) are blocked, the date and the sources of the list. |
 | `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and all blocked addresses (`inet towerhound_auto`, `inet towerhound_list`) and keeps them removed, whatever the panel says, until `on`. |
 | `firewall guard --revision N --stage auto\|user` | Internal: run by the transient rollback timer; restores the last confirmed rule set if revision N is still unconfirmed. |
-| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
+| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (in user mode also after a setup that failed halfway; a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
 
 Global flags: `--config-dir` (`/etc/towerhound`), `--state-dir` (`/var/lib/towerhound`), `--log-level`; environment
