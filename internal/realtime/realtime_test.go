@@ -206,7 +206,7 @@ func TestFileFilter(t *testing.T) {
 	os.Symlink("real", filepath.Join(dir, "linked"))
 	os.WriteFile(filepath.Join(dir, "ignore_file_ext"), []byte("# endings\n.bak\n"), 0o644)
 	// The path of something on this server covers nothing but that; other patterns match anywhere.
-	os.WriteFile(filepath.Join(dir, "ignore_paths"), []byte("\n/skipped/.*\\.php$\n[\n/usr/local/tool\n/usr/bin\n"+dir+"/own\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "ignore_paths"), []byte("\n/skipped/.*\\.php$\n[\n/usr/local/tool\n/usr/bin\n^/usr/local/gone(/|$)\n"+dir+"/own\n"), 0o644)
 	f := readFileFilter(dir)
 	for p, want := range map[string]bool{
 		write("a.php", 100, 0o644):                true,
@@ -220,6 +220,7 @@ func TestFileFilter(t *testing.T) {
 		write("own/a.php", 100, 0o644):            false,
 		write("usr/local/tool/a.php", 100, 0o644): true,
 		write("usr/bin/a.php", 100, 0o644):        true,
+		write("usr/local/gone/a.php", 100, 0o644): true, // the engine is somewhere else (user mode)
 		write("x.BAK", 100, 0o644):                false,
 		filepath.Join(dir, "link.php"):            false,
 		filepath.Join(dir, "linked", "a.php"):     false,
@@ -496,6 +497,76 @@ func TestMissedFilesThatWereCleanedUp(t *testing.T) {
 	}
 	if len(b.missed) != maxMissed {
 		t.Fatal(len(b.missed))
+	}
+}
+
+// One account with very many files must not push out those of another one, neither from the report nor from memory.
+func TestMissedFilesAreSharedOutAmongAccounts(t *testing.T) {
+	b := newPipeBench(t)
+	now := time.Now()
+	b.now = func() time.Time { now = now.Add(time.Second); return now }
+	hit := func(account, name string) string {
+		p := filepath.Join(b.site, account, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(p), 0o644)
+		b.hits([]item{{account, p}})
+		return p
+	}
+	quietFile := hit("quiet", "bad\n.php")
+	for i := range maxNameless + 1 {
+		hit("loud", fmt.Sprintf("bad\n%d.php", i))
+	}
+	got := b.unrecorded()
+	if len(got) != maxNameless || !slices.Contains(got, quietFile) {
+		t.Fatalf("%d files, that of the other account in it: %v", len(got), slices.Contains(got, quietFile))
+	}
+	for i := range maxMissed + 1 {
+		hit("loud", fmt.Sprintf("more\n%d.php", i))
+	}
+	newest := filepath.Join(b.site, "loud", fmt.Sprintf("more\n%d.php", maxMissed))
+	if len(b.missed) != maxMissed || b.missed[quietFile] == nil || b.missed[newest] == nil {
+		t.Fatalf("%d files remembered, quiet %v, newest %v", len(b.missed), b.missed[quietFile] != nil, b.missed[newest] != nil)
+	}
+	if got := b.unrecorded(); len(got) != maxNameless || !slices.Contains(got, quietFile) || !slices.Contains(got, newest) {
+		t.Fatalf("%q", got)
+	}
+}
+
+// With some control panels a customer has one account per domain; many domains are still one share.
+func TestMissedFilesAreSharedOutAmongOwners(t *testing.T) {
+	b := newPipeBench(t)
+	now := time.Now()
+	add := func(owner, account, file string) {
+		now = now.Add(time.Second)
+		b.missed[file] = &missed{account: account, owner: owner, seen: now}
+		if len(b.missed) > maxMissed {
+			b.forgetOne(b.missed[file])
+		}
+	}
+	add("1001", "/v/one", "/v/one/a")
+	add("1002", "/v/two", "/v/two/a")
+	add("1002", "/v/two", "/v/two/b")
+	for i := range 2 * maxMissed {
+		account := fmt.Sprint("/v/many", i%(maxMissed/2))
+		add("1003", account, fmt.Sprint(account, "/", i))
+	}
+	for _, f := range []string{"/v/one/a", "/v/two/a", "/v/two/b"} {
+		if b.missed[f] == nil {
+			t.Errorf("%s was forgotten", f)
+		}
+	}
+	if len(b.missed) != maxMissed {
+		t.Error(len(b.missed))
+	}
+}
+
+func TestInTurn(t *testing.T) {
+	got := inTurn([]string{"a1", "a2", "a3", "b1", "c1", "b2"}, func(f string) string { return f[:1] })
+	if want := []string{"a1", "b1", "c1", "a2", "b2", "a3"}; !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
+	}
+	if got := inTurn(nil, nil); len(got) != 0 {
+		t.Fatalf("%q", got)
 	}
 }
 

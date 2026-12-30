@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -159,6 +160,48 @@ func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (
 		return nil, errors.New("scanner engine setup: incomplete result")
 	}
 	return &res, nil
+}
+
+// ignoreList is the file name of the engine's list of paths that no scan covers.
+const ignoreList = "ignore_paths"
+
+// ShippedIgnores returns the absolute paths in the ignore list the bundle comes with (bundle: the embedded one if nil).
+// They are the engine's own places in a system install.
+func ShippedIgnores(bundle []byte) ([]string, error) {
+	if bundle == nil {
+		bundle = embedded
+	}
+	if len(bundle) == 0 {
+		return nil, ErrNoBundle
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(bundle))
+	if err != nil {
+		return nil, fmt.Errorf("scanner engine bundle: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("scanner engine bundle: no %s in it", ignoreList)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("scanner engine bundle: %w", err)
+		}
+		if h.Typeflag != tar.TypeReg || path.Base(h.Name) != ignoreList {
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(tr, 64<<10))
+		if err != nil {
+			return nil, fmt.Errorf("scanner engine bundle: %w", err)
+		}
+		var paths []string
+		for _, line := range strings.Split(string(b), "\n") {
+			if line = strings.TrimSpace(line); path.IsAbs(line) {
+				paths = append(paths, path.Clean(line))
+			}
+		}
+		return paths, nil
+	}
 }
 
 // Remove uninstalls the engine; a non-empty quarantine is copied to quarantineBackup first.
