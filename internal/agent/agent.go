@@ -146,6 +146,8 @@ type Agent struct {
 	engineMu    sync.Mutex // held while setup of the scanner engine runs
 	refreshDone bool       // refreshScanner; this and the next one: command loop only
 	refreshAt   time.Time
+	skipMu      sync.Mutex // held while the engine's list of ignored paths is written
+	skipFailed  bool
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -380,6 +382,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	}
 	a.setAppsPolicy(pol.Apps)
 	a.setRealtimePolicy(pol)
+	_ = a.skipServerFiles(pol) // logged
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
 	sha := hostinfo.TargetsSHA256(targets)
 	var lastSHA string

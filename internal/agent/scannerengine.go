@@ -15,6 +15,8 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
+	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
 )
@@ -59,6 +61,7 @@ type ScannerMeta struct {
 	BundleSHA256          string `json:"bundle_sha256,omitempty"`
 	EnsuredAt             int64  `json:"ensured_at,omitempty"`
 	RealtimeSettings      bool   `json:"realtime_settings,omitempty"` // engine.RealtimeSettings were written
+	OwnerSettings         bool   `json:"owner_settings,omitempty"`    // engine.OwnerSettings were written
 }
 
 func readScannerMeta(paths config.Paths) ScannerMeta {
@@ -114,6 +117,7 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		meta.BundleSHA256 = engine.Pinned().SHA256
 	}
 	meta.EnsuredAt = time.Now().Unix()
+	meta.OwnerSettings = true
 	if err := writeScannerMeta(paths, meta); err != nil {
 		return res, err
 	}
@@ -143,6 +147,9 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	if _, err := ignoreEngineDir(m, o.Bundle); err != nil {
 		log.Warn("could not exclude the scanner engine directory from scans", "file", m.IgnoreListFile(), "err", err)
 	}
+	if _, err := skipServerFiles(m, policy.Load(paths.PolicyFile())); err != nil {
+		log.Warn("could not exclude logs and system files next to the sites from scans", "file", m.IgnoreListFile(), "err", err)
+	}
 	if _, err := lowerDailyScan(m); err != nil {
 		log.Warn("could not lower the priority of the daily scan", "err", err)
 	}
@@ -161,8 +168,8 @@ const (
 // refreshScanner brings the scanner engine up to the bundle in this binary. A self-update replaces only the agent, and
 // `scanner ensure` runs with the installer, so without this a server that updates itself would keep the engine files of
 // the bundle it was installed with. It runs once per bundle, after the first heartbeat (an update that fails is rolled
-// back before that), and between commands, so that no scan from the panel starts meanwhile. It installs no missing engine
-// and changes no settings.
+// back before that), and between commands, so that no scan from the panel starts meanwhile. It installs no missing engine.
+// Of the settings it writes only engine.OwnerSettings, once, for an engine set up by an agent that did not know them.
 func (a *Agent) refreshScanner(ctx context.Context) {
 	if a.refreshDone || time.Now().Before(a.refreshAt) {
 		return
@@ -184,7 +191,7 @@ func (a *Agent) refreshScanner(ctx context.Context) {
 		want = engine.Pinned().SHA256
 	}
 	meta := readScannerMeta(a.Paths)
-	if meta.EnsuredAt == 0 || meta.BundleSHA256 == want {
+	if meta.EnsuredAt == 0 || meta.BundleSHA256 == want && meta.OwnerSettings {
 		a.refreshDone = true // not set up by the agent, or up to date
 		return
 	}
@@ -195,7 +202,17 @@ func (a *Agent) refreshScanner(ctx context.Context) {
 	}
 	o = engineOptions(a.Paths, o)
 	o.Refresh, o.Timeout = true, refreshWithin
-	res, err := engine.Ensure(ctx, o, true, nil)
+	var settings []string
+	if !meta.OwnerSettings {
+		// Not before the files of the server are left out: the logs next to the sites quote attacks.
+		if err := a.skipServerFiles(policy.Load(a.Paths.PolicyFile())); err != nil {
+			a.refreshAt = time.Now().Add(refreshFailedRetry)
+			a.Log.Warn("files of root are not scanned yet", "retry_in", refreshFailedRetry)
+			return
+		}
+		settings = engine.OwnerSettings
+	}
+	res, err := engine.Ensure(ctx, o, true, settings)
 	switch {
 	case ctx.Err() != nil:
 		return
@@ -216,11 +233,14 @@ func (a *Agent) refreshScanner(ctx context.Context) {
 		return
 	}
 	a.refreshDone = true
-	meta.Version, meta.BundleSHA256, meta.EnsuredAt = res.Version, want, time.Now().Unix()
+	meta.Version, meta.BundleSHA256, meta.EnsuredAt, meta.OwnerSettings = res.Version, want, time.Now().Unix(), true
 	if err := writeScannerMeta(a.Paths, meta); err != nil {
 		a.Log.Warn("cannot update the scanner engine record", "file", a.Paths.ScannerMetaFile(), "err", err)
 	}
 	a.Log.Info("scanner engine checked against this agent's bundle", "action", res.Action)
+	if settings != nil {
+		a.Log.Info("scans cover files of root in the sites from now on")
+	}
 	if w := ScanFixWarning(res); w != "" {
 		a.Log.Warn(w)
 	}
@@ -244,6 +264,32 @@ func ignoreEngineDir(m scanner.Engine, bundle []byte) (bool, error) {
 	}
 	changed, ownErr := m.IgnoreOwnDir(shipped)
 	return changed, errors.Join(ownErr, err)
+}
+
+// skipServerFiles keeps logs and copies of system programs next to the sites out of scans, see
+// scanner.Engine.SkipServerFiles.
+func skipServerFiles(m scanner.Engine, pol policy.Policy) (bool, error) {
+	s := scanner.ServerFiles{Homes: hostinfo.NoHomes(), Extra: pol.ExtraScanRoots}
+	if config.UserMode() {
+		s.Home = config.HomeDir()
+	}
+	return m.SkipServerFiles(s)
+}
+
+// skipServerFiles brings the list up to date. It runs with every heartbeat: accounts come and go, and what an account
+// puts in the place of a system directory must not stay hidden.
+func (a *Agent) skipServerFiles(pol policy.Policy) error {
+	a.skipMu.Lock()
+	defer a.skipMu.Unlock()
+	changed, err := skipServerFiles(a.Engine, pol)
+	switch {
+	case err != nil && !a.skipFailed:
+		a.Log.Warn("could not exclude logs and system files next to the sites from scans", "file", a.Engine.IgnoreListFile(), "err", err)
+	case changed:
+		a.Log.Info("logs and system files next to the sites excluded from scans", "file", a.Engine.IgnoreListFile())
+	}
+	a.skipFailed = err != nil
+	return err
 }
 
 // lowerDailyScan keeps the engine's own daily scan behind the sites. In user mode the daily job comes from the

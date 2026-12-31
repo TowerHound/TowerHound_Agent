@@ -7,10 +7,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,6 +173,9 @@ var skipHome = map[string]bool{"virtfs": true, "cpeasyapache": true, "cprestore"
 
 // NoHome reports whether the directory name under /home belongs to the control panel, not to an account.
 func NoHome(name string) bool { return skipHome[name] }
+
+// NoHomes returns these names.
+func NoHomes() []string { return slices.Sorted(maps.Keys(skipHome)) }
 
 // ScanTargets finds the allowed scan roots (protocol §6.4) and the policy extra_scan_roots, sorted by path. In user
 // mode the built-in roots are replaced by the user's home directory.

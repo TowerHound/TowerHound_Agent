@@ -51,8 +51,9 @@ type layout struct {
 var homesDir = regexp.MustCompile(`^home[0-9]*$`)
 
 // readLayout finds the directories that hold sites: the built-in scan roots and extra_scan_roots of policy.toml.
-func readLayout(extra []string) layout {
+func readLayout(own, extra []string) layout {
 	l := layout{users: readUsers()}
+	l.leaveOut(own)
 	add := l.add
 	if entries, err := os.ReadDir("/"); err == nil {
 		for _, e := range entries {
@@ -84,21 +85,26 @@ func (l *layout) add(dir string, kind baseKind) {
 }
 
 // userLayout is the layout without root: the home directory of the user and extra_scan_roots, without the directories of
-// the agent itself. The copies it makes for the engine would otherwise be changed files again.
+// the agent itself.
 func userLayout(home string, own, extra []string) layout {
 	l := layout{users: readUsers()}
-	for _, dir := range own {
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
-			dir = real
-		}
-		l.own = append(l.own, filepath.Clean(dir))
-	}
+	l.leaveOut(own)
 	l.add(home, baseAccount)
 	for _, r := range extra {
 		l.add(r, baseExtra)
 	}
 	l.sort()
 	return l
+}
+
+// leaveOut sets the directories of the agent.
+func (l *layout) leaveOut(own []string) {
+	for _, dir := range own {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real
+		}
+		l.own = append(l.own, filepath.Clean(dir))
+	}
 }
 
 // sort puts the most specific base first.
