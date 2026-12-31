@@ -133,8 +133,22 @@ func (p Probe) PanelType() string {
 		return "plesk"
 	case p.exists("/usr/local/directadmin/directadmin"):
 		return "directadmin"
+	case p.cagedCPanel():
+		return "cpanel"
 	}
 	return "none"
+}
+
+// cagedCPanel recognizes cPanel from inside a CageFS account, where /usr/local/cpanel/version is hidden: the cPanel
+// directory and the uapi command are both there. Either one alone is not enough. uapi is not followed if it is a
+// symbolic link, because its target may be hidden as well.
+func (p Probe) cagedCPanel() bool {
+	dir, err := os.Stat(p.path("/usr/local/cpanel"))
+	if err != nil || !dir.IsDir() {
+		return false
+	}
+	uapi, err := os.Lstat(p.path("/usr/bin/uapi"))
+	return err == nil && !uapi.IsDir()
 }
 
 // Disk returns usage for the given paths (missing ones are skipped).
