@@ -139,8 +139,8 @@ func ignoreEngineDir(m scanner.Engine, bundle []byte) (bool, error) {
 	return changed, errors.Join(ownErr, err)
 }
 
-// lowerDailyScan keeps the engine's own daily scan behind the sites. In user mode the daily job is a crontab entry of the
-// engine setup, which reads no settings.
+// lowerDailyScan keeps the engine's own daily scan behind the sites. In user mode the daily job comes from the
+// engine setup, which starts the scan with low priority itself.
 func lowerDailyScan(m scanner.Engine) (bool, error) {
 	if config.UserMode() {
 		return false, nil

@@ -506,7 +506,7 @@ never run twice.
   The other commands keep the normal priority.
 - The engine's own daily scan gets the same: at start and on `scanner ensure` the agent writes a marked block to the
   file the engine keeps for settings of its daily job. Other lines in that file stay as they are. The block stays if the
-  agent is removed and the engine is kept. Not in user mode.
+  agent is removed and the engine is kept. In user mode the daily job itself starts its scan with low priority.
 - The result carries the last 64 KiB of combined output and an action-specific `result`: the started scan's ID for
   scans (looked up in the list output for up to 15 s), and the per-file outcome (`quarantined`, `cleaned`,
   `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;
