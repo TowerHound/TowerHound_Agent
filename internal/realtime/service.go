@@ -365,6 +365,7 @@ func (s *Service) Refresh(extraRoots []string) {
 	if err := s.refresh(); err != nil {
 		s.log.Warn("the directories with sites cannot be watched at the moment", "err", err)
 	}
+	s.pipe.retryDenied()
 	// Without the daily scan of the engine nothing would cover the files these rounds missed.
 	if s.dailySkipped() {
 		if c := s.catch.state(); !c.Needed && s.catch.now().Sub(time.Unix(c.Started, 0)) >= dailyEvery {

@@ -409,6 +409,52 @@ func TestDeletedAndReplacedFilesAreSkipped(t *testing.T) {
 	waitFor(t, "no copies left", func() bool { l, _ := filepath.Glob(filepath.Join(b.dir, "*", "files")); return len(l) == 0 })
 }
 
+func TestFilesThatCannotBeReadAreTriedAgain(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	b := newPipeBench(t)
+	waiting := func() int { b.pipeline.mu.Lock(); defer b.pipeline.mu.Unlock(); return len(b.denied) }
+	file, below, gone := b.write("a", "bad.php"), b.write("b", "closed/bad.php"), b.write("a", "gone.php")
+	os.Chmod(file, 0)
+	os.Chmod(gone, 0)
+	os.Chmod(filepath.Dir(below), 0)
+	defer os.Chmod(filepath.Dir(below), 0o755)
+	b.start(t)
+	waitFor(t, "three files put aside", func() bool { return waiting() == 3 })
+	b.retryDenied()
+	if waiting() != 3 {
+		t.Fatal("they still cannot be read")
+	}
+	os.Remove(gone)
+	os.Chmod(file, 0o644)
+	os.Chmod(filepath.Dir(below), 0o755)
+	b.retryDenied()
+	waitFor(t, "both files", func() bool {
+		_, found, _, _ := b.f.snapshot()
+		return slices.Contains(found, file) && slices.Contains(found, below)
+	})
+	if checked, _, _, _ := b.f.snapshot(); waiting() != 0 || slices.Contains(checked, gone) {
+		t.Fatalf("%d are waiting, checked %q", waiting(), checked)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.lost) != 0 {
+		t.Fatalf("lost %q", b.lost)
+	}
+}
+
+func TestTooManyFilesThatCannotBeRead(t *testing.T) {
+	b := newPipeBench(t)
+	for i := range maxDenied + 1 {
+		b.deny(item{account: "a", path: fmt.Sprint("/", i)})
+	}
+	b.deny(item{account: "a", path: "/0"}) // is known
+	if len(b.denied) != maxDenied || !slices.Equal(b.lost, []string{"a"}) {
+		t.Fatalf("%d are waiting, lost %q", len(b.denied), b.lost)
+	}
+}
+
 func TestFilesWithNamesTheEngineCannotRecord(t *testing.T) {
 	b := newPipeBench(t)
 	b.start(t)

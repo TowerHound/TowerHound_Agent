@@ -72,13 +72,21 @@ func reopen(at int, p string, kind uint32, st *syscall.Stat_t) (*os.File, *sysca
 // errSkip means that a file is not to be scanned (any more).
 var errSkip = errors.New("skipped")
 
+// errDenied means that the agent may not read a file or a directory above it. That can change without an event.
+var errDenied = errors.New("no permission to read the file")
+
+func denied(err error) bool { return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) }
+
 // copyFile copies the changed file p to dst, which does not exist yet, and returns its size. The error is errSkip when p is
-// gone or was replaced, errHeld when it cannot be read right now, and any other one is a problem of the agent's own disk.
+// gone or was replaced, errHeld or errDenied when it cannot be read right now, and any other one is a problem of the
+// agent's own disk.
 func copyFile(p, dst string, filter fileFilter) (int64, error) {
 	src, st, err := openReal(p, syscall.S_IFREG)
 	switch {
 	case errors.Is(err, syscall.EWOULDBLOCK):
 		return 0, errHeld
+	case denied(err):
+		return 0, errDenied
 	case errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE), errors.Is(err, syscall.ENOMEM):
 		return 0, err
 	case err != nil || !filter.keepFile(p, st):

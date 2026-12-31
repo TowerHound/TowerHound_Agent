@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 )
@@ -382,4 +385,182 @@ func TestClassifyWithoutRoot(t *testing.T) {
 	if support, reason := UserSupport(t.TempDir()); support != ModeFull || reason != "" {
 		t.Error(support, reason)
 	}
+}
+
+// exchange lets two names trade places in one step.
+func exchange(t *testing.T, a, b string) {
+	t.Helper()
+	number := map[string]uintptr{"amd64": 316, "arm64": 276}[runtime.GOARCH] // renameat2
+	if number == 0 {
+		t.Skip("the number of the system call is not known here")
+	}
+	pa, _ := syscall.BytePtrFromString(a)
+	pb, _ := syscall.BytePtrFromString(b)
+	const here, both = -100, 2 // AT_FDCWD, RENAME_EXCHANGE
+	at := here
+	_, _, errno := syscall.Syscall6(number, uintptr(at), uintptr(unsafe.Pointer(pa)), uintptr(at), uintptr(unsafe.Pointer(pb)), both, 0)
+	switch errno {
+	case 0:
+	case syscall.EINVAL, syscall.ENOSYS:
+		t.Skip("not supported here")
+	default:
+		t.Fatal(errno)
+	}
+}
+
+// onDisk returns the directories below home that are to be watched.
+func (b *treeBench) onDisk() []string {
+	out := []string{""}
+	filepath.WalkDir(filepath.Join(b.home, "public_html"), func(p string, e os.DirEntry, err error) error {
+		if err == nil && e.IsDir() {
+			out = append(out, strings.TrimPrefix(p, b.home+"/"))
+		}
+		return nil
+	})
+	slices.Sort(out)
+	return out
+}
+
+func TestTreeWatcherDirectoriesTradePlaces(t *testing.T) {
+	b := newTreeBench(t, 0, "public_html/a/in-a", "public_html/b/in-b/deep", "tmp/new/in-new")
+	b.start(t)
+	at := func(name string) string { return filepath.Join(b.home, name) }
+	follows := func(what string) {
+		t.Helper()
+		waitFor(t, what, func() bool { return slices.Equal(b.watched(t), b.onDisk()) })
+		time.Sleep(3 * readPause)
+		if got, want := b.watched(t), b.onDisk(); !slices.Equal(got, want) {
+			t.Fatalf("%s: %q is watched, not %q", what, got, want)
+		}
+	}
+	exchange(t, at("public_html/a"), at("public_html/b"))
+	follows("in one directory")
+	for _, name := range []string{"public_html/a/1.php", "public_html/a/in-b/deep/2.php", "public_html/b/3.php", "public_html/b/in-a/4.php"} {
+		waitFor(t, name, b.seen.has(b.put(name)))
+	}
+	exchange(t, at("public_html/a/in-b"), at("public_html/b"))
+	follows("on different levels")
+	exchange(t, at("public_html/a"), at("tmp/new"))
+	follows("with one that is not watched")
+	waitFor(t, "file below it", b.seen.has(b.put("public_html/a/in-new/5.php")))
+	os.WriteFile(at("public_html/file"), nil, 0o644)
+	exchange(t, at("public_html/a"), at("public_html/file"))
+	follows("with a file")
+	waitFor(t, "file below that", b.seen.has(b.put("public_html/file/in-new/6.php")))
+}
+
+// Whatever is moved where, in the end exactly the directories on the disk are watched, under their names.
+func TestTreeWatcherFollowsAnyMove(t *testing.T) {
+	seed := uint64(time.Now().UnixNano())
+	r := rand.New(rand.NewPCG(seed, 0))
+	b := newTreeBench(t, 0, "public_html/a/b/c", "public_html/d/e", "public_html/f", "tmp/g/h")
+	b.start(t)
+	exchange(t, filepath.Join(b.home, "public_html/a"), filepath.Join(b.home, "public_html/d")) // skips where it cannot
+	for round := range 40 {
+		for range 1 + r.IntN(12) {
+			dirs := append(b.onDisk()[2:], "tmp/g", "tmp/g/h")
+			if len(dirs) < 4 {
+				b.mkdir(fmt.Sprintf("public_html/more%d/x/y", r.Int()))
+				continue
+			}
+			from, to := dirs[r.IntN(len(dirs))], dirs[r.IntN(len(dirs))]
+			_, inside := under(from, to)
+			_, around := under(to, from)
+			if inside || around || from == to {
+				continue
+			}
+			a, z := filepath.Join(b.home, from), filepath.Join(b.home, to)
+			switch _, err := os.Stat(a); {
+			case err != nil:
+				b.mkdir(from)
+			case r.IntN(3) == 0:
+				os.Rename(a, filepath.Join(z, fmt.Sprintf("n%d", r.IntN(4))))
+			default:
+				if _, err := os.Stat(z); err == nil {
+					exchange(t, a, z)
+				}
+			}
+		}
+		// Give up after a while, but say what is wrong.
+		for end := time.Now().Add(5 * time.Second); !slices.Equal(b.watched(t), b.onDisk()); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("seed %d, round %d: %q is watched, not %q", seed, round, b.watched(t), b.onDisk())
+			}
+		}
+	}
+}
+
+// A directory that is moved while another one is read can end up in the wrong place of the tree.
+func TestTreeWatcherGivesUpWhatIsNotThere(t *testing.T) {
+	b := newTreeBench(t, 0, "public_html/a/b", "tmp/away")
+	if _, err := b.refresh(b.lay, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.treeWatcher.mu.Lock()
+	wd, err := b.watch(filepath.Join(b.home, "tmp/away"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := b.roots[0].below["public_html"].below["a"]
+	b.nodes[wd] = &dirNode{wd: wd, name: "away", parent: a}
+	a.below["away"] = b.nodes[wd]
+	b.treeWatcher.mu.Unlock()
+	if got := b.watched(t); slices.Equal(got, b.onDisk()) {
+		t.Fatalf("%q", got)
+	}
+	if err := b.adopt(a.parent, "a", true, &gaps{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := b.watched(t), b.onDisk(); !slices.Equal(got, want) {
+		t.Fatalf("%q is watched, not %q", got, want)
+	}
+	b.treeWatcher.mu.Lock()
+	defer b.treeWatcher.mu.Unlock()
+	b.dropLoose()
+	b.dropLoose()
+	if b.nodes[wd] != nil {
+		t.Fatal("the watch is still there")
+	}
+}
+
+func TestTreeWatcherSeesNewLinks(t *testing.T) {
+	b := newTreeBench(t, 0, "public_html", "tmp")
+	b.start(t)
+	p := filepath.Join(b.home, "public_html", "linked.php")
+	if err := os.Link(b.put("tmp/upload"), p); err != nil {
+		t.Skip(err)
+	}
+	waitFor(t, "a link to an existing file", b.seen.has(p))
+}
+
+func TestTreeWatcherDirectoryCanBeReadAgain(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	b := newTreeBench(t, 0, "public_html/closed/below")
+	file, closed := b.put("public_html/closed/below/a.php"), filepath.Join(b.home, "public_html/closed")
+	os.Chmod(closed, 0)
+	defer os.Chmod(closed, 0o755)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	b.start(t)
+	again := func(after time.Duration) int {
+		b.treeWatcher.mu.Lock()
+		now = now.Add(after)
+		b.treeWatcher.mu.Unlock()
+		not, err := b.refresh(b.lay, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(not)
+	}
+	if n := again(retryReadable); n != 1 {
+		t.Fatalf("%d directories are not watched", n)
+	}
+	os.Chmod(closed, 0o755)
+	if n := again(retryReadable); n != 0 {
+		t.Fatalf("%d directories are not watched", n)
+	}
+	waitFor(t, "a file from before", b.seen.has(file))
+	waitFor(t, "a new file", b.seen.has(b.put("public_html/closed/below/b.php")))
 }
