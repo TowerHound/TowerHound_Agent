@@ -2,4 +2,4 @@
 # scripts/fetch-engine.sh downloads this file and checks the hash; Ensure checks it again at run time.
 name=scanner-engine-2.0.1-4.tar.gz
 version=2.0.1
-sha256=c649aefcfc0219d7eec060461cb31d624849d3b5bdbd8339d80aa08f5e4d6385
+sha256=51bb7e0babbc326026d1947399c7c178a24660e9a52e9782a93ad0256becd094
