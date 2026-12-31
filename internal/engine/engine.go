@@ -122,7 +122,7 @@ const (
 // Values of EnsureResult.ScanFix: whether the engine has the bundle's correction for scans that miss infected files.
 const (
 	ScanFixApplied = "applied" // it was added to the engine that was there
-	ScanFixUnknown = "unknown" // missing or cannot be told; the engine's files were changed on this server
+	ScanFixUnknown = "unknown" // missing or cannot be told; the engine's files were changed or locked on this server
 )
 
 // SettingChange is one configuration value that ensure changed.

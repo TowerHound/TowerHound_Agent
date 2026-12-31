@@ -186,6 +186,12 @@ func TestExecuteFailures(t *testing.T) {
 		t.Fatalf("exit 1: %+v", o)
 	}
 
+	eng, _ = fakeEngine(t, `echo "no space left on the disk" >&2; exit 3`)
+	o = (&Executor{Engine: eng}).Execute(context.Background(), "01JF9A2C4E6G8J0K2M4P6R8T0V", kill)
+	if o.Failure == nil || o.Failure.Code != CodeExitNonzero || o.ExitCode == nil || *o.ExitCode != 3 || !strings.Contains(o.Failure.Message, "did not check all files") {
+		t.Fatalf("exit 3: %+v", o)
+	}
+
 	// Timeout: SIGTERM is ignored, SIGKILL follows after the grace period; children of the engine go too.
 	eng, dir := fakeEngine(t, `trap '' TERM; (sleep 30; touch "$D/survived") & sleep 30`)
 	start := time.Now()
