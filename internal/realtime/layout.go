@@ -42,6 +42,7 @@ type base struct {
 // layout knows where the sites of this server are and which files in them are of interest.
 type layout struct {
 	bases []base
+	users users
 	uid   func(p string) (uid uint32, ok bool) // tests: the owner of a file or directory
 }
 
@@ -49,7 +50,7 @@ var homesDir = regexp.MustCompile(`^home[0-9]*$`)
 
 // readLayout finds the directories that hold sites: the built-in scan roots and extra_scan_roots of policy.toml.
 func readLayout(extra []string) layout {
-	var l layout
+	l := layout{users: readUsers()}
 	add := func(dir string, kind baseKind) {
 		// The kernel reports real paths, and so do the findings of commanded scans.
 		real, err := filepath.EvalSymlinks(dir)
@@ -107,21 +108,25 @@ type place struct {
 
 // Many customers can have their sites below one directory: /var/www/clients/client1/web1, or a root from policy.toml. Such
 // a directory is an account for each of them, named "/var/www/clients//5001" after the user the customer's own directory
-// belongs to. Files of another user in there (a web server that runs as one user for all) are "/var/www/clients//5001/33",
-// so that they are not held up together with those in the directories of others.
-const userMark = "//" // in no real path
+// belongs to, or "/var/www/clients//./client1/web1" after that directory when there is no such user. Files of another
+// user in there (a web server that runs as one user for all) are "/var/www/clients//5001//33", so that they are not held
+// up together with those in the directories of others. A customer must not be able to have any number of these names.
+const (
+	userMark    = "//" // in no real path
+	unknownUser = "?"  // all of them together
+)
 
-// splitAccount returns the directory of an account, and the user when it is only the part of one customer.
-func splitAccount(account string) (dir, user string) {
-	dir, user, _ = strings.Cut(account, userMark)
-	user, _, _ = strings.Cut(user, "/")
-	return dir, user
+// splitAccount returns the directory of an account, and the customer when it is only the part of one.
+func splitAccount(account string) (dir, name string) {
+	dir, name, _ = strings.Cut(account, userMark)
+	name, _, _ = strings.Cut(name, userMark)
+	return dir, name
 }
 
 // customer returns the account without the distinction between the users who write to its directories.
 func customer(account string) string {
-	if dir, user := splitAccount(account); user != "" {
-		return dir + userMark + user
+	if dir, name := splitAccount(account); name != "" {
+		return dir + userMark + name
 	}
 	return account
 }
@@ -153,16 +158,22 @@ func (l layout) accountOfDir(pl place, p string) string {
 	if !ok || rel == "" || !l.shared(pl) {
 		return pl.account
 	}
-	whole, _ := l.owner(pl.account)
-	at := pl.account
+	uid, _ := l.owner(pl.account)
+	whole, _ := l.users.real(uid)
+	top := "."
 	for name := range strings.SplitSeq(rel, "/") {
-		at += "/" + name
-		uid, ok := l.owner(at)
+		top += "/" + name
+		uid, ok := l.owner(path.Join(pl.account, top))
 		if !ok {
 			break
 		}
-		if uid != 0 && uid != whole {
-			return pl.account + userMark + strconv.Itoa(int(uid))
+		user, known := l.users.real(uid)
+		switch {
+		case uid == 0 || user == whole:
+		case known:
+			return pl.account + userMark + strconv.Itoa(int(user))
+		default:
+			return pl.account + userMark + top
 		}
 	}
 	return pl.account
@@ -178,14 +189,14 @@ func (l layout) accountOf(pl place, p string) string {
 	if !ok {
 		return account // gone; its events are the only trace
 	}
-	user := strconv.Itoa(int(uid))
-	switch _, of := splitAccount(account); of {
-	case "":
-		return account + userMark + user
-	case user:
+	writer := unknownUser
+	if user, known := l.users.real(uid); known {
+		writer = strconv.Itoa(int(user))
+	}
+	if _, name := splitAccount(account); name == writer || writer == unknownUser && strings.HasPrefix(name, "./") {
 		return account
 	}
-	return account + "/" + user
+	return account + userMark + writer
 }
 
 // under returns the path of p below dir; ok is false when p is not in dir.

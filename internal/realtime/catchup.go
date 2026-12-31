@@ -163,26 +163,28 @@ func (s *Service) sweep(ctx context.Context, days int, all bool, accounts []stri
 			mu.Unlock()
 		}
 	}
+	walk := func(pt part) {
+		defer func() { <-slots }()
+		check(pt.account, s.walks.walk(ctx, pt, since))
+	}
 	for _, account := range accounts {
 		if !take(ctx, slots) {
 			break
 		}
 		wg.Go(func() {
-			defer func() { <-slots }()
 			dir, _ := splitAccount(account)
 			parts, err := s.walks.parts(ctx, dir, account, since)
 			check(dir, err)
 			if len(parts) == 1 {
-				check(parts[0].account, s.walks.walk(ctx, parts[0], since))
+				walk(parts[0])
 				return
 			}
+			<-slots
 			for _, pt := range parts { // one for each customer in a shared directory
-				wg.Go(func() {
-					if take(ctx, slots) {
-						defer func() { <-slots }()
-						check(pt.account, s.walks.walk(ctx, pt, since))
-					}
-				})
+				if !take(ctx, slots) {
+					break
+				}
+				wg.Go(func() { walk(pt) })
 			}
 		})
 	}

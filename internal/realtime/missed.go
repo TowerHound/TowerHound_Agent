@@ -28,7 +28,7 @@ const (
 // missed is a file with a hit that no scan on record has.
 type missed struct {
 	account string
-	owner   string    // user of the account, see ownerOf
+	owner   string    // user of the account, see users.ownerOf
 	seen    time.Time // last hit
 	times   int       // scans on record that did not have it
 	clean   bool      // no hit in the last check
@@ -38,7 +38,7 @@ type missed struct {
 func (p *pipeline) missedFile(it item) *missed {
 	m := p.missed[it.path]
 	if m == nil {
-		m = &missed{account: it.account, owner: ownerOf(it.account)}
+		m = &missed{account: it.account, owner: p.users().ownerOf(it.account)}
 		p.missed[it.path] = m
 		if len(p.missed) > maxMissed {
 			p.forgetOne(m)

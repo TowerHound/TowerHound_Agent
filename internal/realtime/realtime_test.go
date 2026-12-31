@@ -1348,14 +1348,14 @@ func TestUnitSkipsPathsThatNeedQuoting(t *testing.T) {
 // A customer with many domains has one account per domain, but only one turn for slow reports.
 func TestOwnerOf(t *testing.T) {
 	dir := t.TempDir()
-	if got := ownerOf(filepath.Join(dir, "gone")); got != filepath.Join(dir, "gone") {
+	if got := readUsers().ownerOf(filepath.Join(dir, "gone")); got != filepath.Join(dir, "gone") {
 		t.Fatal(got)
 	}
 	want := strconv.Itoa(os.Getuid())
 	if os.Getuid() == 0 {
 		want = dir // not a customer
 	}
-	if got := ownerOf(dir); got != want {
+	if got := readUsers().ownerOf(dir); got != want {
 		t.Fatalf("%q, want %q", got, want)
 	}
 
@@ -1363,11 +1363,11 @@ func TestOwnerOf(t *testing.T) {
 	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
 	os.Mkdir(one, 0o755)
 	os.Mkdir(two, 0o755)
-	b.slow[ownerOf(one)] = time.Now()
+	b.slow[readUsers().ownerOf(one)] = time.Now()
 	if !b.retries(one) || b.retries(two) != (os.Getuid() != 0) || b.retries("/elsewhere") {
 		t.Fatal("wrong accounts are filed apart")
 	}
-	b.slow[ownerOf(one)] = time.Now().Add(-apartFor)
+	b.slow[readUsers().ownerOf(one)] = time.Now().Add(-apartFor)
 	if b.retries(one) || len(b.slow) != 0 {
 		t.Fatal("still filed apart")
 	}

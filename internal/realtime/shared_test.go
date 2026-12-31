@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,8 +29,39 @@ func owners(uids map[string]uint32) func(string) (uint32, bool) {
 	}
 }
 
+// someUsers are the users of the tests. As usual some have ids to give away: 5001 has 100000 to 165535.
+var someUsers = parseUsers(strings.Split(`root:x:0:0:root:/root:/bin/sh
+www-data:x:33:33::/var/www:/bin/false
+deploy:x:900:900::/srv:/bin/sh
+bob:x:1001:1001::/home/bob:/bin/sh
+eve:x:1002:1002::/:/bin/sh
+old:x:1003:1003::/:/bin/sh
+web1:x:5001:5001::/:/bin/sh
+web2:x:5002:5002::/:/bin/sh
+web3:x:5003:5003::/:/bin/sh
+web4:x:5004:5004::/:/bin/sh
+a:x:6001:6001::/:/bin/sh
+b:x:6002:6002::/:/bin/sh
+c:x:6003:6003::/:/bin/sh
+broken`, "\n"), strings.Split("root:700000:65536\nweb1:100000:65536\n5002:165536:65536\nnobody:300000:9\nweb3:x:9\nweb4:4294967290:65536\n", "\n"))
+
+func TestUsers(t *testing.T) {
+	for uid, want := range map[uint32]uint32{
+		0: 0, 33: 33, 5001: 5001, 100000: 5001, 165535: 5001, 165536: 5002, 231071: 5002, 1<<32 - 1: 5004,
+		99999: 0, 231072: 0, 300000: 0, 700000: 0, 7000: 0,
+	} {
+		if user, ok := someUsers.real(uid); ok != (want != 0 || uid == 0) || ok && user != want || !ok && user != uid {
+			t.Errorf("%d: %d %v, want %d", uid, user, ok, want)
+		}
+	}
+	if _, ok := readUsers().real(0); !ok {
+		t.Error("root is not known")
+	}
+}
+
 func TestAccountsInSharedDirectories(t *testing.T) {
 	l := testLayout()
+	l.users = someUsers
 	l.uid = owners(map[string]uint32{
 		"/home/bob": 1001, "/home/bob/public_html/uploads": 33,
 		"/var/www/vhosts/example.com": 1002, "/var/www/vhosts/example.org": 1002, "/var/www/vhosts/old.com/httpdocs": 1003,
@@ -38,6 +70,11 @@ func TestAccountsInSharedDirectories(t *testing.T) {
 		"/var/www/clients/client2/web2/web": 5002, "/var/www/clients/client2/web2/web/uploads": 33,
 		"/var/www/html/index.php": 33, "/var/www/index.php": 33,
 		"/srv/sites": 900, "/srv/sites/a": 6001, "/srv/sites/all/b": 6002, "/srv/sites/all/c.php": 6003,
+		// Ids lent to a user, and such that nobody has.
+		"/var/www/clients/client1/web1/web/lent.php": 100007, "/var/www/clients/client1/web1/web/no.php": 7000, "/var/www/clients/client1/web1/web/no2.php": 7001,
+		"/var/www/clients/client1/web1/private": 100008, "/var/www/clients/client1/web1/private/own.php": 5001,
+		"/var/www/clients/client4/web4": 7004, "/var/www/clients/client4/web4/33.php": 33, "/var/www/clients/client4/web4/no.php": 7005,
+		"/var/www/clients/client5/web4": 7004, "/var/www/html/no.php": 7006, "/srv/sites/7000": 7000,
 	})
 	for p, want := range map[string]string{
 		// One account per user or domain, whoever writes the files.
@@ -50,11 +87,22 @@ func TestAccountsInSharedDirectories(t *testing.T) {
 		"/var/www/clients/client1/web1/web/a.php":         "/var/www/clients//5001",
 		"/var/www/clients/client1/web1/tmp/a.php":         "/var/www/clients//5001",
 		"/var/www/clients/client1/web1/web/log/x.php":     "/var/www/clients//5001",
-		"/var/www/clients/client1/web1/web/uploads/a.php": "/var/www/clients//5001/33",
+		"/var/www/clients/client1/web1/web/uploads/a.php": "/var/www/clients//5001//33",
 		"/var/www/clients/client2/web2/web/a.php":         "/var/www/clients//5002",
-		"/var/www/clients/client2/web2/web/uploads/a.php": "/var/www/clients//5002/33",
+		"/var/www/clients/client2/web2/web/uploads/a.php": "/var/www/clients//5002//33",
 		"/var/www/html/index.php":                         "/var/www/html//33",
 		"/var/www/index.php":                              "/var/www//33",
+		"/var/www/clients/client1/web1/web/lent.php":      "/var/www/clients//5001",
+		"/var/www/clients/client1/web1/private/a.php":     "/var/www/clients//5001",
+		"/var/www/clients/client1/web1/private/own.php":   "/var/www/clients//5001",
+		"/var/www/clients/client1/web1/web/no.php":        "/var/www/clients//5001//?",
+		"/var/www/clients/client1/web1/web/no2.php":       "/var/www/clients//5001//?",
+		"/var/www/clients/client4/web4/a.php":             "/var/www/clients//./client4/web4",
+		"/var/www/clients/client4/web4/no.php":            "/var/www/clients//./client4/web4",
+		"/var/www/clients/client4/web4/33.php":            "/var/www/clients//./client4/web4//33",
+		"/var/www/clients/client5/web4/a.php":             "/var/www/clients//./client5/web4",
+		"/var/www/html/no.php":                            "/var/www/html//?",
+		"/srv/sites/7000/a.php":                           "/srv/sites//./7000",
 		// A root from policy.toml that belongs to a user.
 		"/srv/sites/a/a.php":     "/srv/sites//6001",
 		"/srv/sites/all/b/a.php": "/srv/sites//6002",
@@ -79,12 +127,14 @@ func TestAccountsInSharedDirectories(t *testing.T) {
 		}
 	}
 	for account, want := range map[string][3]string{
-		"/srv/sites//6001":    {"/srv/sites", "6001", "/srv/sites//6001"},
-		"/srv/sites//6001/33": {"/srv/sites", "6001", "/srv/sites//6001"},
-		"/nowhere/bob":        {"/nowhere/bob", "/nowhere/bob", "/nowhere/bob"},
+		"/srv/sites//6001":      {"/srv/sites", "6001", "/srv/sites//6001"},
+		"/srv/sites//6001//33":  {"/srv/sites", "6001", "/srv/sites//6001"},
+		"/srv/sites//./x/y//33": {"/srv/sites", "/srv/sites//./x/y", "/srv/sites//./x/y"},
+		"/srv/sites//?":         {"/srv/sites", "/srv/sites//?", "/srv/sites//?"},
+		"/nowhere/bob":          {"/nowhere/bob", "/nowhere/bob", "/nowhere/bob"},
 	} {
-		if dir, _ := splitAccount(account); dir != want[0] || ownerOf(account) != want[1] || customer(account) != want[2] {
-			t.Errorf("%s: %q %q %q", account, dir, ownerOf(account), customer(account))
+		if dir, _ := splitAccount(account); dir != want[0] || someUsers.ownerOf(account) != want[1] || customer(account) != want[2] {
+			t.Errorf("%s: %q %q %q", account, dir, someUsers.ownerOf(account), customer(account))
 		}
 	}
 }
@@ -110,15 +160,18 @@ func TestAccountsOfRealUsers(t *testing.T) {
 	}
 	put("clients/client1/web1/web/", 5001)
 	put("clients/client2/web2/web/", 5002)
+	put("clients/client3/web3/web/", 100005) // lent to 5001
 	put("bob/", 1001)
-	l := layout{bases: []base{{dir, baseWeb}}}
+	l := layout{bases: []base{{dir, baseWeb}}, users: someUsers}
 	for name, c := range map[string]struct {
 		uid  int
 		want string
 	}{
 		"clients/client1/web1/web/a.php": {5001, "/clients//5001"},
 		"clients/client2/web2/web/a.php": {5002, "/clients//5002"},
-		"clients/client2/web2/web/b.php": {33, "/clients//5002/33"},
+		"clients/client2/web2/web/b.php": {33, "/clients//5002//33"},
+		"clients/client3/web3/web/a.php": {100006, "/clients//5001"},
+		"clients/client3/web3/web/b.php": {7000, "/clients//5001//?"},
 		"clients/c.php":                  {5003, "/clients//5003"},
 		"bob/a.php":                      {33, "/bob"},
 	} {
@@ -126,6 +179,30 @@ func TestAccountsOfRealUsers(t *testing.T) {
 		if got := l.accountOf(l.dir(filepath.Dir(p)), p); got != dir+c.want {
 			t.Errorf("%s: %s, want %s", name, got, dir+c.want)
 		}
+	}
+	for uid, want := range map[int]string{1001: "1001", 5001: "5001", 100005: "5001", 7000: dir + "/bob"} {
+		put("bob/", uid)
+		if got := someUsers.ownerOf(dir + "/bob"); got != want {
+			t.Errorf("home directory of %d: %s, want %s", uid, got, want)
+		}
+	}
+}
+
+// changing plays a customer who gives his directory and the files in it to another of the ids lent to him all the time, and
+// some files to ids of nobody.
+func changing(dir string, uids map[string]uint32) func(string) (uint32, bool) {
+	other := owners(uids)
+	var n atomic.Uint32
+	return func(p string) (uint32, bool) {
+		uid, ok := other(p)
+		if _, in := under(p, dir); in && uid == uids[dir] {
+			if i := n.Add(1); p != dir && i%2 == 0 {
+				uid = 1000000 + i
+			} else {
+				uid = 100000 + i%65536
+			}
+		}
+		return uid, ok
 	}
 }
 
@@ -142,6 +219,10 @@ func (s *swapLauncher) run(ctx context.Context, j job) ([]byte, error) {
 	if j.kind != "report" {
 		return s.fakeLauncher.run(ctx, j)
 	}
+	b, _ := os.ReadFile(j.args[len(j.args)-1])
+	if strings.Contains(string(b), s.evil+"/") {
+		time.Sleep(300 * time.Millisecond) // the time others wait for it
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	files, _ := filepath.Glob(filepath.Join(s.evil, "*.php"))
@@ -154,7 +235,6 @@ func (s *swapLauncher) run(ctx context.Context, j job) ([]byte, error) {
 			os.Rename(f+".kept", f)
 		}
 	}()
-	b, _ := os.ReadFile(j.args[len(j.args)-1])
 	for f := range strings.Lines(string(b)) {
 		if st, err := os.Lstat(strings.TrimSuffix(f, "\n")); err == nil && !st.Mode().IsRegular() {
 			s.hung++
@@ -165,7 +245,7 @@ func (s *swapLauncher) run(ctx context.Context, j job) ([]byte, error) {
 }
 
 // A customer who makes every scan on record of his files hang must not keep those of others off the record, also when all
-// sites are below one directory.
+// sites are below one directory and he gives his own to another id all the time.
 func TestSwappedFilesInSharedDirectories(t *testing.T) {
 	for name, c := range map[string]struct {
 		kind baseKind
@@ -180,7 +260,7 @@ func TestSwappedFilesInSharedDirectories(t *testing.T) {
 				evil, good = filepath.Join(b.home, "clients/client1/web1/web"), filepath.Join(b.home, "clients/client2/web2/web")
 				os.MkdirAll(evil, 0o755)
 				os.MkdirAll(good, 0o755)
-				l := layout{bases: []base{{filepath.Join(b.home, c.base), c.kind}}, uid: owners(map[string]uint32{evil: 5001, good: 5002})}
+				l := layout{bases: []base{{filepath.Join(b.home, c.base), c.kind}}, users: someUsers, uid: changing(evil, map[string]uint32{evil: 5001, good: 5002})}
 				o.layout = func([]string) layout { return l }
 				s.fakeLauncher, s.evil = b.f, evil
 				o.launch = s
@@ -231,7 +311,7 @@ func TestMissedFilesInSharedDirectories(t *testing.T) {
 	os.MkdirAll(silent, 0o755)
 	for _, kind := range []baseKind{baseWeb, baseExtra} {
 		clear(b.missed)
-		l := layout{bases: []base{{b.site, kind}}, uid: owners(map[string]uint32{loud: 5001, silent: 5002, filepath.Join(loud, "up"): 33})}
+		l := layout{bases: []base{{b.site, kind}}, users: someUsers, uid: changing(loud, map[string]uint32{loud: 5001, silent: 5002, filepath.Join(loud, "up"): 33})}
 		if kind == baseWeb {
 			l.bases[0].path = filepath.Dir(b.site)
 		}
@@ -272,7 +352,7 @@ func sharedBench(t *testing.T) (s *Service, clients string, put func(name string
 	put("client1/web1/tmp/a.php")
 	put("client2/web2/web/b.php")
 	put("loose.php")
-	s.lay = layout{bases: []base{{home, baseWeb}}, uid: owners(map[string]uint32{
+	s.lay = layout{bases: []base{{home, baseWeb}}, users: someUsers, uid: owners(map[string]uint32{
 		filepath.Join(clients, "client1/web1/web"): 5001, filepath.Join(clients, "client1/web1/tmp"): 5001,
 		filepath.Join(clients, "client1/web1/web/up"): 33,
 		filepath.Join(clients, "client2/web2/web"):    5002, filepath.Join(clients, "loose.php"): 5003,
@@ -300,7 +380,7 @@ func TestCatchUpOfSharedDirectories(t *testing.T) {
 	s, clients, put := sharedBench(t)
 	put("client1/web1/web/up/u.php")
 	want := map[string][]string{
-		clients + "//5001": {"a.php", "a.php"}, clients + "//5001/33": {"u.php"}, clients + "//5002": {"b.php"}, clients + "//5003": {"loose.php"},
+		clients + "//5001": {"a.php", "a.php"}, clients + "//5001//33": {"u.php"}, clients + "//5002": {"b.php"}, clients + "//5003": {"loose.php"},
 	}
 	if failed := s.sweep(t.Context(), 1, true, nil); len(failed) != 0 {
 		t.Fatal(failed)
@@ -311,12 +391,12 @@ func TestCatchUpOfSharedDirectories(t *testing.T) {
 
 	// Only what one customer missed.
 	s.pipe.bulk = queue{}
-	s.pipe.lost("x", clients+"//5001/33")
+	s.pipe.lost("x", clients+"//5001//33")
 	if !slices.Equal(s.catch.accounts, []string{clients + "//5001"}) {
 		t.Fatal(s.catch.accounts)
 	}
 	s.sweep(t.Context(), 1, false, s.catch.accounts)
-	if got := queued(s); len(got) != 2 || got[clients+"//5001"] == nil || got[clients+"//5001/33"] == nil {
+	if got := queued(s); len(got) != 2 || got[clients+"//5001"] == nil || got[clients+"//5001//33"] == nil {
 		t.Fatal(got)
 	}
 
@@ -379,7 +459,7 @@ func TestWalksInSharedDirectoriesDoNotWaitForOthers(t *testing.T) {
 // The owner of a root from policy.toml gets two walks at most, however many directories are moved in it.
 func TestWalksOfTheOwnerOfASharedDirectory(t *testing.T) {
 	s, clients, put := sharedBench(t)
-	s.lay = layout{bases: []base{{clients, baseExtra}}, uid: owners(map[string]uint32{clients: 900})}
+	s.lay = layout{bases: []base{{clients, baseExtra}}, users: someUsers, uid: owners(map[string]uint32{clients: 900})}
 	s.pipe.limit = 1 << 20
 	s.pipe.bulk.add(clients+"//900", strings.Repeat("x", 1<<19))
 	ctx, cancel := context.WithCancel(t.Context())
@@ -403,4 +483,19 @@ func TestWalksOfTheOwnerOfASharedDirectory(t *testing.T) {
 	}
 	cancel()
 	s.wg.Wait()
+}
+
+// Without /etc/subuid the names stay as few: one for the directory and one for the files in it.
+func TestIdsOfNobody(t *testing.T) {
+	l := testLayout()
+	l.users = parseUsers([]string{"root:x:0:0:::", "web2:x:5002:5002:::"}, nil)
+	l.uid = changing("/var/www/clients/client1", map[string]uint32{"/var/www/clients/client1": 5001})
+	names := map[string]bool{}
+	for i := range 1000 {
+		p := fmt.Sprintf("/var/www/clients/client1/%d.php", i)
+		names[l.accountOf(l.dir(filepath.Dir(p)), p)] = true
+	}
+	if len(names) != 1 || !names["/var/www/clients//./client1"] {
+		t.Fatal(names)
+	}
 }

@@ -152,6 +152,7 @@ func New(o Options) (*Service, error) {
 		f.any = o.allowAny
 		return f
 	}
+	s.pipe.users = func() users { return s.layout().users }
 	s.pipe.reported = o.Reported
 	s.pipe.recorded = o.recorded
 	s.pipe.lost = func(reason, account string) { s.catch.request(reason, customer(account), 1) }
