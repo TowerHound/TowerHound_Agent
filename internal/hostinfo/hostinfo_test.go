@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
@@ -61,6 +62,54 @@ func TestHostAndTargets(t *testing.T) {
 	}
 	if b := BuildScanTargets(got, false); b.Items != nil || b.Count != 7 {
 		t.Fatalf("items must not be sent while the hash is unchanged: %+v", b)
+	}
+}
+
+func TestPanelType(t *testing.T) {
+	const cpanelDir, uapi = "usr/local/cpanel/", "usr/bin/uapi" // a trailing slash creates a directory
+	for _, c := range []struct {
+		name  string
+		paths []string
+		link  string // target of a /usr/bin/uapi symbolic link
+		want  string
+	}{
+		{"no panel", nil, "", "none"},
+		{"cPanel", []string{"usr/local/cpanel/version", uapi}, "", "cpanel"},
+		{"cPanel without uapi", []string{"usr/local/cpanel/version"}, "", "cpanel"},
+		{"cPanel in CageFS", []string{cpanelDir, uapi}, "", "cpanel"},
+		{"cPanel in CageFS, uapi target hidden", []string{cpanelDir}, "/usr/local/cpanel/bin/uapi", "cpanel"},
+		{"cPanel directory only", []string{cpanelDir}, "", "none"},
+		{"uapi only", []string{uapi}, "", "none"},
+		{"cPanel path is a file", []string{"usr/local/cpanel", uapi}, "", "none"},
+		{"uapi path is a directory", []string{cpanelDir, "usr/bin/uapi/"}, "", "none"},
+		{"Plesk", []string{"usr/local/psa/version"}, "", "plesk"},
+		{"Plesk with cPanel leftovers", []string{"usr/local/psa/version", cpanelDir, uapi}, "", "plesk"},
+		{"DirectAdmin", []string{"usr/local/directadmin/directadmin"}, "", "directadmin"},
+		{"DirectAdmin with cPanel leftovers", []string{"usr/local/directadmin/directadmin", cpanelDir, uapi}, "", "directadmin"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, p := range c.paths {
+				if strings.HasSuffix(p, "/") {
+					if err := os.MkdirAll(filepath.Join(root, p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				write(t, root, p, "")
+			}
+			if c.link != "" {
+				if err := os.MkdirAll(filepath.Join(root, "usr/bin"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(c.link, filepath.Join(root, uapi)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := (Probe{Root: root}).Host().PanelType; got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
