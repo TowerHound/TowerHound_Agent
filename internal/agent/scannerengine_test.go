@@ -244,7 +244,7 @@ func TestRefreshScanner(t *testing.T) {
 
 	says(`{"action":"busy"}`)
 	a.refreshScanner(ctx)
-	if c := called(); len(c) != 1 || c[0] != "ensure --no-upgrade --refresh --ours" {
+	if c := called(); len(c) != 1 || c[0] != "ensure --no-upgrade --refresh" {
 		t.Fatalf("setup calls %q", c)
 	}
 	if m := readScannerMeta(paths); m.BundleSHA256 != "old" {
@@ -271,7 +271,7 @@ func TestRefreshScanner(t *testing.T) {
 		t.Fatalf("setup ran again for the same bundle: %q", c)
 	}
 
-	// A failure is tried again later; an engine that is not ours is left alone with a warning, once.
+	// A failure is tried again later; an engine whose files were changed is left alone with a warning, once.
 	writeScannerMeta(paths, ScannerMeta{Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1})
 	a = newAgent()
 	says(`{"action":"nonsense"}`)
@@ -280,13 +280,13 @@ func TestRefreshScanner(t *testing.T) {
 		t.Fatal("a failed run was not scheduled again")
 	}
 	called()
-	says(fmt.Sprintf(result, "unchanged", engine.ScanFixNotOurs))
+	says(fmt.Sprintf(result, "unchanged", engine.ScanFixUnknown))
 	a.refreshAt = time.Time{}
 	a.refreshScanner(ctx)
 	if c := called(); c[0] != "ensure --no-upgrade --refresh" {
 		t.Fatalf("setup calls %q", c)
 	}
-	if !strings.Contains(logged.String(), "not installed by TowerHound") || readScannerMeta(paths).BundleSHA256 != o.ExpectedSHA256 {
+	if !strings.Contains(logged.String(), "changed on this server were not corrected") || readScannerMeta(paths).BundleSHA256 != o.ExpectedSHA256 {
 		t.Fatalf("log %s", logged.String())
 	}
 

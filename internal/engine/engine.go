@@ -3,7 +3,7 @@
 //
 // The bundle is a gzip tar archive with an executable `setup` at its root; the agent only knows this contract:
 //
-//	setup ensure [--no-upgrade] [--refresh] [--ours] [--set key=value]...
+//	setup ensure [--no-upgrade] [--refresh] [--set key=value]...
 //	setup remove --quarantine-backup DIR
 //
 //	setup ensure|remove --prefix DIR ...    (non-root: install into DIR for the current user only)
@@ -108,8 +108,6 @@ type Options struct {
 	Timeout        time.Duration // upper bound for setup (signature download included); 20 minutes if zero
 	// Prefix installs the engine into this directory without root (agent user mode); empty for a system install.
 	Prefix string
-	// Ours says that TowerHound installed the engine that is there: setup may correct its program files.
-	Ours bool
 	// Refresh limits Ensure to an engine that is there: the action is ActionAbsent without one, and ActionBusy if its
 	// files would have to be replaced while it is in use.
 	Refresh bool
@@ -123,9 +121,8 @@ const (
 
 // Values of EnsureResult.ScanFix: whether the engine has the bundle's correction for scans that miss infected files.
 const (
-	ScanFixApplied = "applied"  // it was added to the engine that was there
-	ScanFixNotOurs = "not_ours" // missing; TowerHound did not install this engine
-	ScanFixUnknown = "unknown"  // missing or cannot be told; the engine's files were changed on this server
+	ScanFixApplied = "applied" // it was added to the engine that was there
+	ScanFixUnknown = "unknown" // missing or cannot be told; the engine's files were changed on this server
 )
 
 // SettingChange is one configuration value that ensure changed.
@@ -167,9 +164,6 @@ func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (
 	}
 	if o.Refresh {
 		args = append(args, "--refresh")
-	}
-	if o.Ours {
-		args = append(args, "--ours")
 	}
 	for _, s := range settings {
 		args = append(args, "--set", s)
