@@ -20,7 +20,7 @@ const (
 type fileFilter struct {
 	ignoreExt   []string // lower case suffixes
 	ignorePaths []*regexp.Regexp
-	any         bool // tests: files of any owner and size
+	any         bool // tests: files of any size
 }
 
 // readFileFilter reads the engine's lists of ignored file name endings and paths. The engine sees copies of the files, so
@@ -118,7 +118,7 @@ func (f fileFilter) keepFile(p string, st *syscall.Stat_t) bool {
 	if f.any {
 		return true
 	}
-	if st.Uid == 0 || st.Gid == 0 || st.Size < minFileSize || st.Size > maxFileSize {
+	if st.Size < minFileSize || st.Size > maxFileSize {
 		return false
 	}
 	lower := strings.ToLower(p)

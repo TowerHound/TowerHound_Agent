@@ -58,7 +58,8 @@ type Options struct {
 	// Home is set without root: the home directory of the user, the only one with sites besides the extra roots. Every
 	// directory in it is watched on its own, and the engine runs as a child of the agent.
 	Home string
-	// Own are directories of the agent below Home that are not watched.
+	// Own are directories of the agent that are not watched, wherever sites are looked for. The copies it makes for the
+	// engine would otherwise be changed files again.
 	Own []string
 	// Reported is called after a scan was filed that the panel should see soon.
 	Reported func()
@@ -73,7 +74,7 @@ type Options struct {
 	mounts   func() ([]mount, error)
 	monitor  func(engineDir string) bool
 	recorded func(ctx context.Context, list string) (map[string]bool, error)
-	allowAny bool // no size and owner limits
+	allowAny bool // no size limits
 	watches  int  // limit of watched directories without root
 }
 
@@ -140,7 +141,7 @@ func New(o Options) (*Service, error) {
 		o.kernel = linuxKernel{}
 	}
 	if o.layout == nil {
-		o.layout = readLayout
+		o.layout = func(extra []string) layout { return readLayout(o.Own, extra) }
 		if o.Home != "" {
 			o.layout = func(extra []string) layout { return userLayout(o.Home, o.Own, extra) }
 		}

@@ -114,7 +114,7 @@ func TestEnsureInstallUpgradeAndSettings(t *testing.T) {
 		t.Fatal("setup progress was not passed through")
 	}
 	calls, _ := os.ReadFile(filepath.Join(root, "calls"))
-	if want := "ensure --set quarantine_hits=0 --set quarantine_clean=0 --set autoupdate_signatures=1 --set autoupdate_version=0\n"; string(calls) != want {
+	if want := "ensure --set quarantine_hits=0 --set quarantine_clean=0 --set autoupdate_signatures=1 --set autoupdate_version=0 --set scan_ignore_root=0\n"; string(calls) != want {
 		t.Fatalf("setup argv %q, want %q", calls, want)
 	}
 	if ents, _ := os.ReadDir(o.WorkDir); len(ents) != 0 {

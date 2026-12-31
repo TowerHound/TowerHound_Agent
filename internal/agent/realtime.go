@@ -96,16 +96,17 @@ func (a *Agent) realtimeSupported() (support, reason string) {
 	return realtime.Support()
 }
 
-// realtimeOptions are the options of the service. Without root only the home directory is watched, without the files of the
-// agent in it.
+// realtimeOptions are the options of the service. Without root only the home directory is watched. The files of the agent
+// are not, also if extra_scan_roots cover them.
 func (a *Agent) realtimeOptions() realtime.Options {
 	o := realtime.Options{
 		Dir: a.Paths.RealtimeDir(), Engine: a.Engine, Log: a.Log.With("component", "real-time"),
+		Own:      []string{QuarantineBackupDir(), a.Paths.ConfigDir, a.Paths.StateDir, a.Engine.Dir},
 		Reported: func() { signal(a.wakeCollect) }, Changed: func() { signal(a.wakeRealtime) },
 	}
 	if config.UserMode() {
 		o.Home = config.HomeDir()
-		o.Own = []string{config.UserBaseDir(), QuarantineBackupDir(), a.Paths.ConfigDir, a.Paths.StateDir, a.Engine.Dir}
+		o.Own = append(o.Own, config.UserBaseDir())
 	}
 	return o
 }

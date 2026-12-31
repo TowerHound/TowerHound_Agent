@@ -678,11 +678,13 @@ How it works (`internal/realtime`):
    - *Limited mode* (older kernels, e.g. version 8 of the enterprise distributions): written files only. They are kept open
      until the window ends, so a file that is uploaded elsewhere and then moved into place is found where it ends up. An
      existing directory that is moved into a site is not seen; the weekly full scan finds it.
+   - Files are scanned whoever owns them, also those that root copied into a site. The directories of the agent and of the
+     engine are never watched, so nothing they write starts a round.
    - Watched are the scan roots without mail, logs, statistics and the private directories of the accounts. In cache,
      session and temporary directories of a site only files that a web server or a shell may run are scanned.
 2. **Checking.** Changes are collected for 15 seconds and checked in a round that leaves no record. An account with more
    than 100 changed files goes through a queue of its own, so that a restore does not hold up an upload elsewhere. The
-   agent applies the limits of the daily scan itself: no files of root, none above 2 MB, and the engine's lists of ignored
+   agent applies the limits of the daily scan itself: no files above 2 MB, and the engine's lists of ignored
    paths and name endings. An ignored path of the server itself (e.g. `/usr/local/tool`) covers only that place, not a
    directory of a site with the same path in its own. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
    after the round). After a failed round its accounts go on one by one, apart from all others for an hour; a file the
@@ -857,6 +859,21 @@ installed (decision: destructive actions only happen as an explicit user action 
 | `quarantine_clean` | `0` | No automatic cleaning |
 | `autoupdate_signatures` | `1` | Signature updates stay on (the engine's own update mechanism) |
 | `autoupdate_version` | `0` | The engine must not replace itself: engine versions ship with signed agent releases |
+| `scan_ignore_root` | `0` | Files that belong to root are scanned like all others, see below |
+
+What an administrator copies into a site (a restored backup, `cp`, `git pull`) belongs to root and can be infected like
+everything else there. After an update the running agent writes `scan_ignore_root` once into an engine that an earlier
+version set up. Files of the server lie next to the sites, too, and are left out by their place instead of their owner.
+The agent keeps lines for them in the engine's `ignore_paths`, marked `# written by TowerHound` and brought up to date with
+every heartbeat; other lines in the file stay as they are:
+
+- **Logs** in the log directory of a domain or an account (e.g. `/var/www/vhosts/<domain>/logs`), whose lines quote attacks.
+  Only files with the name of a log are left out; a script in there is scanned, and so is a `logs` directory within a site.
+- **Directories of the control panel:** `/var/www/vhosts/system` and `chroot`, `/home*/virtfs` and the like.
+- **System programs of a restricted shell** (`usr`, `bin`, `lib` and so on next to the document root), only if there is a
+  device file in `dev` and nobody but root can write to the directory. An application with a `lib` directory is scanned.
+
+Without root the scans cover the files of root that the account may read; the others are left out without an error.
 
 The engine's own daily job stays in place: it updates signatures and scans recently changed files, detecting the
 control panel's site directories itself; the agent collects those reports as well. Scan targets for commands come from

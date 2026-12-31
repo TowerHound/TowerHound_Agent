@@ -71,14 +71,20 @@ func Pinned() Lock {
 func Embedded() bool { return len(embedded) > 0 }
 
 // DefaultSettings are written into the engine configuration on every ensure: no automatic quarantine or cleaning
-// (destructive actions only on user request from the panel), signature updates on, and no engine self-upgrade
-// (engine versions ship with signed agent releases).
+// (destructive actions only on user request from the panel), signature updates on, no engine self-upgrade
+// (engine versions ship with signed agent releases), and OwnerSettings.
 var DefaultSettings = []string{
 	"quarantine_hits=0",
 	"quarantine_clean=0",
 	"autoupdate_signatures=1",
 	"autoupdate_version=0",
+	OwnerSettings[0],
 }
+
+// OwnerSettings make scans cover files of root, too: what an administrator copied into a site can be infected like
+// everything else there. The files of the server next to the sites are left out by their place, see
+// scanner.Engine.SkipServerFiles, which comes first.
+var OwnerSettings = []string{"scan_ignore_root=0"}
 
 // ScanDays is the setting for how many days the engine's daily scan looks back.
 const ScanDays = "scan_days"

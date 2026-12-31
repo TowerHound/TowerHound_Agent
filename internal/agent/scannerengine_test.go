@@ -241,7 +241,7 @@ func TestRefreshScanner(t *testing.T) {
 	const result = `{"action":%q,"version":"2.0.1","previous_version":"2.0.1","installed_by_bundle":false,"engine_dir":"/e","engine_bin":"/e/bin","scan_fix":%q,"settings_changed":{}}`
 
 	a := newAgent()
-	writeScannerMeta(paths, ScannerMeta{InstalledByTowerHound: true, Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1, RealtimeSettings: true})
+	writeScannerMeta(paths, ScannerMeta{InstalledByTowerHound: true, Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1, RealtimeSettings: true, OwnerSettings: true})
 	says(fmt.Sprintf(result, "upgraded", engine.ScanFixApplied))
 	a.refreshScanner(ctx)
 	if c := called(); c[0] != "" {
@@ -279,7 +279,7 @@ func TestRefreshScanner(t *testing.T) {
 	}
 
 	// A failure is tried again later; an engine whose files were changed is left alone with a warning, once.
-	writeScannerMeta(paths, ScannerMeta{Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1})
+	writeScannerMeta(paths, ScannerMeta{Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1, OwnerSettings: true})
 	a = contact(newAgent())
 	says(`{"action":"nonsense"}`)
 	a.refreshScanner(ctx)
@@ -309,5 +309,57 @@ func TestRefreshScanner(t *testing.T) {
 	a.refreshScanner(ctx)
 	if !a.refreshDone || readScannerMeta(paths).BundleSHA256 != "old" {
 		t.Fatal("missing engine")
+	}
+}
+
+// An engine that an earlier agent set up gets the setting for files of root once, also if the bundle is the same, and not
+// before the logs next to the sites are left out of its scans.
+func TestRefreshScannerCoversFilesOfRoot(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	engineDir, calls := filepath.Join(dir, "engine"), filepath.Join(dir, "calls")
+	fakeEngine(t, engineDir)
+	list := filepath.Join(engineDir, "ignore_paths")
+	// It records whether the list was there when it was called.
+	o := scriptBundle(t, fmt.Sprintf(`#!/bin/sh
+echo "$* $(grep -c TowerHound %q)" >>%q
+echo '{"action":"unchanged","version":"2.0.1","previous_version":"2.0.1","installed_by_bundle":false,"engine_dir":"/e","engine_bin":"/e/bin","scan_fix":"present","settings_changed":{}}'
+`, list, calls))
+	st, err := state.Open(paths.StateFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() (*Agent, string) {
+		a := &Agent{Paths: paths, EngineBundle: o, Engine: scanner.Engine{Dir: engineDir}, state: st, startedAt: time.Now(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		if err := st.Update(func(s *state.State) { s.LastHeartbeatAt = a.startedAt.Unix() }); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(calls)
+		a.refreshScanner(context.Background())
+		b, _ := os.ReadFile(calls)
+		return a, strings.TrimSpace(string(b))
+	}
+	old := ScannerMeta{Version: "2.0.1", BundleSHA256: o.ExpectedSHA256, EnsuredAt: 1}
+
+	// The list cannot be written: nothing changes, and it is tried again.
+	writeScannerMeta(paths, old)
+	os.MkdirAll(filepath.Join(list, "x"), 0o755)
+	if a, call := run(); call != "" || a.refreshDone || !a.refreshAt.After(time.Now()) || readScannerMeta(paths).OwnerSettings {
+		t.Fatalf("setup call %q without the list", call)
+	}
+	os.RemoveAll(list)
+
+	a, call := run()
+	if !strings.HasPrefix(call, "ensure --no-upgrade --refresh --set scan_ignore_root=0 ") || strings.HasSuffix(call, " 0") {
+		t.Fatalf("setup call %q", call)
+	}
+	if !a.refreshDone || !readScannerMeta(paths).OwnerSettings {
+		t.Fatal("not recorded")
+	}
+	if _, call := run(); call != "" {
+		t.Fatalf("written again: %q", call)
 	}
 }

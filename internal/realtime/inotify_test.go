@@ -378,6 +378,20 @@ func TestUserLayout(t *testing.T) {
 	}
 }
 
+// An administrator can name a directory in policy.toml that holds the agent's own files.
+func TestLayoutLeavesOutTheAgent(t *testing.T) {
+	srv, _ := filepath.EvalSymlinks(t.TempDir())
+	own := filepath.Join(srv, "towerhound")
+	os.MkdirAll(own, 0o755)
+	os.Symlink(own, filepath.Join(srv, "link"))
+	l := readLayout([]string{filepath.Join(srv, "link"), "/no/such/directory"}, []string{srv})
+	for dir, want := range map[string]interest{"site": watchAll, "towerhound/realtime/quick/files": watchNothing, "towerhound-x": watchAll} {
+		if pl := l.dir(filepath.Join(srv, dir)); pl.interest != want {
+			t.Errorf("%s: %d", dir, pl.interest)
+		}
+	}
+}
+
 func TestClassifyWithoutRoot(t *testing.T) {
 	if state, reason := Classify(fmt.Errorf("x: %w", errWatchLimit)); state != StateError || reason != ReasonWatchLimit {
 		t.Error(state, reason)

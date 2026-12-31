@@ -227,7 +227,7 @@ func TestFileFilter(t *testing.T) {
 		filepath.Join(dir, "real", "a.php"):       true,
 		filepath.Join(dir, "real", "gone.php"):    false,
 		filepath.Join(dir, "real"):                false,
-		"/etc/passwd":                             false, // belongs to root
+		"/etc/passwd":                             true, // of any owner
 	} {
 		if os.Getuid() == 0 && want {
 			continue
@@ -448,6 +448,33 @@ func TestFilesThatCannotBeReadAreTriedAgain(t *testing.T) {
 	defer b.mu.Unlock()
 	if len(b.lost) != 0 {
 		t.Fatalf("lost %q", b.lost)
+	}
+}
+
+// Files of root: one that everybody may read is checked, one that only root may read waits without a round, a report or a
+// catch-up scan.
+func TestFilesOfRootWithoutRoot(t *testing.T) {
+	var st syscall.Stat_t
+	if os.Getuid() == 0 || syscall.Lstat("/etc/shadow", &st) != nil || st.Uid != 0 {
+		t.Skip("needs files of root and another user")
+	}
+	b := newPipeBench(t)
+	b.filter = func() fileFilter { return fileFilter{} }
+	b.start(t)
+	b.add("a", "/etc/shadow")
+	b.add("a", "/etc/passwd")
+	waitFor(t, "round", func() bool { return b.snapshot().Checked == 1 })
+	for range 5 {
+		b.retryDenied()
+		time.Sleep(2 * b.window)
+	}
+	b.pipeline.mu.Lock()
+	waiting := len(b.denied)
+	b.pipeline.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s := b.snapshot(); waiting != 1 || s.Rounds != 1 || s.Failed != 0 || s.Waiting != 0 || b.isFailing() || len(b.lost) != 0 {
+		t.Fatalf("%d are waiting, %+v, lost %q", waiting, s, b.lost)
 	}
 }
 
