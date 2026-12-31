@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -75,6 +74,7 @@ type pipeline struct {
 	readOnly []string
 	launch   launcher
 	filter   func() fileFilter
+	users    func() users
 	log      *slog.Logger
 	window   time.Duration
 	limit    int
@@ -136,6 +136,7 @@ func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 	return &pipeline{
 		dir: dir, launch: l, log: log, window: defaultWindow, limit: maxQueued, now: time.Now,
 		filter:  func() fileFilter { return fileFilter{} },
+		users:   readUsers,
 		release: func() {}, lost: func(string, string) {}, reported: func() {},
 		recorded: func(context.Context, string) (map[string]bool, error) { return nil, nil },
 		missed:   map[string]*missed{}, misses: map[string][]time.Time{}, slow: map[string]time.Time{},
@@ -621,23 +622,13 @@ func (p *pipeline) retries(account string) bool {
 	if len(p.slow) == 0 {
 		return false
 	}
-	owner := ownerOf(account)
+	owner := p.users().ownerOf(account)
 	at, ok := p.slow[owner]
 	if ok && p.now().Sub(at) >= apartFor {
 		delete(p.slow, owner)
 		ok = false
 	}
 	return ok
-}
-
-// ownerOf returns the user of an account's directory: with some control panels one customer has many accounts, one per
-// domain.
-func ownerOf(account string) string {
-	var st syscall.Stat_t
-	if syscall.Lstat(account, &st) != nil || st.Uid == 0 {
-		return account
-	}
-	return strconv.Itoa(int(st.Uid))
 }
 
 // takeFound returns the files of the account whose turn it is, or how long to wait for the next ones (0 = until something
@@ -750,7 +741,7 @@ func (p *pipeline) report(ctx context.Context, items []item, retry bool, name st
 		again = p.compare(items, recorded)
 	} else {
 		a.failedAt = p.now()
-		p.slow[ownerOf(account)] = a.failedAt
+		p.slow[p.users().ownerOf(account)] = a.failedAt
 		if a.tries++; a.tries >= reportTries {
 			giveUp, a.tries, p.leftAt = true, 0, p.now()
 			p.stats.Dropped += int64(len(paths))

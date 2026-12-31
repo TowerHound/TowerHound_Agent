@@ -601,6 +601,14 @@ How it works (`internal/realtime`):
    directory of a site with the same path in its own. The engine reads copies (`/var/lib/towerhound/realtime/*/files`, at most 256 MB at a time, gone
    after the round). After a failed round its accounts go on one by one, apart from all others for an hour; a file the
    engine cannot check makes the state `error` for half an hour.
+   An account is a home directory, a domain or a directory in `/var/www`. If it belongs to root (e.g. `/var/www/clients`
+   with one directory per customer) or comes from `extra_scan_roots`, each customer in it is an account of its own, named
+   after the user of its topmost directory, leaving out those of root and of the owner of the whole:
+   `/var/www/clients//5001`. Ids lent to a user in `/etc/subuid` count as that user; without a user in `/etc/passwd` the
+   directory itself is the name: `/var/www/clients//./client1/web1`. Files that another user writes there count
+   separately: `/var/www/clients//5001//33`. Sites that all belong to one user cannot be told apart. If the directories of
+   the customers are in one that belongs to a further user, their files are queued and reported separately, but catch-up
+   scans and directories moved as a whole read all of them as one.
 3. **Reporting.** Only files with hits are scanned again on record, one scan per account. That scan reaches the panel like
    every other one and can be used to quarantine; nothing is ever quarantined by itself. An account gets ten such scans at
    once, then one every 15 minutes. The agent reads the record of each scan: a file that is missing in it, because it

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
@@ -38,13 +40,17 @@ type base struct {
 }
 
 // layout knows where the sites of this server are and which files in them are of interest.
-type layout struct{ bases []base }
+type layout struct {
+	bases []base
+	users users
+	uid   func(p string) (uid uint32, ok bool) // tests: the owner of a file or directory
+}
 
 var homesDir = regexp.MustCompile(`^home[0-9]*$`)
 
 // readLayout finds the directories that hold sites: the built-in scan roots and extra_scan_roots of policy.toml.
 func readLayout(extra []string) layout {
-	var l layout
+	l := layout{users: readUsers()}
 	add := func(dir string, kind baseKind) {
 		// The kernel reports real paths, and so do the findings of commanded scans.
 		real, err := filepath.EvalSymlinks(dir)
@@ -95,8 +101,102 @@ var scratchDirs = map[string]bool{
 
 // place is where a directory is: the account it belongs to and how much of it is watched.
 type place struct {
-	account  string
+	account  string // its directory
 	interest interest
+	extra    bool // the account is a root from policy.toml
+}
+
+// Many customers can have their sites below one directory: /var/www/clients/client1/web1, or a root from policy.toml. Such
+// a directory is an account for each of them, named "/var/www/clients//5001" after the user the customer's own directory
+// belongs to, or "/var/www/clients//./client1/web1" after that directory when there is no such user. Files of another
+// user in there (a web server that runs as one user for all) are "/var/www/clients//5001//33", so that they are not held
+// up together with those in the directories of others. A customer must not be able to have any number of these names.
+const (
+	userMark    = "//" // in no real path
+	unknownUser = "?"  // all of them together
+)
+
+// splitAccount returns the directory of an account, and the customer when it is only the part of one.
+func splitAccount(account string) (dir, name string) {
+	dir, name, _ = strings.Cut(account, userMark)
+	name, _, _ = strings.Cut(name, userMark)
+	return dir, name
+}
+
+// customer returns the account without the distinction between the users who write to its directories.
+func customer(account string) string {
+	if dir, name := splitAccount(account); name != "" {
+		return dir + userMark + name
+	}
+	return account
+}
+
+func (l layout) owner(p string) (uint32, bool) {
+	if l.uid != nil {
+		return l.uid(p)
+	}
+	var st syscall.Stat_t
+	err := syscall.Lstat(p, &st)
+	return st.Uid, err == nil
+}
+
+// shared reports whether the account's directory may hold the sites of several customers: it is a root from policy.toml or
+// belongs to root. The directory of a hosting account belongs to its user.
+func (l layout) shared(pl place) bool {
+	if pl.account == "" {
+		return false
+	}
+	uid, ok := l.owner(pl.account)
+	return ok && (uid == 0 || pl.extra)
+}
+
+// accountOfDir returns the account of the directory p at pl. In a shared one the topmost directory that belongs neither to
+// root nor to the owner of the whole tells the customer: nobody but these two can put it there or replace it. Those above
+// are nobody's, and the result is pl.account.
+func (l layout) accountOfDir(pl place, p string) string {
+	rel, ok := under(p, pl.account)
+	if !ok || rel == "" || !l.shared(pl) {
+		return pl.account
+	}
+	uid, _ := l.owner(pl.account)
+	whole, _ := l.users.real(uid)
+	top := "."
+	for name := range strings.SplitSeq(rel, "/") {
+		top += "/" + name
+		uid, ok := l.owner(path.Join(pl.account, top))
+		if !ok {
+			break
+		}
+		user, known := l.users.real(uid)
+		switch {
+		case uid == 0 || user == whole:
+		case known:
+			return pl.account + userMark + strconv.Itoa(int(user))
+		default:
+			return pl.account + userMark + top
+		}
+	}
+	return pl.account
+}
+
+// accountOf returns the account of the file p in a directory at pl.
+func (l layout) accountOf(pl place, p string) string {
+	if !l.shared(pl) {
+		return pl.account
+	}
+	account := l.accountOfDir(pl, path.Dir(p))
+	uid, ok := l.owner(p)
+	if !ok {
+		return account // gone; its events are the only trace
+	}
+	writer := unknownUser
+	if user, known := l.users.real(uid); known {
+		writer = strconv.Itoa(int(user))
+	}
+	if _, name := splitAccount(account); name == writer || writer == unknownUser && strings.HasPrefix(name, "./") {
+		return account
+	}
+	return account + userMark + writer
 }
 
 // under returns the path of p below dir; ok is false when p is not in dir.
@@ -120,13 +220,13 @@ func (l layout) dir(p string) place {
 		}
 		account := b.path
 		if b.kind == baseExtra {
-			return place{account, scratch(parts)}
+			return place{account, scratch(parts), true}
 		}
 		if len(parts) == 0 {
 			if b.kind == baseWeb {
-				return place{account, watchAll} // a site right in /var/www
+				return place{account: account, interest: watchAll} // a site right in /var/www
 			}
-			return place{account, watchNothing}
+			return place{account: account}
 		}
 		name := parts[0]
 		switch b.kind {
@@ -142,9 +242,9 @@ func (l layout) dir(p string) place {
 		account += "/" + name
 		// A directory of /var/www is often itself the site, so nothing in it is private.
 		if b.kind != baseWeb && len(parts) > 1 && skipInAccount[strings.ToLower(parts[1])] {
-			return place{account, watchNothing}
+			return place{account: account}
 		}
-		return place{account, scratch(parts[1:])}
+		return place{account: account, interest: scratch(parts[1:])}
 	}
 	return place{}
 }

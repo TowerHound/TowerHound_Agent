@@ -37,7 +37,7 @@ const (
 // sink receives what the watcher finds. Its methods never block.
 type sink interface {
 	// file: p was written or moved into place.
-	file(account, p string)
+	file(pl place, p string)
 	// tree: a directory was moved to p, its content raises no events.
 	tree(p string)
 	// held: a file is kept open; release must be called when the window ends.
@@ -249,7 +249,7 @@ func (w *watcher) handle(e event) {
 		return
 	}
 	if pl := v.layout.dir(dir); pl.interest.wants(e.Name) {
-		w.sink.file(pl.account, p)
+		w.sink.file(pl, p)
 	}
 }
 
@@ -328,7 +328,7 @@ func (w *watcher) sinkHeld(held map[inode]int) {
 	for id, fd := range held {
 		for _, p := range w.places(v, id, fd) {
 			if pl := v.layout.dir(path.Dir(p)); pl.interest.wants(path.Base(p)) {
-				w.sink.file(pl.account, p)
+				w.sink.file(pl, p)
 				break
 			}
 		}

@@ -152,9 +152,10 @@ func New(o Options) (*Service, error) {
 		f.any = o.allowAny
 		return f
 	}
+	s.pipe.users = func() users { return s.layout().users }
 	s.pipe.reported = o.Reported
 	s.pipe.recorded = o.recorded
-	s.pipe.lost = func(reason, account string) { s.catch.request(reason, account, 1) }
+	s.pipe.lost = func(reason, account string) { s.catch.request(reason, customer(account), 1) }
 	s.catch = newCatchUp(filepath.Join(o.Dir, "catch-up.json"), o.Log)
 	s.catch.sweep = s.sweep
 	s.catch.finished = o.Reported
@@ -196,13 +197,14 @@ func Classify(err error) (state, reason string) {
 }
 
 // file, tree, held and lost implement sink.
-func (s *Service) file(account, p string) { s.pipe.add(account, p) }
-func (s *Service) held()                  { s.pipe.touch() }
-func (s *Service) lost(reason string)     { s.catch.request(reason, "", 1) }
+func (s *Service) file(pl place, p string) { s.pipe.add(s.layout().accountOf(pl, p), p) }
+func (s *Service) held()                   { s.pipe.touch() }
+func (s *Service) lost(reason string)      { s.catch.request(reason, "", 1) }
 
 func (s *Service) tree(p string) {
 	if !s.walks.add(s.ctx, &s.wg, p) {
-		s.pipe.lost("too many moved directories", s.layout().dir(p).account)
+		l := s.layout()
+		s.pipe.lost("too many moved directories", l.accountOfDir(l.dir(p), p))
 	}
 }
 
