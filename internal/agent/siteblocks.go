@@ -114,6 +114,7 @@ func (a *Agent) syncSiteBlocks(ctx context.Context) {
 			info.OffBy = siteBlocksNoSites
 		}
 	}
+	// While nothing is to be blocked these are the sites that still have a block the agent cannot take out.
 	for _, r := range results {
 		switch {
 		case r.State == siteblock.StateActive:
