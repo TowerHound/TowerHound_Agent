@@ -71,26 +71,43 @@ func readLines(file string) []string {
 }
 
 // dirCheck remembers which directories are still real ones, for one pass over the queue.
-type dirCheck map[string]bool
+type dirCheck map[string]error
 
-// real reports whether no part of the directory's path is a symbolic link (any more).
-func (c dirCheck) real(dir string) bool {
-	ok, known := c[dir]
+// real returns errSkip if a part of the directory's path is a symbolic link or gone, and errDenied if that cannot be told.
+func (c dirCheck) real(dir string) error {
+	err, known := c[dir]
 	if !known {
-		p, err := filepath.EvalSymlinks(dir)
-		ok = err == nil && p == dir
-		c[dir] = ok
+		var p string
+		switch p, err = filepath.EvalSymlinks(dir); {
+		case denied(err):
+			err = errDenied
+		case err != nil || p != dir:
+			err = errSkip
+		}
+		c[dir] = err
 	}
-	return ok
+	return err
 }
 
 // keep reports whether the file is to be scanned.
-func (f fileFilter) keep(p string, dirs dirCheck) bool {
-	if len(p) >= maxPath || !dirs.real(path.Dir(p)) {
-		return false
+func (f fileFilter) keep(p string, dirs dirCheck) bool { return f.check(p, dirs) == nil }
+
+// check returns errSkip for a file that is not to be scanned, and errDenied for one the agent cannot look at now.
+func (f fileFilter) check(p string, dirs dirCheck) error {
+	if len(p) >= maxPath {
+		return errSkip
+	}
+	if err := dirs.real(path.Dir(p)); err != nil {
+		return err
 	}
 	var st syscall.Stat_t
-	return syscall.Lstat(p, &st) == nil && f.keepFile(p, &st)
+	switch err := syscall.Lstat(p, &st); {
+	case denied(err):
+		return errDenied
+	case err != nil || !f.keepFile(p, &st):
+		return errSkip
+	}
+	return nil
 }
 
 // keepFile is keep for a file whose attributes are known.

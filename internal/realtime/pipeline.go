@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
@@ -52,6 +54,9 @@ const (
 	reportChunk = 1000
 	reportTries = 3
 	reportRetry = time.Minute
+
+	// maxDenied bounds the files remembered that cannot be read.
+	maxDenied = 1000
 
 	// apartFor is how long the files of an account are checked and reported apart from the others after a failure.
 	apartFor = time.Hour
@@ -104,6 +109,7 @@ type pipeline struct {
 	brokenAt  time.Time              // the engine itself failed then and has not worked since
 	leftAt    time.Time              // files of an account were last left unchecked or unreported
 	missed    map[string]*missed     // files with hits that no scan on record has, by path
+	denied    map[string]string      // accounts of the changed files that cannot be read, by path
 	misses    map[string][]time.Time // latest scans on record that missed files, by account
 	slow      map[string]time.Time   // last failed report, by owner
 	room      chan struct{}          // closed when a queue became shorter
@@ -143,6 +149,7 @@ func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 		users:   readUsers,
 		release: func() {}, lost: func(string, string) {}, reported: func() {},
 		recorded: func(context.Context, string) (map[string]bool, error) { return nil, nil },
+		denied:   map[string]string{},
 		missed:   map[string]*missed{}, misses: map[string][]time.Time{}, slow: map[string]time.Time{},
 		apart: map[string]*apart{}, reports: map[string]*allowance{}, room: make(chan struct{}),
 		wakeQuick: make(chan struct{}, 1), wakeBulk: make(chan struct{}, 1), wakeApart: make(chan struct{}, 1),
@@ -237,7 +244,7 @@ func (p *pipeline) closeWindow() {
 	filter, dirs := p.filter(), dirCheck{}
 	for _, set := range changed.accounts {
 		for f := range set.paths {
-			if !filter.keep(f, dirs) {
+			if filter.check(f, dirs) == errSkip { // what cannot be read now is sorted out by the round
 				delete(set.paths, f)
 			}
 		}
@@ -435,6 +442,8 @@ func (p *pipeline) copy(items []item, dir string, limit int64) (copied, rest []i
 		case errors.Is(err, errSkip):
 		case errors.Is(err, errHeld):
 			p.add(it.account, it.path)
+		case errors.Is(err, errDenied):
+			p.deny(it)
 		case err != nil:
 			return items, nil, fmt.Errorf("copying changed files: %w", err)
 		default:
@@ -443,6 +452,40 @@ func (p *pipeline) copy(items []item, dir string, limit int64) (copied, rest []i
 		}
 	}
 	return copied, nil, nil
+}
+
+// deny remembers a changed file that the agent may not read. No event tells when it can.
+func (p *pipeline) deny(it item) {
+	p.mu.Lock()
+	_, known := p.denied[it.path]
+	full := !known && len(p.denied) >= maxDenied
+	if !full {
+		p.denied[it.path] = it.account
+	}
+	p.mu.Unlock()
+	if full {
+		p.lost("too many changed files cannot be read", it.account)
+	}
+}
+
+// retryDenied queues those that can be read by now, and forgets those that are gone.
+func (p *pipeline) retryDenied() {
+	p.mu.Lock()
+	files := maps.Clone(p.denied)
+	p.mu.Unlock()
+	for file, account := range files {
+		f, _, err := openReal(file, syscall.S_IFREG)
+		if f != nil {
+			f.Close()
+		}
+		if denied(err) {
+			continue
+		}
+		p.mu.Lock()
+		delete(p.denied, file)
+		p.mu.Unlock()
+		p.add(account, file) // sorts out what is no file any more
+	}
 }
 
 func copyName(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("%06d", i)) }

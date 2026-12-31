@@ -727,7 +727,8 @@ directory of the home directory instead (inotify). Queues, rounds, reports and c
 
 - **Watched** is the home directory without mail, logs, statistics, the trash, its top-level `tmp` and the files of the agent
   itself; `extra_scan_roots` come in addition. New directories get their watch as soon as they appear, and the files that were
-  in them before are checked too. Moved files and directories are seen, also on older kernels.
+  in them before are checked too. Moved files and directories are seen, also on older kernels, and so are new
+  hard links; what is written later under a name outside the watched directories raises no event.
 - **Limit.** The kernel allows a user a number of watches (`fs.inotify.max_user_watches`). The agent takes at most 90 % of it and
   never more than 100,000, starting with the upper directories. If that is not enough, the state is `error (watch_limit)`: the
   heartbeat says how many directories are left out and names the first 20, the others stay watched, and the agent tries again
@@ -737,7 +738,8 @@ directory of the home directory instead (inotify). Queues, rounds, reports and c
 - **Rounds.** There is no systemd to limit them. The engine runs as a child process with a low priority, one run at a time, and
   a run that takes too long is killed with everything it started. It works in a directory of links to the installed engine with
   temporary files of its own (`~/.towerhound/var/realtime/*/engine`), so it does not get in the way of the daily scan.
-- **Not watched** are directories the account cannot read and network file systems; both are reported.
+- **Not watched** are directories the account cannot read and network file systems; both are reported. A directory
+  that can be read again is watched within minutes, and a changed file that could not be read is checked once it can be.
 - If the agent stops, nothing is watched until `supervise` has started it again (within a minute); the next catch-up scan
   checks the files changed meanwhile.
 

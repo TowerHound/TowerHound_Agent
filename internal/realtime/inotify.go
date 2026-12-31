@@ -31,6 +31,7 @@ const (
 	// may have given up watches.
 	retryLimited    = 10 * time.Minute
 	retryUnreadable = time.Hour
+	retryReadable   = 5 * time.Minute // when one of them can be read now
 	// maxGapPaths bounds the paths remembered of the directories that are not watched.
 	maxGapPaths = 20
 )
@@ -187,9 +188,14 @@ func (w *treeWatcher) refresh(l layout, mounts []mount) ([]Unwatched, error) {
 	}
 
 	w.mu.Lock()
+	closed := slices.Clone(w.gaps.unreadable)
+	w.mu.Unlock()
+	opened := slices.ContainsFunc(closed, func(p string) bool { return readable(p) == nil })
+	w.mu.Lock()
 	first := w.pass == 0
 	since := w.now().Sub(w.readAt)
-	due := w.dirty || w.gaps.left > 0 && since >= retryLimited || len(w.gaps.unreadable) > 0 && since >= retryUnreadable
+	due := w.dirty || w.gaps.left > 0 && since >= retryLimited || len(w.gaps.unreadable) > 0 && since >= retryUnreadable ||
+		opened && since >= retryReadable
 	same := len(w.roots) == len(roots) && !slices.ContainsFunc(w.roots, func(n *dirNode) bool { return !slices.Contains(roots, n.name) })
 	w.layout, w.skip = l, skip
 	w.dropLoose()
@@ -276,6 +282,11 @@ func (w *treeWatcher) readTree(roots []string, files bool) error {
 // errOutside means that a directory is not to be watched, or not there any more.
 var errOutside = errors.New("not watched")
 
+// gone tells whether there is no directory of that name.
+func gone(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+}
+
 // add watches the directory name in parent, or the root name without one. news tells whether it was not watched before.
 func (w *treeWatcher) add(parent *dirNode, name string) (n *dirNode, p string, news bool, err error) {
 	w.mu.Lock()
@@ -293,6 +304,9 @@ func (w *treeWatcher) add(parent *dirNode, name string) (n *dirNode, p string, n
 	}
 	wd, err := w.watch(p)
 	if err != nil {
+		if gone(err) && parent != nil && parent.below[name] != nil {
+			w.loosen(parent.below[name])
+		}
 		return nil, p, false, err
 	}
 	n = w.nodes[wd]
@@ -340,6 +354,9 @@ func (w *treeWatcher) adopt(parent *dirNode, name string, files bool, g *gaps) e
 		if err == nil {
 			var below []string
 			below, err = w.list(p, files && news)
+			if err == nil {
+				below = append(below, w.unlisted(n, below)...)
+			}
 			for _, name := range below {
 				queue = append(queue, dir{n, name})
 			}
@@ -350,13 +367,33 @@ func (w *treeWatcher) adopt(parent *dirNode, name string, files bool, g *gaps) e
 			return err
 		case errors.Is(err, errWatchLimit):
 			g.add(p, true)
-		case errors.Is(err, errOutside), errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR),
-			errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENAMETOOLONG):
+		case errors.Is(err, errOutside), gone(err), errors.Is(err, syscall.ENAMETOOLONG):
 		default: // mostly one that this user may not read
 			g.add(p, false)
 		}
 	}
 	return nil
+}
+
+// unlisted returns the directories that the tree has in n and that are not listed. A directory that is moved while it is read
+// can leave some behind.
+func (w *treeWatcher) unlisted(n *dirNode, listed []string) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(n.below) == 0 {
+		return nil
+	}
+	there := make(map[string]bool, len(listed))
+	for _, name := range listed {
+		there[name] = true
+	}
+	var out []string
+	for name := range n.below {
+		if !there[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // list returns the directories in p, and reports the files in it if they raised no events.
@@ -550,12 +587,15 @@ func (w *treeWatcher) event(wd int32, mask uint32, name string) error {
 	}
 	p := path.Join(dir, name)
 	if mask&syscall.IN_ISDIR == 0 {
-		if pl := l.dir(dir); mask&(syscall.IN_CLOSE_WRITE|syscall.IN_MOVED_TO) != 0 && pl.interest.wants(name) {
+		// IN_CREATE is the only event of a new link to an existing file. For a file that is being written it comes on top of
+		// IN_CLOSE_WRITE, mostly in the same window.
+		if pl := l.dir(dir); mask&(syscall.IN_CLOSE_WRITE|syscall.IN_MOVED_TO|syscall.IN_CREATE) != 0 && pl.interest.wants(name) {
 			w.sink.file(pl, p)
 		}
 		return nil
 	}
-	if mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) == 0 || l.dir(p).interest == watchNothing {
+	// Also after IN_MOVED_FROM: when two directories trade places, the other one has this name already.
+	if mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO|syscall.IN_MOVED_FROM) == 0 || l.dir(p).interest == watchNothing {
 		return nil
 	}
 	moved := mask&syscall.IN_MOVED_TO != 0
