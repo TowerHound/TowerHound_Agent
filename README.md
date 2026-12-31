@@ -92,8 +92,8 @@ A bundle can correct program files without a new engine version. `setup ensure` 
 engine of the same version if TowerHound installed it (`--ours`, from `scanner.json`) and nobody changed them; otherwise
 it leaves them and `scan_fix` in the result says why (`not_ours`, `unknown`), which `scanner ensure` prints as a warning.
 A self-update replaces only the agent, so after the first heartbeat of a new version the running agent calls
-`setup ensure --no-upgrade --refresh` once: it changes no settings, installs no missing engine (`absent`), and waits
-while a user install is in use (`busy`, tried again every 10 minutes).
+`setup ensure --no-upgrade --refresh` once: it changes no settings and no schedule, installs no missing engine (`absent`),
+and waits while a user install is in use (`busy`, tried again every 10 minutes).
 
 ### The `dev` build tag
 
