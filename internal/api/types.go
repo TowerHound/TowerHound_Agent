@@ -168,6 +168,9 @@ type HeartbeatRequest struct {
 	// IPList is the state of the list of known bad addresses (protocol §21.4). Its presence tells the API that this agent
 	// knows ip_list; nil in user mode.
 	IPList *IPListInfo `json:"ip_list,omitempty"`
+	// SiteBlocks is the state of the addresses blocked in the sites of a hosting account (protocol §23.3). Its presence
+	// tells the API that this agent knows site_blocks; nil as root, where the firewall does this.
+	SiteBlocks *SiteBlocksInfo `json:"site_blocks,omitempty"`
 	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
 	Apps AppsInfo `json:"apps"`
 	// Realtime is the state of real-time protection (protocol §22.2). Its presence tells the API that this agent has it.
@@ -213,6 +216,29 @@ type IPListInfo struct {
 	IPv6     int    `json:"ipv6"`
 	// Error is why the newest list was refused: signature, format, older or too_large.
 	Error string `json:"error,omitempty"`
+}
+
+// SiteBlocksInfo is the heartbeat site_blocks block (protocol §23.3).
+type SiteBlocksInfo struct {
+	Supported     bool    `json:"supported"`      // the account belongs to cPanel
+	PolicyVersion *string `json:"policy_version"` // version of the stored setting (null without one)
+	Enabled       bool    `json:"enabled"`        // what the stored setting says
+	Applied       bool    `json:"applied"`        // the sites were brought in line with the stored setting
+	// OffBy is why nothing is blocked although it is switched on: unsupported, policy or sites_unknown. "" = nothing is
+	// in the way.
+	OffBy     string `json:"off_by,omitempty"`
+	Addresses int    `json:"addresses"`
+	Active    int    `json:"active"`    // sites that were seen to refuse a blocked address
+	Unchecked int    `json:"unchecked"` // sites with the block where that could not be checked
+	Failed    int    `json:"failed"`    // sites without the block
+	// Sites names the sites, those without the block first, 100 at most.
+	Sites []SiteBlocksSite `json:"sites"`
+}
+
+// SiteBlocksSite is one site; State is a state of package siteblock.
+type SiteBlocksSite struct {
+	Domain string `json:"domain"`
+	State  string `json:"state"`
 }
 
 // IPListAnswer is the 200 response of GET /firewall/ip-list (protocol §21.3).

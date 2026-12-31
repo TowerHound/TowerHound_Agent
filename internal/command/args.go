@@ -20,6 +20,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/siteblock"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
 )
 
@@ -42,6 +43,8 @@ type Validated struct {
 	Args json.RawMessage
 	// IPList is the setting of ip_list; Args holds its JSON as well.
 	IPList *iplist.Policy
+	// SiteBlocks is the setting of site_blocks; Args holds its JSON as well.
+	SiteBlocks *siteblock.Policy
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -174,6 +177,16 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
 		}
 		return &Validated{Action: p.Action, Argv: []string{"ip_list", map[bool]string{true: "on", false: "off"}[pol.Enabled]}, IPList: pol, Args: p.Args}, nil
+
+	case policy.SiteBlocks:
+		pol, err := siteblock.ParsePolicy(p.Args)
+		if err != nil {
+			return nil, reject(CodeInvalidArgs, "%v", err)
+		}
+		if pol.Enabled && !c.Policy.Permits(policy.FirewallApply) {
+			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
+		}
+		return &Validated{Action: p.Action, Argv: []string{"site_blocks", map[bool]string{true: "on", false: "off"}[pol.Enabled]}, SiteBlocks: pol, Args: p.Args}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }
