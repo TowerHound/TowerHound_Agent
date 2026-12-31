@@ -27,10 +27,11 @@ const (
 type baseKind int
 
 const (
-	baseHomes  baseKind = iota // /home*/: one directory per account
-	baseWeb                    // /var/www/: one directory per site
-	baseVhosts                 // /var/www/vhosts/: one directory per domain
-	baseExtra                  // a root from policy.toml
+	baseHomes   baseKind = iota // /home*/: one directory per account
+	baseWeb                     // /var/www/: one directory per site
+	baseVhosts                  // /var/www/vhosts/: one directory per domain
+	baseExtra                   // a root from policy.toml
+	baseAccount                 // the home directory of the user the agent runs as without root
 )
 
 // base is a directory that holds sites, by its real path without a trailing slash.
@@ -42,6 +43,7 @@ type base struct {
 // layout knows where the sites of this server are and which files in them are of interest.
 type layout struct {
 	bases []base
+	own   []string // directories of the agent in them
 	users users
 	uid   func(p string) (uid uint32, ok bool) // tests: the owner of a file or directory
 }
@@ -51,17 +53,7 @@ var homesDir = regexp.MustCompile(`^home[0-9]*$`)
 // readLayout finds the directories that hold sites: the built-in scan roots and extra_scan_roots of policy.toml.
 func readLayout(extra []string) layout {
 	l := layout{users: readUsers()}
-	add := func(dir string, kind baseKind) {
-		// The kernel reports real paths, and so do the findings of commanded scans.
-		real, err := filepath.EvalSymlinks(dir)
-		if err != nil || real == "/" || slices.ContainsFunc(l.bases, func(b base) bool { return b.path == real }) {
-			return
-		}
-		if st, err := os.Stat(real); err != nil || !st.IsDir() {
-			return
-		}
-		l.bases = append(l.bases, base{real, kind})
-	}
+	add := l.add
 	if entries, err := os.ReadDir("/"); err == nil {
 		for _, e := range entries {
 			if homesDir.MatchString(e.Name()) {
@@ -73,6 +65,37 @@ func readLayout(extra []string) layout {
 	add("/var/www/vhosts", baseVhosts)
 	for _, r := range extra {
 		add(r, baseExtra)
+	}
+	l.sort()
+	return l
+}
+
+// add puts a directory with sites into the layout, unless it does not exist.
+func (l *layout) add(dir string, kind baseKind) {
+	// The kernel reports real paths, and so do the findings of commanded scans.
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || real == "/" || slices.ContainsFunc(l.bases, func(b base) bool { return b.path == real }) {
+		return
+	}
+	if st, err := os.Stat(real); err != nil || !st.IsDir() {
+		return
+	}
+	l.bases = append(l.bases, base{real, kind})
+}
+
+// userLayout is the layout without root: the home directory of the user and extra_scan_roots, without the directories of
+// the agent itself. The copies it makes for the engine would otherwise be changed files again.
+func userLayout(home string, own, extra []string) layout {
+	l := layout{users: readUsers()}
+	for _, dir := range own {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real
+		}
+		l.own = append(l.own, filepath.Clean(dir))
+	}
+	l.add(home, baseAccount)
+	for _, r := range extra {
+		l.add(r, baseExtra)
 	}
 	l.sort()
 	return l
@@ -209,6 +232,11 @@ func under(p, dir string) (rel string, ok bool) {
 
 // dir classifies the directory p (a real path).
 func (l layout) dir(p string) place {
+	for _, o := range l.own {
+		if _, in := under(p, o); in {
+			return place{}
+		}
+	}
 	for _, b := range l.bases {
 		rel, ok := under(p, b.path)
 		if !ok {
@@ -221,6 +249,12 @@ func (l layout) dir(p string) place {
 		account := b.path
 		if b.kind == baseExtra {
 			return place{account, scratch(parts), true}
+		}
+		if b.kind == baseAccount {
+			if len(parts) > 0 && skipInAccount[strings.ToLower(parts[0])] {
+				return place{account: account}
+			}
+			return place{account: account, interest: scratch(parts)}
 		}
 		if len(parts) == 0 {
 			if b.kind == baseWeb {

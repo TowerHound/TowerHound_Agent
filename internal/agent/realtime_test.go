@@ -23,7 +23,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
 )
 
-// The tests run without root, so the kernel refuses to watch file systems: what is tested here is the setting on its way
+// The tests run without root, so the kernel refuses to watch whole file systems: what is tested here is the setting on its way
 // from the panel to the disk and back. The protection itself is tested in internal/realtime.
 func TestRealtimeSetting(t *testing.T) {
 	mock := mockapi.New(token)
@@ -122,9 +122,38 @@ func TestRealtimeSetting(t *testing.T) {
 
 func TestRealtimeInfoJSON(t *testing.T) {
 	b, _ := json.Marshal(api.RealtimeInfo{Support: "full", State: "on"})
+	if strings.Contains(string(b), "user_mode") || strings.Contains(string(b), "folders") {
+		t.Errorf("a server with root sends the same as before: %s", b)
+	}
 	for _, key := range []string{`"support":"full"`, `"daily_scan_skipped":false`, `"queued":0`} {
 		if !strings.Contains(string(b), key) {
 			t.Errorf("%s is missing in %s", key, b)
 		}
 	}
+}
+
+// Without root the home directory of the account is watched, without the files of the agent; the heartbeat says how many
+// directories that are.
+func TestRealtimeWithoutRoot(t *testing.T) {
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	t.Setenv("HOME", home)
+	config.UserMode = func() bool { return true }
+	defer func() { config.UserMode = func() bool { return false } }()
+	os.MkdirAll(filepath.Join(home, "public_html", "blog"), 0o755)
+	paths := config.DefaultPaths()
+	os.MkdirAll(paths.StateDir, 0o700)
+	a := &Agent{Paths: paths, Config: &config.Agent{AgentID: "a"}, Engine: fakeEngine(t, filepath.Join(home, config.UserBaseName, "scanner")), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a.wakeRealtime, a.wakeHeartbeat, a.wakeCollect = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	a.setRealtimePolicy(policy.Load(paths.PolicyFile()))
+	a.applyRealtime(&api.RealtimePlan{Enabled: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { a.realtimeLoop(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "watching", func() bool {
+		r := a.realtimeInfo()
+		return r.UserMode && r.Support == realtime.ModeFull && r.State == realtime.StateOn && r.Folders != nil && r.Folders.Watched == 3 && r.Folders.LeftOut == 0
+	})
+	a.applyRealtime(nil)
+	waitFor(t, "off", func() bool { r := a.realtimeInfo(); return r.State == realtime.StateOff && r.Folders == nil })
 }
