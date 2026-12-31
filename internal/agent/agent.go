@@ -20,6 +20,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/collector"
 	"github.com/TowerHound/TowerHound_Agent/internal/command"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
+	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
@@ -73,7 +74,9 @@ type Agent struct {
 	Firewall *firewall.Manager
 	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
 	AppsDelay time.Duration
-	Log       *slog.Logger
+	// EngineBundle is the scanner engine bundle to keep the engine up to; the zero value is the embedded one (tests).
+	EngineBundle engine.Options
+	Log          *slog.Logger
 
 	state *state.Store
 	spool *spool.Spool
@@ -131,6 +134,10 @@ type Agent struct {
 	realtimeSupport string
 	realtimeState   string
 	realtimeReason  string
+
+	engineMu    sync.Mutex // held while setup of the scanner engine runs
+	refreshDone bool       // refreshScanner; this and the next one: command loop only
+	refreshAt   time.Time
 
 	mu             sync.Mutex
 	intervals      api.Intervals
@@ -526,6 +533,7 @@ func (a *Agent) commandLoop(ctx context.Context) {
 			continue
 		}
 		a.resendResults(ctx)
+		a.refreshScanner(ctx)
 		a.mu.Lock()
 		wait := a.longPollWait
 		a.mu.Unlock()

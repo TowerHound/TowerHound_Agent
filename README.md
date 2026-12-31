@@ -76,7 +76,7 @@ leave that directory) and only relies on this contract:
 
 | Call | Meaning |
 |---|---|
-| `setup ensure [--no-upgrade] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place, then write the settings into the engine configuration |
+| `setup ensure [--no-upgrade] [--refresh] [--ours] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place (except for corrected files, see below), then write the settings into the engine configuration |
 | `setup remove --quarantine-backup DIR` | Uninstall the engine; a non-empty quarantine is copied to `DIR` first |
 
 With `--prefix DIR` (user mode) both work on an engine in `DIR` without root. `setup` marks that directory with
@@ -87,6 +87,13 @@ still run there and moves the quarantine to the backup directory.
 `setup` prints progress on stderr and one JSON object as the last stdout line (`action`, `version`,
 `previous_version`, `installed_by_bundle`, `engine_dir`, `engine_bin`, `settings_changed`, or `error`). Exit code 3
 means "upgrade required but `--no-upgrade` was given".
+
+A bundle can correct program files without a new engine version. `setup ensure` then also replaces those files in an
+engine of the same version if TowerHound installed it (`--ours`, from `scanner.json`) and nobody changed them; otherwise
+it leaves them and `scan_fix` in the result says why (`not_ours`, `unknown`), which `scanner ensure` prints as a warning.
+A self-update replaces only the agent, so after the first heartbeat of a new version the running agent calls
+`setup ensure --no-upgrade --refresh` once: it changes no settings, installs no missing engine (`absent`), and waits
+while a user install is in use (`busy`, tried again every 10 minutes).
 
 ### The `dev` build tag
 
@@ -244,7 +251,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/etc/towerhound/agent.toml` (0600) | `api_url`, `agent_id`, `proxy`, `channel`, `auto_update`, `scanner_dir`, `scanner_bin` (engine entry point; default `<scanner_dir>/scanner`) |
 | `/etc/towerhound/policy.toml` | Optional local restriction (see below); never written by the agent |
 | `/etc/systemd/system/towerhound-agent.service.d/10-scanner-engine.conf` | Written by `scanner ensure` on systemd hosts: `ReadWritePaths=` for the engine directory (the unit runs with `ProtectSystem=full`); removed by `uninstall` |
-| `/var/lib/towerhound/scanner.json` (0600) | Written by `scanner ensure`: `installed_by_towerhound` (the engine was absent and the agent installed it; never reset by later runs), `version`, `bundle_sha256`, `ensured_at` |
+| `/var/lib/towerhound/scanner.json` (0600) | Written by `scanner ensure`: `installed_by_towerhound` (the engine was absent and the agent installed it; never reset by later runs), `version`, `bundle_sha256`, `ensured_at`. The running agent updates the last three when it brings the engine up to the bundle of a new agent version |
 | `/var/lib/towerhound/scanner-setup.log` (0600) | Raw output of the last `scanner ensure` / `uninstall` engine setup run; the error message points to it when setup fails |
 | `/var/lib/towerhound/state.json` | Delivered reports, last list digest, seen command IDs (at-most-once execution) |
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |

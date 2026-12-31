@@ -207,6 +207,8 @@ func (a *Agent) realtimeInfo() *api.RealtimeInfo {
 // realtimeSettings makes the engine's daily scan cover two days, so that it includes what these rounds missed the day
 // before, and keeps their results out of its daily mail. It is done once; a later change on the server is left alone.
 func (a *Agent) realtimeSettings(ctx context.Context) {
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
 	meta := readScannerMeta(a.Paths)
 	if meta.RealtimeSettings {
 		return

@@ -3,7 +3,7 @@
 //
 // The bundle is a gzip tar archive with an executable `setup` at its root; the agent only knows this contract:
 //
-//	setup ensure [--no-upgrade] [--set key=value]...
+//	setup ensure [--no-upgrade] [--refresh] [--ours] [--set key=value]...
 //	setup remove --quarantine-backup DIR
 //
 //	setup ensure|remove --prefix DIR ...    (non-root: install into DIR for the current user only)
@@ -108,7 +108,25 @@ type Options struct {
 	Timeout        time.Duration // upper bound for setup (signature download included); 20 minutes if zero
 	// Prefix installs the engine into this directory without root (agent user mode); empty for a system install.
 	Prefix string
+	// Ours says that TowerHound installed the engine that is there: setup may correct its program files.
+	Ours bool
+	// Refresh limits Ensure to an engine that is there: the action is ActionAbsent without one, and ActionBusy if its
+	// files would have to be replaced while it is in use.
+	Refresh bool
 }
+
+// Actions of a run with Options.Refresh that did nothing.
+const (
+	ActionAbsent = "absent"
+	ActionBusy   = "busy"
+)
+
+// Values of EnsureResult.ScanFix: whether the engine has the bundle's correction for scans that miss infected files.
+const (
+	ScanFixApplied = "applied"  // it was added to the engine that was there
+	ScanFixNotOurs = "not_ours" // missing; TowerHound did not install this engine
+	ScanFixUnknown = "unknown"  // missing or cannot be told; the engine's files were changed on this server
+)
 
 // SettingChange is one configuration value that ensure changed.
 type SettingChange struct {
@@ -125,6 +143,7 @@ type EnsureResult struct {
 	EngineDir         string                   `json:"engine_dir"`
 	EngineBin         string                   `json:"engine_bin"`
 	MonitorService    string                   `json:"monitor_service"` // disabled | kept_enabled | unchanged
+	ScanFix           string                   `json:"scan_fix"`        // present, or one of the ScanFix values
 	SettingsChanged   map[string]SettingChange `json:"settings_changed"`
 	Error             string                   `json:"error,omitempty"`
 }
@@ -146,6 +165,12 @@ func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (
 	if noUpgrade {
 		args = append(args, "--no-upgrade")
 	}
+	if o.Refresh {
+		args = append(args, "--refresh")
+	}
+	if o.Ours {
+		args = append(args, "--ours")
+	}
 	for _, s := range settings {
 		args = append(args, "--set", s)
 	}
@@ -158,6 +183,8 @@ func Ensure(ctx context.Context, o Options, noUpgrade bool, settings []string) (
 		return nil, err
 	}
 	switch {
+	case o.Refresh && (res.Action == ActionAbsent || res.Action == ActionBusy):
+		return &res, nil
 	case res.Action != "installed" && res.Action != "upgraded" && res.Action != "unchanged":
 		return nil, fmt.Errorf("scanner engine setup: unexpected action %q", res.Action)
 	case !filepath.IsAbs(res.EngineDir) || !filepath.IsAbs(res.EngineBin) || res.Version == "":
