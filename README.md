@@ -143,6 +143,7 @@ curl -fsSL https://get.towerhound.com | sh -s -- --token th_enr_...
 | Configuration / state | `/etc/towerhound`, `/var/lib/towerhound` | `~/.towerhound/etc`, `~/.towerhound/var` |
 | Scanner engine | system-wide (setup without `--prefix`) | `~/.towerhound/scanner`, non-root engine mode; its daily job and signature update are entries in the account's crontab |
 | Service | systemd unit | crontab entry: `towerhound-agent supervise` every minute |
+| Real-time protection | whole file systems (fanotify) | the directories of the account one by one (inotify), see [below](#real-time-protection-without-root) |
 | Scan roots | homes, Plesk vhosts, all sites, `extra_scan_roots` | the account's home directory and `extra_scan_roots` |
 | Server identity | machine ID | machine ID + UID (each account on a server is its own server in the panel) |
 
@@ -652,7 +653,8 @@ Not available without root, on purpose:
 ## Real-time protection
 
 Files that are written or moved into the sites are scanned within about a minute. The panel switches it on per server; the
-heartbeat response repeats the setting, so it also ends with the plan. It needs root and systemd.
+heartbeat response repeats the setting, so it also ends with the plan. As root it needs systemd; without root it works
+differently in some points, see [Real-time protection without root](#real-time-protection-without-root).
 
 How it works (`internal/realtime`):
 
@@ -703,7 +705,28 @@ Known limits: a file that is kept open for writing is seen when it is closed; a 
 event; network file systems cannot be watched and are reported.
 
 `towerhound-agent status` shows the state: `on`, `limited`, `unsupported` or `error` with a reason (`kernel`,
-`not_permitted`, `file_system`, `systemd_missing`, `user_mode`, `no_sites`, `scanner_missing`, `scan_failing`, `failed`).
+`not_permitted`, `file_system`, `systemd_missing`, `no_sites`, `scanner_missing`, `scan_failing`, `watch_limit`, `failed`).
+
+### Real-time protection without root
+
+An account without root cannot watch a whole file system. In [user mode](#user-mode-no-root) the agent puts a watch on every
+directory of the home directory instead (inotify). Queues, rounds, reports and catch-up scans are the ones described above.
+
+- **Watched** is the home directory without mail, logs, statistics, the trash, its top-level `tmp` and the files of the agent
+  itself; `extra_scan_roots` come in addition. New directories get their watch as soon as they appear, and the files that were
+  in them before are checked too. Moved files and directories are seen, also on older kernels.
+- **Limit.** The kernel allows a user a number of watches (`fs.inotify.max_user_watches`). The agent takes at most 90 % of it and
+  never more than 100,000, starting with the upper directories. If that is not enough, the state is `error (watch_limit)`: the
+  heartbeat says how many directories are left out and names the first 20, the others stay watched, and the agent tries again
+  every ten minutes.
+- **Lost events.** After an overflow of the kernel's queue the agent reads the whole tree again and checks the files changed
+  in the last day. If the home directory itself disappears, the state is `error` until it can be watched again.
+- **Rounds.** There is no systemd to limit them. The engine runs as a child process with a low priority, one run at a time, and
+  a run that takes too long is killed with everything it started. It works in a directory of links to the installed engine with
+  temporary files of its own (`~/.towerhound/var/realtime/*/engine`), so it does not get in the way of the daily scan.
+- **Not watched** are directories the account cannot read and network file systems; both are reported.
+- If the agent stops, nothing is watched until `supervise` has started it again (within a minute); the files changed
+  meanwhile are checked then.
 
 ## Port access rules (firewall)
 
@@ -855,7 +878,7 @@ already had it enabled keeps it).
 | `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the tables of the automatically blocked and of the known bad addresses |
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
-| `internal/realtime` | Real-time protection: kernel events, moved directories, queues, rounds of the scanner engine, catch-up scans |
+| `internal/realtime` | Real-time protection: kernel events (fanotify, or inotify without root), moved directories, queues, rounds of the scanner engine, catch-up scans |
 | `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
 | `internal/siteblock` | Addresses blocked in the `.htaccess` files of a cPanel account without root: the block, safe replacement of the file, the sites, the self-check |
 | `internal/trust` | Embedded public keys (production / `dev`) |
