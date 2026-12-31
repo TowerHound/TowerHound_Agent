@@ -500,11 +500,18 @@ runs, reported as `running`, executed, and its terminal result is stored before 
 never run twice.
 
 - The engine is started by absolute path, without a shell, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C`,
-  `LC_ALL=C`, in its own process group. Per-action timeouts: scans 60 s (they start in the background), `kill` 2 min,
+  `LC_ALL=C`, in its own process group. Per-action timeouts: scans 5 min (they start in the background), `kill` 2 min,
   `quarantine` 30 min, `clean` 2 h, `restore` 10 min; on timeout the group gets SIGTERM, then SIGKILL after 10 s.
 - Under systemd the command runs in its own transient scope (`towerhound-command-<id>`): it keeps the agent's sandbox,
   but a background scan or a long quarantine is not killed when the agent restarts (e.g. after a self-update). If the
   agent restarts while a command runs, the result is reported as `failed` / `agent_restarted`.
+- Scans run behind everything else on the server: all their processes have nice 19, which also gives them the lowest
+  best-effort disk priority, and under systemd 232 or newer the scope has `CPUWeight=10` and `IOWeight=10` (a normal
+  service has 100). A scan still uses the CPU nobody else wants; the number of workers stays the engine's own setting.
+  The other commands keep the normal priority.
+- The engine's own daily scan gets the same: at start and on `scanner ensure` the agent writes a marked block to the
+  file the engine keeps for settings of its daily job. Other lines in that file stay as they are. The block stays if the
+  agent is removed and the engine is kept. In user mode the daily job itself starts its scan with low priority.
 - The result carries the last 64 KiB of combined output and an action-specific `result`: the started scan's ID for
   scans (looked up in the list output for up to 15 s), and the per-file outcome (`quarantined`, `cleaned`,
   `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;

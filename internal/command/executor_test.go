@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -216,7 +217,7 @@ func TestExecuteWrap(t *testing.T) {
 	eng, dir := fakeEngine(t, `exit 0`)
 	wrapper := filepath.Join(dir, "wrap")
 	os.WriteFile(wrapper, []byte("#!/bin/sh\necho \"wrapped $*\"\nshift\nexec \"$@\"\n"), 0o755)
-	x := &Executor{Engine: eng, Wrap: func(id string, argv []string) []string { return append([]string{wrapper, id}, argv...) }}
+	x := &Executor{Engine: eng, Wrap: func(id string, _ bool, argv []string) []string { return append([]string{wrapper, id}, argv...) }}
 	o := x.Execute(context.Background(), "01JF9A2C4E6G8J0K2M4P6R8T0V", &Validated{Action: policy.Kill, Argv: []string{"scanner", "--kill", "261213-1200.4242"}})
 	if o.Failure != nil || !strings.Contains(o.Output, "wrapped 01JF9A2C4E6G8J0K2M4P6R8T0V "+eng.Bin()+" --kill") {
 		t.Fatalf("%+v", o)
@@ -240,5 +241,51 @@ func TestAffectedResultStaysWithinBudget(t *testing.T) {
 	b, _ = json.Marshal(affectedResult(items[:3]))
 	if strings.Contains(string(b), "affected_truncated") {
 		t.Fatal("small list must not be marked truncated")
+	}
+}
+
+// Scans and everything they start get the lowest priority; the other actions keep the agent's.
+func TestExecuteScansWithLowPriority(t *testing.T) {
+	eng, dir := fakeEngine(t, `(nice; cat /proc/self/autogroup 2>/dev/null; ps -o sid= -p $$ | tr -d ' '; echo "pid $$") >"$D/out.tmp"; (nice >>"$D/out.tmp"; mv "$D/out.tmp" "$D/out") &
+wait`)
+	normal, err := syscall.Getpriority(syscall.PRIO_PROCESS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal = 20 - normal // the raw system call returns 20 minus the nice value
+	var background bool
+	x := &Executor{Engine: eng, PollInterval: 10 * time.Millisecond, ScanLookup: 10 * time.Millisecond,
+		Wrap: func(_ string, bg bool, argv []string) []string { background = bg; return argv }}
+	for _, c := range []struct {
+		v    Validated
+		scan bool
+	}{
+		{Validated{Action: policy.ScanAll, Path: "/home/", Argv: []string{"scanner", "-b", "-a", "/home/"}}, true},
+		{Validated{Action: policy.ScanRecent, Path: "/home/", Argv: []string{"scanner", "-b", "-r", "/home/", "1"}}, true},
+		{Validated{Action: policy.Kill, Argv: []string{"scanner", "--kill", "261213-1200.1"}}, false},
+		{Validated{Action: policy.Quarantine, Argv: []string{"scanner", "-q", "261213-1200.1"}}, false},
+		{Validated{Action: policy.Clean, Argv: []string{"scanner", "-n", "261213-1200.1"}}, false},
+		{Validated{Action: policy.Restore, Argv: []string{"scanner", "-s", "/q/x"}}, false},
+	} {
+		os.Remove(filepath.Join(dir, "out"))
+		if o := x.Execute(context.Background(), "01JF9A2C4E6G8J0K2M4P6R8T0V", &c.v); o.Failure != nil {
+			t.Fatalf("%s: %+v", c.v.Action, o.Failure)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "out"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		want := fmt.Sprint(normal)
+		if c.scan {
+			want = "19"
+		}
+		if lines[0] != want || lines[len(lines)-1] != want || background != c.scan {
+			t.Errorf("%s: nice %s, of a worker %s, want %s; background %v", c.v.Action, lines[0], lines[len(lines)-1], want, background)
+		}
+		sid, pid := lines[len(lines)-3], strings.TrimPrefix(lines[len(lines)-2], "pid ")
+		if c.scan != (sid == pid) {
+			t.Errorf("%s: session %s of process %s", c.v.Action, sid, pid)
+		}
 	}
 }

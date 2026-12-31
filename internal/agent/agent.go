@@ -59,7 +59,7 @@ type Agent struct {
 	// Updater handles release offers in heartbeat responses; nil disables self-update (they are only logged).
 	Updater *update.Updater
 	// CommandScope optionally wraps the engine argv of a command (systemd scope); nil runs it directly.
-	CommandScope func(id string, argv []string) []string
+	CommandScope func(id string, background bool, argv []string) []string
 	// CommandTimeouts overrides the per-action timeouts (tests).
 	CommandTimeouts map[string]time.Duration
 	// MetricsHost and Systemd read the server health metrics; the zero values read the real host.
@@ -219,6 +219,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.Log.Warn("could not exclude the scanner engine directory from scans", "file", a.Engine.IgnoreListFile(), "err", err)
 	} else if added {
 		a.Log.Info("scanner engine directory excluded from scans", "file", a.Engine.IgnoreListFile())
+	}
+	if changed, err := lowerDailyScan(a.Engine); err != nil {
+		a.Log.Warn("could not lower the priority of the daily scan", "err", err)
+	} else if changed {
+		a.Log.Info("the daily scan now runs with low priority")
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)

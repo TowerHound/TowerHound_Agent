@@ -142,6 +142,9 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	if _, err := ignoreEngineDir(m, o.Bundle); err != nil {
 		log.Warn("could not exclude the scanner engine directory from scans", "file", m.IgnoreListFile(), "err", err)
 	}
+	if _, err := lowerDailyScan(m); err != nil {
+		log.Warn("could not lower the priority of the daily scan", "err", err)
+	}
 	if _, err := scanner.ReadList(ctx, m); err != nil {
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)
 	}
@@ -157,6 +160,15 @@ func ignoreEngineDir(m scanner.Engine, bundle []byte) (bool, error) {
 	}
 	changed, ownErr := m.IgnoreOwnDir(shipped)
 	return changed, errors.Join(ownErr, err)
+}
+
+// lowerDailyScan keeps the engine's own daily scan behind the sites. In user mode the daily job comes from the
+// engine setup, which starts the scan with low priority itself.
+func lowerDailyScan(m scanner.Engine) (bool, error) {
+	if config.UserMode() {
+		return false, nil
+	}
+	return m.LowerDailyScan()
 }
 
 // removeScanner removes the engine if the agent installed it. A non-empty quarantine is copied under backupDir first.

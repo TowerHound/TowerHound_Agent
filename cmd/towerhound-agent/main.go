@@ -244,8 +244,8 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 	}
 	// Transient scopes need root (systemd refuses them to other users without interactive authentication).
 	if os.Geteuid() == 0 && (update.Systemd{}).Managed() {
-		a.CommandScope = func(id string, argv []string) []string {
-			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), argv)
+		a.CommandScope = func(id string, background bool, argv []string) []string {
+			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), background, argv)
 		}
 	}
 	if !config.UserMode() {
