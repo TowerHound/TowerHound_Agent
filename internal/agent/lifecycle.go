@@ -240,7 +240,7 @@ type UninstallOptions struct {
 }
 
 // Uninstall sends deregister to the API (continues even if it fails), stops the service, removes the scanner engine
-// if the agent installed it (scanner.json installed_by_towerhound; a non-empty quarantine is copied aside first) and
+// if the agent installed it (scannerInstalledByAgent; a non-empty quarantine is copied aside first) and
 // removes the agent's own files. An engine that was already on the server is left in place. The unit file and the
 // installed binary are removed by RemoveProgram (the `uninstall` command runs it afterwards).
 func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log *slog.Logger) error {
@@ -248,7 +248,7 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 	if err != nil {
 		return err
 	}
-	purge := readScannerMeta(paths).InstalledByTowerHound && !o.KeepScanner
+	purge := !o.KeepScanner && scannerInstalledByAgent(paths, o.Engine, log)
 	if cfg.Enrolled() {
 		if key, err := identity.Load(paths.KeyFile()); err != nil {
 			log.Warn("failed to read key; skipping deregister", "err", err)
