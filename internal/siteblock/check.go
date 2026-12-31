@@ -18,7 +18,8 @@ type tester struct {
 	page, token string
 	// ends is where the site may answer. It is looked up once: answers of different addresses cannot be compared.
 	ends []Endpoint
-	// before is the answer of every endpoint that gave one before anything was changed.
+	// before is the answer of every endpoint that gave one before anything was changed. A failing one tells nothing; sound
+	// replaces it once the page answers without the block.
 	before map[Endpoint]int
 }
 
@@ -98,14 +99,20 @@ func (t *tester) try(put func(on bool) error, rounds int) (string, error) {
 	}
 }
 
-// sound reports whether the site always answers as before now that the block is gone.
+// sound reports whether the site always answers as before now that the block is gone. What it answers now is certain not to
+// come from the block, so this is also where a site turns out to be closed to this server anyway.
 func (t *tester) sound() bool {
 	for try := range 6 {
 		if !t.wait() {
 			return false
 		}
 		for e, was := range t.before {
-			if worse(was, t.ask(e, "")) && try > 0 { // the first time the web server may not have noticed yet
+			now := t.ask(e, "")
+			switch {
+			case try == 0: // the web server may not have noticed yet
+			case !failing(now) && (failing(was) || was == 403):
+				t.before[e] = now
+			case worse(was, now):
 				return false
 			}
 		}
@@ -136,7 +143,8 @@ func (t *tester) check() string {
 			was, known := t.before[e]
 			now := t.ask(e, "")
 			if worse(was, now) {
-				clear = clear && !known // nothing answered here before either
+				s.answered = s.answered || !known && now == 403 // closed, and nobody can say since when
+				clear = clear && !known && now != 403
 				continue
 			}
 			s.answered = true
@@ -167,7 +175,9 @@ func judge(before map[Endpoint]int, seen map[Endpoint]*signs) string {
 		}
 	}
 	var refused, passed, unsure bool
+	silent := true
 	for e, s := range seen {
+		silent = silent && !s.answered
 		switch {
 		case !s.answered || s.closed && !s.refused || s.moved:
 		case len(own) > 0 && !own[e.Addr.Addr()]: // another site answers at this address
@@ -180,7 +190,7 @@ func judge(before map[Endpoint]int, seen map[Endpoint]*signs) string {
 		}
 	}
 	switch {
-	case unsure:
+	case unsure || silent:
 		return StateBusy
 	case refused && passed:
 		return StatePartial

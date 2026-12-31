@@ -40,8 +40,8 @@ const (
 const (
 	sitesEvery = 30 * time.Minute // how often cPanel is asked for new sites
 	retryAfter = time.Hour        // after a site refused the block
-	retryBusy  = 10 * time.Minute // after a check that errors of the site got in the way of
-	// retryDisturbed is longer: the site had answered differently for a moment.
+	retryBusy  = 10 * time.Minute // after a check that errors of the site got in the way of, and after the first bad one
+	// retryDisturbed is longer: the site answered differently for a moment, twice in a row with the same block.
 	retryDisturbed = 24 * time.Hour
 	trialPrefix    = "towerhound-check-"
 )
@@ -82,6 +82,8 @@ type outcome struct {
 	State string    `json:"state"`
 	Want  string    `json:"want"`
 	Retry time.Time `json:"retry"`
+	// Doubt: the block is in place, but it was never seen what the site answers without it. A refusal may come from it.
+	Doubt bool `json:"doubt,omitempty"`
 }
 
 // stored survives restarts. A file is listed before the first write to it, so that it can always be cleaned.
@@ -266,8 +268,9 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 	if last.Want == id && (same && last.State == StateActive || time.Now().Before(last.Retry) && same == inPlace(last.State)) {
 		return last.State
 	}
+	doubt := false
 	settled := func(state string, retry time.Duration) string {
-		o := outcome{Site: site.Domain, State: state, Want: id}
+		o := outcome{Site: site.Domain, State: state, Want: id, Doubt: doubt}
 		if state != StateActive {
 			o.Retry = time.Now().Add(retry)
 		}
@@ -278,9 +281,17 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		return state
 	}
 
+	// Somebody who only sends load while the block is there can make it look harmful. So one bad result does not count for
+	// long, and the next check looks twice.
+	again := last.Want == id && (last.State == StateDisturbed || last.State == StatePrevious)
+	retryBad := retryBusy
+	if again {
+		retryBad = retryDisturbed
+	}
+
 	t := m.tester(ctx, site, "", s.Token)
-	if had && last.State == "" {
-		// The agent stopped before it had checked the block: a refusal may come from it.
+	unproven := had && (last.State == "" || last.Doubt) // "": the agent stopped before it had checked the block
+	if unproven {
 		for e, status := range t.before {
 			if status == 403 {
 				t.before[e] = 500
@@ -294,6 +305,8 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		switch state := m.trial(ctx, site, filepath.Dir(path), addresses, s.Token); {
 		case state == StateBusy:
 			return settled(state, retryBusy)
+		case state == StateDisturbed:
+			return settled(state, min(retryBad, retryAfter)) // the site itself never had the block
 		case !inPlace(state):
 			return settled(state, retryAfter)
 		}
@@ -306,7 +319,7 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		}
 	}
 	// Without the new block the site has the one before, when that one did no harm, or none.
-	keep := had && !same && (inPlace(last.State) || last.State == StatePrevious)
+	keep := had && !same && !unproven && (inPlace(last.State) || last.State == StatePrevious)
 	content := c.content
 	put := func(on bool) error {
 		f, err := read(path)
@@ -336,7 +349,7 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		return err
 	}
 	rounds := 1
-	if had {
+	if had || again {
 		rounds = 2 // a block that is there already only goes when it is certain
 	}
 	state, err := t.try(put, rounds)
@@ -349,13 +362,14 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		s.Files[path] = outcome{Site: site.Domain}
 		return StateUnchecked
 	case state == StateBusy:
+		doubt = true
 		return settled(StateUnchecked, retryBusy)
 	case inPlace(state):
 		return settled(state, retryAfter)
 	case state == StateDisturbed && keep:
-		return settled(StatePrevious, retryDisturbed)
+		return settled(StatePrevious, retryBad)
 	case state == StateDisturbed:
-		return settled(state, retryDisturbed)
+		return settled(state, retryBad)
 	}
 	if _, err := clean(path); err != nil {
 		log.Error("cannot take the block out of a site again", "err", err)

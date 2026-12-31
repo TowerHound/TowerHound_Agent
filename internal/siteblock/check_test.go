@@ -200,6 +200,115 @@ func TestABlockThatWasNeverCheckedIsCheckedAfterARestart(t *testing.T) {
 	b.original2()
 }
 
+// inSite reports whether a folder is a site and not the folder of a trial.
+func inSite(folder string) bool { return !strings.HasPrefix(filepath.Base(folder), trialPrefix) }
+
+// The block closes the site to everybody, and errors hide that from the first check. The refusal it causes must not be taken
+// for the site's own later.
+func TestABlockThatClosesTheSiteIsFoundOnceTheErrorsStop(t *testing.T) {
+	for name, down := range map[string]bool{"errors": false, "no answer": true} {
+		b := newBench(t)
+		load := false
+		b.answer = func(folder string, block, token bool) int {
+			switch {
+			case inSite(folder) && block:
+				return 403
+			case inSite(folder) && load:
+				return 503
+			}
+			return works(token)
+		}
+		if down {
+			// An older block worked; the web server is down while the new one is written.
+			closing := b.answer
+			b.answer = nil
+			b.sync("active active", "203.0.113.1")
+			b.answer = closing
+			answers := b.m.Endpoints
+			b.m.Endpoints = func(Site) []Endpoint { return []Endpoint{{Addr: netip.MustParseAddrPort("127.0.0.1:1")}} }
+			b.sync("unchecked unchecked", "203.0.113.7")
+			b.m.Endpoints = answers
+		} else {
+			// Load begins once the block is there.
+			quiet := b.answer
+			b.answer = func(folder string, block, token bool) int {
+				load = load || inSite(folder) && block
+				return quiet(folder, block, token)
+			}
+			b.sync("unchecked unchecked", "203.0.113.7")
+			b.answer = quiet
+		}
+		// Another list in the meantime does not make the block trusted.
+		if load {
+			b.sync("unchecked unchecked", "203.0.113.7", "203.0.113.8")
+		}
+		load = false
+		b.expire()
+		if results, err := b.m.Sync(context.Background(), []string{"203.0.113.7", "203.0.113.8"}, nil); err != nil || results[0].InPlace() || results[1].InPlace() {
+			t.Fatalf("%s: %v %v", name, results, err)
+		}
+		b.original2()
+	}
+}
+
+// A site that is closed to this server anyway keeps its block, and the block is not lifted again at every check.
+func TestAClosedSiteIsRecognizedAfterErrors(t *testing.T) {
+	b := newBench(t)
+	b.sync("active active", "203.0.113.1")
+	b.answer = func(string, bool, bool) int { return 503 }
+	b.sync("unchecked unchecked", "203.0.113.7")
+	lifted := 0
+	b.answer = func(_ string, block, _ bool) int {
+		if !block {
+			lifted++
+		}
+		return 403
+	}
+	b.expire()
+	b.sync("unchecked unchecked", "203.0.113.7")
+	if lifted == 0 {
+		t.Fatal("not looked at without the block")
+	}
+	lifted = 0
+	for range 3 {
+		b.expire()
+		b.sync("unchecked unchecked", "203.0.113.7")
+	}
+	if lifted > 0 {
+		t.Fatalf("lifted again (%d requests)", lifted)
+	}
+}
+
+// One bad result is not enough to wait a day: it can be caused by somebody who watches when the block is there.
+func TestOnlyARepeatedBadResultCountsForADay(t *testing.T) {
+	b := newBench(t)
+	b.answer = func(folder string, block, token bool) int {
+		if inSite(folder) && block {
+			return 500
+		}
+		return works(token)
+	}
+	wait := func(most, least time.Duration) {
+		t.Helper()
+		s, _ := b.m.load()
+		for path, o := range s.Files {
+			if left := time.Until(o.Retry); left > most || left < least {
+				t.Errorf("%s: %v", path, left)
+			}
+		}
+	}
+	b.sync("disturbed disturbed", "203.0.113.7")
+	wait(retryBusy, 0)
+	b.expire()
+	b.sync("disturbed disturbed", "203.0.113.7")
+	wait(retryDisturbed, retryAfter)
+	b.sync("disturbed disturbed", "203.0.113.8") // another list starts over
+	wait(retryBusy, 0)
+	b.answer = nil
+	b.expire()
+	b.sync("active active", "203.0.113.8")
+}
+
 func TestAStopLeavesTheBlockInPlace(t *testing.T) {
 	b := newBench(t)
 	b.sync("active active", "203.0.113.1")

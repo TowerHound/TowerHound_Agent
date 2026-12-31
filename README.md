@@ -639,7 +639,8 @@ Require all denied
 - **Kept under load.** A site under attack answers with errors that have nothing to do with the block. So the block is only to
   blame when the page never answers as before while it is there and always does without it, for a site that already had a
   block twice in a row. To find that out the block is lifted for a few seconds. Otherwise it stays, and the agent checks again
-  after ten minutes.
+  after ten minutes. A block that was found to do harm is tried again after ten minutes as well, and only once a day when the
+  result is the same.
 - **When.** A change in the panel arrives with the next command, usually within seconds, and applies as soon as the file is
   written. Every five minutes the agent looks whether a site has replaced its file, every 30 minutes for new sites.
 - **Stays** while the agent is stopped or the API cannot be reached, like the port access rules. The agent takes the block out
