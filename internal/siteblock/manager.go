@@ -24,18 +24,23 @@ import (
 const (
 	StateActive    = "active"    // the block is in place and was seen to work
 	StateUnchecked = "unchecked" // the block is in place, but the site did not let it be checked
-	// In every other state no block is in the file.
+	StatePartial   = "partial"   // the block is in place, but only HTTP or only HTTPS refuses a blocked address
+	StatePrevious  = "previous"  // the site answered differently with the new block, so it keeps the one before
+	// In every other state no block of this setting is in the file.
+	StateBusy      = "busy"       // the site answers with errors, so the block could not be tried; nothing was written
 	StateNoAnswer  = "no_answer"  // the site does not answer on this server, so nothing was written
 	StateNoEffect  = "no_effect"  // the web server ignores the block; it was taken out again
 	StateDisturbed = "disturbed"  // the site answered differently with the block; it was taken out again
 	StateOutside   = "outside"    // the document root is not inside the home directory
 	StateFile      = "file"       // .htaccess is a link, belongs to somebody else or cannot be written
 	StateDamaged   = "hand_edits" // somebody changed the block; nothing is touched until it is whole or gone
+	StateSkipped   = "skipped"    // the account has more than maxSites sites
 )
 
 const (
 	sitesEvery = 30 * time.Minute // how often cPanel is asked for new sites
 	retryAfter = time.Hour        // after a site refused the block
+	retryBusy  = 10 * time.Minute // after a check that errors of the site got in the way of
 	// retryDisturbed is longer: the site had answered differently for a moment.
 	retryDisturbed = 24 * time.Hour
 	trialPrefix    = "towerhound-check-"
@@ -48,7 +53,11 @@ type Result struct {
 }
 
 // InPlace reports whether the block is in the file.
-func (r Result) InPlace() bool { return r.State == StateActive || r.State == StateUnchecked }
+func (r Result) InPlace() bool { return inPlace(r.State) }
+
+func inPlace(state string) bool {
+	return state == StateActive || state == StateUnchecked || state == StatePartial
+}
 
 // Manager keeps the block in the sites of the account. It is not safe for concurrent use.
 type Manager struct {
@@ -69,6 +78,7 @@ type Manager struct {
 // outcome is the last result of a file. Want is the hash of the content it belongs to: it is not tried again before Retry
 // unless the addresses or the rules of the site changed.
 type outcome struct {
+	Site  string    `json:"site"`
 	State string    `json:"state"`
 	Want  string    `json:"want"`
 	Retry time.Time `json:"retry"`
@@ -116,25 +126,45 @@ func (m *Manager) log() *slog.Logger {
 // Clean takes the block out of every file it was written to. Without a state file nothing was ever written. A file that
 // cannot be cleaned stays listed for the next call.
 func (m *Manager) Clean() error {
+	_, err := m.cleanAll()
+	return err
+}
+
+// cleanAll is Clean; it also names the sites that still have a block.
+func (m *Manager) cleanAll() ([]Result, error) {
 	s, err := m.load()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s.Token == "" && len(s.Files) == 0 {
-		return nil
+		return nil, nil
 	}
-	var errs []error
-	for path := range s.Files {
-		if err := m.cleanFile(path); err != nil {
-			errs = append(errs, err)
+	left, errs := m.cleanFiles(&s, nil)
+	if len(errs) > 0 {
+		return left, errors.Join(append(errs, m.save(s))...)
+	}
+	return nil, os.Remove(m.StateFile)
+}
+
+// cleanFiles takes the block out of the files that are not in keep and forgets them. It returns the ones where it cannot.
+func (m *Manager) cleanFiles(s *stored, keep map[string]bool) (left []Result, errs []error) {
+	for path, o := range s.Files {
+		if keep[path] {
 			continue
 		}
-		delete(s.Files, path)
+		err := m.cleanFile(path)
+		if err == nil {
+			delete(s.Files, path)
+			continue
+		}
+		errs = append(errs, err)
+		state := StateFile
+		if errors.Is(err, errDamaged) {
+			state = StateDamaged
+		}
+		left = append(left, Result{o.Site, state})
 	}
-	if len(errs) > 0 {
-		return errors.Join(append(errs, m.save(s))...)
-	}
-	return os.Remove(m.StateFile)
+	return left, errs
 }
 
 func (m *Manager) cleanFile(path string) error {
@@ -149,10 +179,11 @@ func (m *Manager) cleanFile(path string) error {
 }
 
 // Sync brings the sites in line with the addresses and says what became of each site. Without addresses nothing is left
-// in the files. It ends early once outdated returns true: there is a newer setting then.
+// in the files, and only the sites where that did not work are returned. It ends early once outdated returns true: there
+// is a newer setting then.
 func (m *Manager) Sync(ctx context.Context, addresses []string, outdated func() bool) ([]Result, error) {
 	if len(addresses) == 0 {
-		return nil, m.Clean()
+		return m.cleanAll()
 	}
 	s, err := m.load()
 	if err != nil {
@@ -187,21 +218,16 @@ func (m *Manager) Sync(ctx context.Context, addresses []string, outdated func() 
 		if known[path] {
 			continue
 		}
+		if len(known) == maxSites {
+			results = append(results, Result{site.Domain, StateSkipped})
+			continue
+		}
 		known[path] = true
 		results = append(results, Result{site.Domain, m.syncSite(ctx, &s, site, path, addresses)})
 	}
 	// Folders that are no site any more.
-	for path := range s.Files {
-		if known[path] {
-			continue
-		}
-		if err := m.cleanFile(path); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		delete(s.Files, path)
-	}
-	return results, errors.Join(append(errs, m.save(s))...)
+	left, failed := m.cleanFiles(&s, known)
+	return append(results, left...), errors.Join(append(append(errs, failed...), m.save(s))...)
 }
 
 // file is the .htaccess of a site, with every link in the path resolved; false when it is not inside the home directory.
@@ -233,12 +259,15 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 	sum := sha256.Sum256(want)
 	id := hex.EncodeToString(sum[:])
 	last := s.Files[path]
-	inPlace := bytes.Equal(want, c.content)
-	if last.Want == id && (inPlace && last.State == StateActive || time.Now().Before(last.Retry) && inPlace == (Result{State: last.State}).InPlace()) {
+	if last.State == StatePrevious && !had {
+		last = outcome{} // the site threw away what it kept
+	}
+	same := bytes.Equal(want, c.content)
+	if last.Want == id && (same && last.State == StateActive || time.Now().Before(last.Retry) && same == inPlace(last.State)) {
 		return last.State
 	}
 	settled := func(state string, retry time.Duration) string {
-		o := outcome{State: state, Want: id}
+		o := outcome{Site: site.Domain, State: state, Want: id}
 		if state != StateActive {
 			o.Retry = time.Now().Add(retry)
 		}
@@ -249,40 +278,90 @@ func (m *Manager) syncSite(ctx context.Context, s *stored, site Site, path strin
 		return state
 	}
 
-	before := m.askAll(ctx, site, "", "")
+	t := m.tester(ctx, site, "", s.Token)
+	if had && last.State == "" {
+		// The agent stopped before it had checked the block: a refusal may come from it.
+		for e, status := range t.before {
+			if status == 403 {
+				t.before[e] = 500
+			}
+		}
+	}
 	if !had {
-		if len(before) == 0 {
+		if len(t.before) == 0 {
 			return settled(StateNoAnswer, retryAfter)
 		}
-		if state := m.trial(ctx, site, filepath.Dir(path), addresses, s.Token); !(Result{State: state}).InPlace() {
+		switch state := m.trial(ctx, site, filepath.Dir(path), addresses, s.Token); {
+		case state == StateBusy:
+			return settled(state, retryBusy)
+		case !inPlace(state):
 			return settled(state, retryAfter)
 		}
 	}
-	if !inPlace {
-		s.Files[path] = outcome{Want: id}
+	if !same {
+		s.Files[path] = outcome{Site: site.Domain, Want: id}
 		if err := m.save(*s); err != nil { // nothing is written that could not be found again
 			log.Warn("cannot block addresses for this site", "err", err)
 			return StateFile
 		}
-		if err := c.replace(want); err != nil {
-			log.Warn("cannot block addresses for this site", "err", err)
-			return StateFile
+	}
+	// Without the new block the site has the one before, when that one did no harm, or none.
+	keep := had && !same && (inPlace(last.State) || last.State == StatePrevious)
+	content := c.content
+	put := func(on bool) error {
+		f, err := read(path)
+		if err != nil {
+			return err
 		}
+		if !bytes.Equal(f.content, content) {
+			return errChanged
+		}
+		next := rest
+		if on {
+			next = want
+		} else if keep {
+			next = c.content
+		}
+		switch {
+		case bytes.Equal(next, content):
+			return nil
+		case !on && !keep:
+			_, err = clean(path)
+		default:
+			err = f.replace(next)
+		}
+		if err == nil {
+			content = next
+		}
+		return err
 	}
-	state := m.check(ctx, site, "", before, s.Token)
-	if ctx.Err() != nil {
+	rounds := 1
+	if had {
+		rounds = 2 // a block that is there already only goes when it is certain
+	}
+	state, err := t.try(put, rounds)
+	switch {
+	case err != nil:
+		log.Warn("cannot block addresses for this site", "err", err)
+		return StateFile
+	case ctx.Err() != nil:
 		// Stopping: the block stays, and the next start checks it.
-		s.Files[path] = outcome{}
+		s.Files[path] = outcome{Site: site.Domain}
 		return StateUnchecked
-	}
-	if (Result{State: state}).InPlace() {
+	case state == StateBusy:
+		return settled(StateUnchecked, retryBusy)
+	case inPlace(state):
 		return settled(state, retryAfter)
+	case state == StateDisturbed && keep:
+		return settled(StatePrevious, retryDisturbed)
+	case state == StateDisturbed:
+		return settled(state, retryDisturbed)
 	}
 	if _, err := clean(path); err != nil {
 		log.Error("cannot take the block out of a site again", "err", err)
 		return StateFile
 	}
-	return settled(state, retryDisturbed)
+	return settled(state, retryAfter)
 }
 
 // trial tries the block in a folder of its own, so that a web server that does not understand it never closes the site.
@@ -303,68 +382,15 @@ func (m *Manager) trial(ctx context.Context, site Site, root string, addresses [
 	if errors.Join(os.Chmod(dir, 0o755), write("check.txt", []byte("TowerHound checks whether it can block addresses here.\n"))) != nil {
 		return StateFile
 	}
-	page := filepath.Base(dir) + "/check.txt"
-	before := m.askAll(ctx, site, page, "")
-	if write(".htaccess", render(addresses, token, true)) != nil {
+	t := m.tester(ctx, site, filepath.Base(dir)+"/check.txt", token)
+	state, err := t.try(func(on bool) error {
+		if on {
+			return write(".htaccess", render(addresses, token, true))
+		}
+		return os.Remove(filepath.Join(dir, ".htaccess"))
+	}, 1)
+	if err != nil {
 		return StateFile
-	}
-	return m.check(ctx, site, page, before, token)
-}
-
-// askAll returns the status of a page of the site wherever it answers.
-func (m *Manager) askAll(ctx context.Context, site Site, page, token string) map[Endpoint]int {
-	find := m.Endpoints
-	if find == nil {
-		find = endpoints
-	}
-	out := map[Endpoint]int{}
-	for _, e := range find(site) {
-		if status, err := ask(ctx, m.UserAgent, site.Domain, e, page, token); err == nil {
-			out[e] = status
-		}
-	}
-	return out
-}
-
-// check finds out whether a page still answers everybody else as before, and whether a blocked address is refused.
-func (m *Manager) check(ctx context.Context, site Site, page string, before map[Endpoint]int, token string) string {
-	settle := m.Settle
-	if settle == 0 {
-		settle = 2 * time.Second
-	}
-	state := StateNoEffect
-	for try := 0; try < 3; try++ {
-		if try > 0 {
-			select {
-			case <-ctx.Done():
-				return state
-			case <-time.After(settle):
-			}
-		}
-		if state = judge(before, m.askAll(ctx, site, page, ""), m.askAll(ctx, site, page, token)); (Result{State: state}).InPlace() {
-			return state
-		}
-	}
-	return state
-}
-
-// judge compares the answers before the change with those after it, without and with the token.
-func judge(before, open, blocked map[Endpoint]int) string {
-	state := StateUnchecked
-	for e, was := range before {
-		now, ok := open[e]
-		if !ok || now != was && (now == 403 || now >= 500) {
-			return StateDisturbed
-		}
-	}
-	for e := range before {
-		switch {
-		case open[e] == 403: // closed to this server anyway: nothing can be told from it
-		case blocked[e] == 403:
-			return StateActive
-		default:
-			state = StateNoEffect
-		}
 	}
 	return state
 }

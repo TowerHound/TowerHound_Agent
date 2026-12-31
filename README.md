@@ -614,7 +614,7 @@ The agent keeps a marked block at the top of the `.htaccess` in the document roo
 ```apache
 # BEGIN addresses blocked by TowerHound
 # Written by the TowerHound agent. Change the addresses in the TowerHound panel, not here.
-<If "(%{HTTP:X-TowerHound-Check} == '…' && (…)) || -R '203.0.113.7' || -R '198.51.100.0/24'">
+<If "(req_novary('X-TowerHound-Check') == '…' && (…)) || -R '203.0.113.7' || -R '198.51.100.0/24'">
 <IfModule mod_access_compat.c>
 Satisfy All
 </IfModule>
@@ -628,11 +628,18 @@ Require all denied
   (`internal/siteblock/block_apache_test.go` shows the latter on a real Apache).
 - **Your rules stay.** Nothing outside the marks is changed, and removing the last address gives the file back byte for byte;
   a file the agent created is deleted. The file is replaced in one step, keeps its permissions, and is left alone when it is
-  a link, belongs to somebody else, changed in the meantime, or when the lines between the marks were edited.
+  a link, belongs to somebody else, changed in the meantime, or when the lines between the marks were edited. When the block
+  cannot be taken out for one of these reasons, the panel names the site.
+- **Limits.** 200 addresses and 300 sites; the panel names the sites beyond that. Addresses of Cloudflare are refused, because
+  every visitor of a site behind it comes from one.
 - **Checked.** The agent first tries the block in a folder of its own (`towerhound-check-…`, gone after a moment), then in the
-  site, with requests to this server that count as blocked because they carry a random token. If the web server ignores the
-  block or answers differently, it is taken out again and the panel says so for this site. A site that does not answer on
-  this server is not touched.
+  site, with requests to this server that count as blocked because they carry a random token. The panel says "checked" only
+  when HTTP and HTTPS both refuse. A site that does not answer on this server is not touched. If the web server ignores the
+  block or the site does not work with it, the block is taken out again, or the list before is put back when that one worked.
+- **Kept under load.** A site under attack answers with errors that have nothing to do with the block. So the block is only to
+  blame when the page never answers as before while it is there and always does without it, for a site that already had a
+  block twice in a row. To find that out the block is lifted for a few seconds. Otherwise it stays, and the agent checks again
+  after ten minutes.
 - **When.** A change in the panel arrives with the next command, usually within seconds, and applies as soon as the file is
   written. Every five minutes the agent looks whether a site has replaced its file, every 30 minutes for new sites.
 - **Stays** while the agent is stopped or the API cannot be reached, like the port access rules. The agent takes the block out

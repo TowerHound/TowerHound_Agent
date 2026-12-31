@@ -229,9 +229,9 @@ type SiteBlocksInfo struct {
 	OffBy     string `json:"off_by,omitempty"`
 	Addresses int    `json:"addresses"`
 	Active    int    `json:"active"`    // sites that were seen to refuse a blocked address
-	Unchecked int    `json:"unchecked"` // sites with the block where that could not be checked
-	Failed    int    `json:"failed"`    // sites without the block
-	// Sites names the sites, those without the block first, 100 at most.
+	Unchecked int    `json:"unchecked"` // sites with the block where that could not be checked or is true in part only
+	Failed    int    `json:"failed"`    // sites without the block; while nothing is to be blocked: sites it is left in
+	// Sites names the sites, those that need attention first, 100 at most.
 	Sites []SiteBlocksSite `json:"sites"`
 }
 

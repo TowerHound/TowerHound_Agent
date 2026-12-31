@@ -2,6 +2,7 @@ package accesslog
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -55,6 +56,11 @@ var cloudflarePrefixes = prefixes(cloudflareRanges)
 
 // IsCloudflare reports whether a is a Cloudflare edge address (built-in list).
 func IsCloudflare(a netip.Addr) bool { return contains(cloudflarePrefixes, a) }
+
+// OverlapsCloudflare reports whether a network has addresses in common with Cloudflare's edge (built-in list).
+func OverlapsCloudflare(n netip.Prefix) bool {
+	return slices.ContainsFunc(cloudflarePrefixes, n.Overlaps)
+}
 
 // Client is where a request came from.
 type Client struct {

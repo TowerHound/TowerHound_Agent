@@ -182,8 +182,20 @@ func TestSiteBlocksEndToEnd(t *testing.T) {
 
 	stop = start()
 	waitInfo("blocked again", "a", func(i *api.SiteBlocksInfo) bool { return i.Active == 1 })
+	// Lines somebody changed cannot be taken out: "off" must not hide that they still block.
+	good := account.content()
+	if err := os.WriteFile(account.file, []byte(strings.Replace(good, "# Written by", "# written by", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	send(siteBlocksArgs("b", false))
-	waitInfo("switched off", "b", func(i *api.SiteBlocksInfo) bool { return !i.Enabled })
+	waitInfo("left behind", "b", func(i *api.SiteBlocksInfo) bool {
+		return !i.Enabled && i.Failed == 1 && len(i.Sites) == 1 && i.Sites[0] == api.SiteBlocksSite{Domain: "a.example", State: "hand_edits"}
+	})
+	if err := os.WriteFile(account.file, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signal(a.wakeSiteBlocks)
+	waitInfo("switched off", "b", func(i *api.SiteBlocksInfo) bool { return !i.Enabled && i.Failed == 0 && len(i.Sites) == 0 })
 	if account.content() != siteRules {
 		t.Fatalf("%q", account.content())
 	}

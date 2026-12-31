@@ -17,6 +17,8 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/accesslog"
 )
 
 const (
@@ -109,6 +111,10 @@ func checkAddress(s string) error {
 	if a.Is4In6() || !a.IsGlobalUnicast() || a.IsPrivate() {
 		return fmt.Errorf("%s is not public", s)
 	}
+	// Behind Cloudflare every visitor comes from one of these, and the agent would not notice: it asks from this server.
+	if accesslog.OverlapsCloudflare(netip.PrefixFrom(a, bits)) {
+		return fmt.Errorf("%s belongs to Cloudflare", s)
+	}
 	return nil
 }
 
@@ -122,7 +128,8 @@ func render(addresses []string, token string, created bool) []byte {
 	for i := 0; i < len(addresses); i += perSection {
 		var match []string
 		if i == 0 {
-			match = append(match, fmt.Sprintf("(%%{HTTP:%s} == '%s' && (%s))", checkHeader, token, anyAddress))
+			// novary: %{HTTP:…} would add the header to "Vary" of every answer, for visitors and caches to see.
+			match = append(match, fmt.Sprintf("(req_novary('%s') == '%s' && (%s))", checkHeader, token, anyAddress))
 		}
 		for _, a := range addresses[i:min(i+perSection, len(addresses))] {
 			match = append(match, "-R '"+a+"'")
@@ -144,7 +151,7 @@ func ownLine(s string) bool {
 	case hint, createdMark, "<IfModule mod_access_compat.c>", "Satisfy All", "</IfModule>", "Require all denied", "</If>":
 		return true
 	}
-	return strings.HasPrefix(s, `<If "-R '`) || strings.HasPrefix(s, `<If "(%{HTTP:`+checkHeader+`}`)
+	return strings.HasPrefix(s, `<If "-R '`) || strings.HasPrefix(s, `<If "(req_novary('`+checkHeader+`')`)
 }
 
 // strip returns the content without the block. created: the agent made the file.

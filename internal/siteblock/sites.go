@@ -14,7 +14,7 @@ import (
 // UAPI is cPanel's command for the account it runs in.
 const UAPI = "/usr/bin/uapi"
 
-// maxSites is the most document roots that are managed.
+// maxSites is the most document roots that are managed; the others are reported as skipped.
 const maxSites = 300
 
 // Site is a document root of the account and one of the domains it answers for.
@@ -79,7 +79,7 @@ func parseSites(b []byte) ([]Site, error) {
 	seen := map[string]bool{}
 	for _, d := range all {
 		root := filepath.Clean(d.DocumentRoot)
-		if d.Domain == "" || !filepath.IsAbs(root) || seen[root] || len(out) == maxSites {
+		if d.Domain == "" || !filepath.IsAbs(root) || seen[root] {
 			continue
 		}
 		seen[root] = true

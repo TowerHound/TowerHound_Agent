@@ -100,6 +100,7 @@ func TestCheckAddress(t *testing.T) {
 		"198.50.0.0/15": false, "0.0.0.0/0": false, "2a00::/31": false, "::/0": false,
 		"203.0.113.7/24": false, "2A00::1": false, "2a00:0::1": false, "203.0.113.007": false,
 		"10.0.0.1": false, "192.168.0.0/16": false, "127.0.0.1": false, "::1": false, "fe80::1": false, "fd00::/48": false,
+		"104.16.1.1": false, "162.158.0.0/16": false, "103.21.0.0/16": false, "2606:4700::/32": false, "2a06:98c0:1::1": false, // Cloudflare
 		"224.0.0.1": false, "0.0.0.0": false, "::ffff:203.0.113.7": false, "fe80::1%eth0": false,
 		"203.0.113.7'": false, "203.0.113.7\n</If>": false, "": false, "example.com": false, " 203.0.113.7": false,
 	} {

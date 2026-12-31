@@ -138,6 +138,18 @@ func TestBlockOnARealApache(t *testing.T) {
 		t.Errorf("full list: %d %d", blocked, other)
 	}
 
+	// Nothing of the block shows in the answers.
+	res, err := http.Get(url) // #nosec G107
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	for name, values := range res.Header {
+		if v := strings.ToLower(name + strings.Join(values, " ")); strings.Contains(v, "towerhound") {
+			t.Errorf("%s: %s", name, values)
+		}
+	}
+
 	// The token counts as a blocked address, over IPv4 and IPv6; a wrong one does not.
 	for _, host := range []string{v4, v6} {
 		for token, want := range map[string]int{testToken: 403, strings.Repeat("f", 32): 200, "": 200} {
