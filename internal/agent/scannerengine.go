@@ -230,7 +230,7 @@ func (a *Agent) refreshScanner(ctx context.Context) {
 // empty if they are fine.
 func ScanFixWarning(res *engine.EnsureResult) string {
 	if res.ScanFix == engine.ScanFixUnknown {
-		return "scans of this scanner engine can miss infected files; files that were changed on this server were not corrected"
+		return "scans of this scanner engine can miss infected files; files that were locked or changed on this server were not corrected"
 	}
 	return ""
 }

@@ -90,8 +90,13 @@ still run there and moves the quarantine to the backup directory.
 means "upgrade required but `--no-upgrade` was given".
 
 A bundle can correct program files without a new engine version. `setup ensure` then also replaces those files in an
-engine of the same version, whoever installed it, and keeps the replaced ones next to them as `*.before-towerhound`. It
-leaves files that somebody changed; `scan_fix` in the result is then `unknown`, which `scanner ensure` prints as a warning.
+engine of the same version, whoever installed it, and keeps the replaced ones next to them as `*.before-towerhound`. The
+corrected files need each other: if somebody changed one of them, or one cannot be replaced (`chattr +i`), all stay as they
+are, and `scan_fix` in the result is `unknown`, which `scanner ensure` prints as a warning.
+
+A scan that cannot write its temporary files, for example on a full disk, ends as `failed` with exit code 3 and never as
+complete. The real-time check then uses the hits found so far and treats the other files as not checked.
+
 A self-update replaces only the agent, so after the first heartbeat of a new version the running agent calls
 `setup ensure --no-upgrade --refresh` once: it changes no settings and no schedule, installs no missing engine (`absent`),
 and waits while a user install is in use (`busy`, tried again every 10 minutes).

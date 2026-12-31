@@ -411,7 +411,9 @@ func (p *pipeline) check(ctx context.Context, items []item, l lane) {
 		p.hits(hits)
 		return
 	}
-	p.failed(ctx, copied, l, err)
+	// What was found before the engine failed counts; the other files are not checked.
+	p.hits(hits)
+	p.failed(ctx, slices.DeleteFunc(copied, func(it item) bool { return slices.Contains(hits, it) }), l, err)
 }
 
 // copy puts copies of the files into dir, named by their place in the returned list, until limit bytes are reached. The
@@ -445,25 +447,27 @@ func (p *pipeline) copy(items []item, dir string, limit int64) (copied, rest []i
 
 func copyName(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("%06d", i)) }
 
-// scan runs the engine on the copies in dir and returns the files with hits.
+// scan runs the engine on the copies in dir and returns the files with hits. With an error these are the ones found until
+// then, and nothing is known about the others.
 func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) ([]item, error) {
 	paths := make([]string, len(copied))
 	for i := range copied {
 		paths[i] = copyName(dir, i)
 	}
 	work := filepath.Join(p.dir, l.name)
+	// Not the hits of an earlier round, should this one end before the engine starts.
+	if err := os.RemoveAll(filepath.Join(work, "sess")); err != nil {
+		return nil, err
+	}
 	_, out, err := p.launchList(ctx, "check-", paths, job{
 		kind: "check", args: []string{"--hook-scan", "-co", overrides(l.workers), "-f"}, timeout: min(l.timeout, 2*time.Minute+time.Duration(len(copied))*time.Second/2),
 		memory: checkMemory, weight: l.weight, nice: l.nice, private: []string{"tmp", "sess"}, work: work, offline: true, silent: true,
 	})
 	hit, ok := verdict(out)
-	if !ok {
-		if err == nil {
-			err = errNoVerdict
-		}
-		return nil, err
+	if err == nil && !ok {
+		err = errNoVerdict
 	}
-	if !hit {
+	if err == nil && !hit {
 		return nil, nil
 	}
 	var hits []item
@@ -474,10 +478,10 @@ func (p *pipeline) scan(ctx context.Context, dir string, copied []item, l lane) 
 			hits = append(hits, copied[i])
 		}
 	}
-	if len(hits) == 0 {
+	if err == nil && len(hits) == 0 {
 		return copied, nil // the scan on record tells which
 	}
-	return hits, nil
+	return hits, err
 }
 
 var errNoVerdict = errors.New("the scanner engine gave no result")

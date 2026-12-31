@@ -26,6 +26,9 @@ const (
 	CodeTimeout     = "timeout"
 )
 
+// exitIncomplete is the exit code of a scan that could not write its temporary files, for example on a full disk.
+const exitIncomplete = 3
+
 // Timeouts per action (protocol §6.4). Scans only start within theirs and go on in the background; on a busy server even
 // that takes a while at their low priority.
 var Timeouts = map[string]time.Duration{
@@ -229,9 +232,12 @@ func (x *Executor) run(ctx context.Context, id string, v *Validated) Outcome {
 		out.ExitCode = &code
 	}
 	if err != nil {
-		if code < 0 {
+		switch {
+		case code < 0:
 			out.Failure = reject(CodeExecError, "the scanner engine was terminated by a signal")
-		} else {
+		case code == exitIncomplete:
+			out.Failure = reject(CodeExitNonzero, "the scan failed and did not check all files; the server may be out of disk space")
+		default:
 			out.Failure = reject(CodeExitNonzero, "the scanner engine exited with code %d", code)
 		}
 	}

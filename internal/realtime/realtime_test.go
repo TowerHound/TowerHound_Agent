@@ -245,6 +245,7 @@ type fakeLauncher struct {
 	checks [][]string
 	found  [][]string
 	broken bool
+	full   bool // no disk space: the engine stops after it has found something
 	block  chan struct{}
 	site   string                     // no check may see a path in it
 	lists  map[string]map[string]bool // files with hits by list: what the scans on record found
@@ -312,11 +313,17 @@ func (f *fakeLauncher) run(ctx context.Context, j job) ([]byte, error) {
 	if f.broken || strings.Contains(strings.Join(contents, "\n"), "poison") {
 		return nil, errors.New("engine failed")
 	}
+	if len(hits) == 0 && f.full {
+		return []byte("1 scanner: OK\n"), errors.New("exit status 3")
+	}
 	if len(hits) == 0 {
 		return []byte("1 scanner: OK\n"), nil
 	}
 	os.MkdirAll(filepath.Join(j.work, "sess"), 0o700)
 	os.WriteFile(filepath.Join(j.work, "sess", "hook.hits.log"), []byte(strings.Join(hits, "\n")+"\n"), 0o600)
+	if f.full {
+		return []byte("2 scanner: ERROR no_space\n"), errors.New("exit status 3")
+	}
 	return []byte("0 scanner: sig " + list[0] + "\n"), nil
 }
 
@@ -769,6 +776,48 @@ func TestBrokenEngineStops(t *testing.T) {
 	waitFor(t, "catch-up", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(b.lost) == 1 })
 	if _, _, rounds, _ := b.f.snapshot(); rounds > 3*(maxFailing+1) || !b.isFailing() {
 		t.Fatalf("%d rounds", rounds)
+	}
+}
+
+// A check that ends with an error says nothing about the files without a hit, whatever its output.
+func TestFilesOfAFailedCheckAreNotClean(t *testing.T) {
+	b := newPipeBench(t)
+	b.f.full = true
+	b.start(t)
+	for i := range 20 {
+		b.write("a", fmt.Sprintf("%d.php", i))
+	}
+	bad := b.write("a", "bad.php")
+	waitFor(t, "report", func() bool { _, found, _, _ := b.f.snapshot(); return slices.Contains(found, bad) })
+	waitFor(t, "catch-up", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(b.lost) > 0 })
+	st := b.snapshot()
+	if st.Checked != 0 || !b.isFailing() {
+		t.Fatalf("files of failed checks were taken for clean: %+v", st)
+	}
+	_, found, _, _ := b.f.snapshot()
+	if len(found) != 1 || st.Hits != 1 {
+		t.Fatalf("reported: %v, %d hits", found, st.Hits)
+	}
+}
+
+// Without space for the list of files the engine does not even start. What the last round found is no result of this one.
+func TestHitsOfAnEarlierRoundAreNotUsed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write everywhere")
+	}
+	b := newPipeBench(t)
+	l := lane{name: "quick", workers: 1, timeout: time.Minute}
+	dir := filepath.Join(b.dir, l.name, "files")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(copyName(dir, 0), []byte("bad"), 0o600)
+	files := []item{{account: "a", path: "/a/1.php"}}
+	if hits, err := b.scan(t.Context(), dir, files, l); err != nil || len(hits) != 1 {
+		t.Fatalf("%v, %v", hits, err)
+	}
+	os.Chmod(b.dir, 0o500)
+	defer os.Chmod(b.dir, 0o700)
+	if hits, err := b.scan(t.Context(), dir, files, l); err == nil || len(hits) != 0 {
+		t.Fatalf("%v, %v", hits, err)
 	}
 }
 
