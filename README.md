@@ -725,8 +725,8 @@ directory of the home directory instead (inotify). Queues, rounds, reports and c
   a run that takes too long is killed with everything it started. It works in a directory of links to the installed engine with
   temporary files of its own (`~/.towerhound/var/realtime/*/engine`), so it does not get in the way of the daily scan.
 - **Not watched** are directories the account cannot read and network file systems; both are reported.
-- If the agent stops, nothing is watched until `supervise` has started it again (within a minute); the files changed
-  meanwhile are checked then.
+- If the agent stops, nothing is watched until `supervise` has started it again (within a minute); the next catch-up scan
+  checks the files changed meanwhile.
 
 ## Port access rules (firewall)
 
