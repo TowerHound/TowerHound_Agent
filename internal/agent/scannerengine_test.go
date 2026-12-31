@@ -230,6 +230,13 @@ func TestRefreshScanner(t *testing.T) {
 	newAgent := func() *Agent {
 		return &Agent{Paths: paths, EngineBundle: o, state: st, startedAt: time.Now(), Log: slog.New(slog.NewTextHandler(&logged, nil))}
 	}
+	// The recorded contact has whole seconds; an agent that starts in the next one has not had any yet.
+	contact := func(a *Agent) *Agent {
+		if err := st.Update(func(s *state.State) { s.LastHeartbeatAt = a.startedAt.Unix() }); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
 	ctx := context.Background()
 	const result = `{"action":%q,"version":"2.0.1","previous_version":"2.0.1","installed_by_bundle":false,"engine_dir":"/e","engine_bin":"/e/bin","scan_fix":%q,"settings_changed":{}}`
 
@@ -240,7 +247,7 @@ func TestRefreshScanner(t *testing.T) {
 	if c := called(); c[0] != "" {
 		t.Fatalf("setup ran before the first heartbeat: %q", c)
 	}
-	st.Update(func(s *state.State) { s.LastHeartbeatAt = time.Now().Unix() })
+	contact(a)
 
 	says(`{"action":"busy"}`)
 	a.refreshScanner(ctx)
@@ -266,14 +273,14 @@ func TestRefreshScanner(t *testing.T) {
 	}
 	called()
 	a.refreshScanner(ctx)
-	newAgent().refreshScanner(ctx) // the next start with the same bundle
+	contact(newAgent()).refreshScanner(ctx) // the next start with the same bundle
 	if c := called(); c[0] != "" {
 		t.Fatalf("setup ran again for the same bundle: %q", c)
 	}
 
 	// A failure is tried again later; an engine whose files were changed is left alone with a warning, once.
 	writeScannerMeta(paths, ScannerMeta{Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1})
-	a = newAgent()
+	a = contact(newAgent())
 	says(`{"action":"nonsense"}`)
 	a.refreshScanner(ctx)
 	if a.refreshDone || !a.refreshAt.After(time.Now()) || readScannerMeta(paths).BundleSHA256 != "old" {
@@ -292,13 +299,13 @@ func TestRefreshScanner(t *testing.T) {
 
 	// Without a record the agent did not set the engine up; without an engine there is nothing to do.
 	os.Remove(paths.ScannerMetaFile())
-	newAgent().refreshScanner(ctx)
+	contact(newAgent()).refreshScanner(ctx)
 	if c := called(); c[0] != "" {
 		t.Fatalf("setup ran without a record: %q", c)
 	}
 	writeScannerMeta(paths, ScannerMeta{BundleSHA256: "old", EnsuredAt: 1})
 	says(`{"action":"absent"}`)
-	a = newAgent()
+	a = contact(newAgent())
 	a.refreshScanner(ctx)
 	if !a.refreshDone || readScannerMeta(paths).BundleSHA256 != "old" {
 		t.Fatal("missing engine")
