@@ -16,11 +16,12 @@ from the panel.
   (`cmd/towerhound-agent/main_test.go`). It makes HTTPS requests to the API and downloads its signed updates from
   `https://get.towerhound.com` (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). The scanner engine
   downloads its malware signatures over HTTPS from their provider; the agent's proxy setting does not cover that.
-- **There is no generic command execution capability, and there never will be.** The agent accepts eleven
+- **There is no generic command execution capability, and there never will be.** The agent accepts twelve
   commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
   its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`),
-  one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`) and one for the
-  [known bad addresses](#known-bad-addresses) (`ip_list`). It invokes the engine without a shell, with a
+  one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`), one for the
+  [known bad addresses](#known-bad-addresses) (`ip_list`) and one for
+  [addresses blocked without root](#blocked-addresses-without-root-cpanel) (`site_blocks`). It invokes the engine without a shell, with a
   fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
   this repository.
 - **The API is not trusted.** Every command is checked for its signature against an embedded public key, the target
@@ -153,6 +154,9 @@ falls back to the previous binary's `supervise` when the installed binary cannot
 are scanned. Requirements: the `crontab` command (cron jobs enabled for the account) and a home directory path made of
 letters, digits and `. _ - /`. Uninstall works the same way without `sudo`.
 
+There is no firewall to change without root. On a cPanel account single addresses can be blocked in the sites instead, see
+[Blocked addresses without root](#blocked-addresses-without-root-cpanel).
+
 ## Releases and self-update
 
 A release is a manifest (`internal/release`) listing the binaries with their URL, size and SHA-256, signed with an
@@ -234,7 +238,7 @@ The agent does not accept `http://` URLs; put TLS in front of a local API when t
 | `firewall status [--json]` | Port access rules: confirmed and pending revision, rollback countdown, whether the `inet towerhound` table is loaded, restores after drift, host firewalls found; whether the [known bad addresses](#known-bad-addresses) are blocked, the date and the sources of the list. |
 | `firewall off` / `firewall on` | Emergency switch: `off` removes the `inet towerhound` table and all blocked addresses (`inet towerhound_auto`, `inet towerhound_list`) and keeps them removed, whatever the panel says, until `on`. |
 | `firewall guard --revision N --stage auto\|user` | Internal: run by the transient rollback timer; restores the last confirmed rule set if revision N is still unconfirmed. |
-| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (in user mode also after a setup that failed halfway; a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). An engine that was already on the server, and its quarantine, are left in place. |
+| `uninstall --yes [--keep-scanner]` | Calls `POST /deregister` (`purge_scanner` = the engine will be removed), stops the service if present, removes the scanner engine **only if the agent installed it** (in user mode also after a setup that failed halfway; a non-empty quarantine is first copied to `/var/backups/towerhound/quarantine-<UTC time>`), then removes the agent files, the systemd unit and the installed binary (including `.prev`). In user mode it first takes the [blocked addresses](#blocked-addresses-without-root-cpanel) out of the sites. An engine that was already on the server, and its quarantine, are left in place. |
 | `version` | Version (and a warning for `dev` builds). |
 
 Global flags: `--config-dir` (`/etc/towerhound`), `--state-dir` (`/var/lib/towerhound`), `--log-level`; environment
@@ -264,6 +268,8 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/ips-state.json` (0600) | Attack scoring: the running decisions, those waiting for delivery, earlier offences (30 days), the circuit breaker; removed when the scoring is off. Not a list to load: nobody is blocked after a restart |
 | `/var/lib/towerhound/ip-list-policy.json` (0600) | [Known bad addresses](#known-bad-addresses): the setting as received from the panel with the addresses it never applies to, bound to the agent ID |
 | `/var/lib/towerhound/ip-list.json` (0600) | The signed list of known bad addresses; when it is switched off only the number of its version stays |
+| `~/.towerhound/var/site-blocks-policy.json` (0600) | User mode, [blocked addresses](#blocked-addresses-without-root-cpanel): the setting as received from the panel, bound to the agent ID |
+| `~/.towerhound/var/site-blocks.json` (0600) | User mode: the `.htaccess` files that hold a block, with the last result of each, and the token of the self-check |
 | `/var/lib/towerhound/realtime.json` (0600) | [Real-time protection](#real-time-protection): the setting as received from the panel, bound to the agent ID, and the last state |
 | `/var/lib/towerhound/realtime/` (0700) | File lists, copies of changed files and working directories of the running rounds, state of the catch-up scans |
 | `/var/lib/towerhound/revoked` | Present if the identity was revoked; while it exists `run` exits with 78 |
@@ -597,6 +603,52 @@ WordPress sites with the TowerHound plugin can use.
 It needs what the [port access rules](#port-access-rules-firewall) need, the permission `firewall_apply` in `policy.toml` and
 `[firewall] enabled`.
 
+## Blocked addresses without root (cPanel)
+
+Optional, off by default. On a cPanel account the agent runs in without root ([user mode](#user-mode-no-root)) it blocks the
+addresses and networks a person entered in the panel, 200 at most, with a signed `site_blocks` command (protocol §23). It
+does so for the **sites** only: ports, the firewall, SSH, mail and the panel of the host are out of reach for an account.
+
+The agent keeps a marked block at the top of the `.htaccess` in the document root of every site of the account:
+
+```apache
+# BEGIN addresses blocked by TowerHound
+# Written by the TowerHound agent. Change the addresses in the TowerHound panel, not here.
+<If "(%{HTTP:X-TowerHound-Check} == '…' && (…)) || -R '203.0.113.7' || -R '198.51.100.0/24'">
+<IfModule mod_access_compat.c>
+Satisfy All
+</IfModule>
+Require all denied
+</If>
+# END addresses blocked by TowerHound
+```
+
+- **Nobody else notices.** The web server applies `<If>` last and only to the visitors it matches. `Deny from` and
+  `Require not ip` depend on the rules around them: they can fail to block, or open a folder that was closed
+  (`internal/siteblock/block_apache_test.go` shows the latter on a real Apache).
+- **Your rules stay.** Nothing outside the marks is changed, and removing the last address gives the file back byte for byte;
+  a file the agent created is deleted. The file is replaced in one step, keeps its permissions, and is left alone when it is
+  a link, belongs to somebody else, changed in the meantime, or when the lines between the marks were edited.
+- **Checked.** The agent first tries the block in a folder of its own (`towerhound-check-…`, gone after a moment), then in the
+  site, with requests to this server that count as blocked because they carry a random token. If the web server ignores the
+  block or answers differently, it is taken out again and the panel says so for this site. A site that does not answer on
+  this server is not touched.
+- **When.** A change in the panel arrives with the next command, usually within seconds, and applies as soon as the file is
+  written. Every five minutes the agent looks whether a site has replaced its file, every 30 minutes for new sites.
+- **Stays** while the agent is stopped or the API cannot be reached, like the port access rules. The agent takes the block out
+  when it is switched off in the panel, when `policy.toml` says `[firewall] enabled = false` or does not permit
+  `firewall_apply`, when the server is removed from the panel, and on `uninstall`.
+- **Behind a proxy or CDN** the web server sees the proxy's address, unless the host restores the visitor's. Pages a cache in
+  front of the web server hands out are not covered either.
+
+Not available without root, on purpose:
+
+- **Known bad addresses.** The web server reads `.htaccess` again for every request. The list has thousands of ranges; 5,000 of
+  them made a request about 12 ms slower in a test with Apache 2.4.66, 200 less than 1 ms.
+- **Automatic blocking.** [Attack scoring](#attack-scoring-and-blocking) can list the attacking addresses, but it does not
+  block them. The agent cannot read the configuration of the web server and so cannot tell a visitor's address from that of
+  a proxy, and on shared hosts the lines of the access log can arrive hours late.
+
 ## Real-time protection
 
 Files that are written or moved into the sites are scanned within about a minute. The panel switches it on per server; the
@@ -805,6 +857,7 @@ already had it enabled keeps it).
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
 | `internal/realtime` | Real-time protection: kernel events, moved directories, queues, rounds of the scanner engine, catch-up scans |
 | `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
+| `internal/siteblock` | Addresses blocked in the `.htaccess` files of a cPanel account without root: the block, safe replacement of the file, the sites, the self-check |
 | `internal/trust` | Embedded public keys (production / `dev`) |
 | `internal/release` | Release manifest, envelope and signature check (§8), semver ordering |
 | `internal/update` | Self-update: download, checks, `.new`/`.prev` swap, rollback guard (systemd transient timer) |

@@ -187,6 +187,8 @@ type StatusInfo struct {
 	AttackScoring string `json:"attack_scoring"`
 	// Realtime is the last state of real-time protection (protocol §22).
 	Realtime string `json:"realtime"`
+	// SiteBlocks is the setting of the addresses blocked in the sites of a hosting account (protocol §23).
+	SiteBlocks string `json:"site_blocks"`
 	// Self-update: an installed update waiting for its first heartbeat, and the last attempt.
 	UpdatePending     *update.Pending    `json:"update_pending,omitempty"`
 	UpdateLastAttempt *api.UpdateAttempt `json:"update_last_attempt,omitempty"`
@@ -206,6 +208,7 @@ func Status(paths config.Paths, devBuild bool) (*StatusInfo, error) {
 	si.Policy, si.LocalPolicy, si.MetricsLocal = pol.Info(), pol.Local(), pol.Metrics
 	si.AttackScoring = ipsStatus(paths, cfg.AgentID, pol)
 	si.Realtime = realtimeStatus(paths, cfg.AgentID, pol)
+	si.SiteBlocks = siteBlocksStatus(paths, cfg.AgentID, pol)
 	if k, err := identity.Load(paths.KeyFile()); err == nil {
 		si.KeyFingerprint = k.Fingerprint()
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -239,10 +242,10 @@ type UninstallOptions struct {
 	QuarantineBackupDir string         // QuarantineBackupDir() if empty
 }
 
-// Uninstall sends deregister to the API (continues even if it fails), stops the service, removes the scanner engine
-// if the agent installed it (scannerInstalledByAgent; a non-empty quarantine is copied aside first) and
-// removes the agent's own files. An engine that was already on the server is left in place. The unit file and the
-// installed binary are removed by RemoveProgram (the `uninstall` command runs it afterwards).
+// Uninstall sends deregister to the API (continues even if it fails), stops the service, takes the blocked addresses out
+// of the sites, removes the scanner engine if the agent installed it (scannerInstalledByAgent; a non-empty quarantine is
+// copied aside first) and removes the agent's own files. An engine that was already on the server is left in place. The
+// unit file and the installed binary are removed by RemoveProgram (the `uninstall` command runs it afterwards).
 func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log *slog.Logger) error {
 	cfg, err := config.LoadAgent(paths.AgentFile())
 	if err != nil {
@@ -263,6 +266,10 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 		}
 	}
 	stopService(ctx, paths, log)
+	// Before the agent files go: afterwards nothing knows any more which files have blocked addresses in them.
+	if err := SiteBlocker(paths, log).Clean(); err != nil {
+		return fmt.Errorf("agent files kept; take the lines between the TowerHound marks out by hand and run uninstall again: %w", err)
+	}
 	if purge {
 		// Before the agent files go: a failure leaves scanner.json in place so uninstall can be retried.
 		if err := removeScanner(ctx, paths, o.Engine, o.QuarantineBackupDir, log); err != nil {

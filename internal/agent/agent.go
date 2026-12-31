@@ -30,6 +30,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/siteblock"
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
 	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
@@ -72,6 +73,8 @@ type Agent struct {
 	SSHHost sshlog.Host
 	// Firewall manages the port access rules (protocol §17); nil in user mode.
 	Firewall *firewall.Manager
+	// SiteBlocks blocks addresses in the sites of a hosting account (protocol §23); nil as root.
+	SiteBlocks *siteblock.Manager
 	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
 	AppsDelay time.Duration
 	// EngineBundle is the scanner engine bundle to keep the engine up to; the zero value is the embedded one (tests).
@@ -121,6 +124,11 @@ type Agent struct {
 	ipListNow    api.IPListInfo // what the loop found last
 	ipList       ipListState    // used by its loop only
 
+	// Addresses blocked in the sites (§23, siteblocks.go).
+	siteBlocksPolicy atomic.Pointer[siteblock.Policy] // last setting from the panel; nil without one
+	siteBlocksMu     sync.Mutex
+	siteBlocksNow    api.SiteBlocksInfo // what the loop found last
+
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
 	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
@@ -156,8 +164,10 @@ type Agent struct {
 	wakeApps      chan struct{}
 	wakeIPList    chan struct{}
 	wakeRealtime  chan struct{}
-	cancel        context.CancelCauseFunc
-	revokeOnce    sync.Once
+
+	wakeSiteBlocks chan struct{}
+	cancel         context.CancelCauseFunc
+	revokeOnce     sync.Once
 }
 
 func signal(ch chan struct{}) {
@@ -184,6 +194,7 @@ func sleep(ctx context.Context, d time.Duration, wake <-chan struct{}) bool {
 func (a *Agent) Run(ctx context.Context) error {
 	if b, err := os.ReadFile(a.Paths.RevokedFile()); err == nil {
 		a.Log.Error("this server was removed from the panel; to reconnect run `towerhound-agent enroll --token … --reinstall`", "revoked", string(b))
+		a.cleanSites()
 		return ErrRevoked
 	}
 	if a.Runner == nil {
@@ -212,6 +223,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.realtimeState, a.realtimeReason = realtime.StateOff, ""
 	a.loadIPSPolicy()
 	a.loadIPList()
+	a.loadSiteBlocks()
+	a.wakeSiteBlocks = make(chan struct{}, 1)
 	a.intervals = api.DefaultIntervals
 	a.startedAt = time.Now()
 	a.contact.Store(&a.startedAt)
@@ -243,6 +256,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop, a.ipListLoop)
 	}
+	if a.SiteBlocks != nil {
+		loops = append(loops, a.siteBlocksLoop)
+	}
 	var wg sync.WaitGroup
 	for _, loop := range loops {
 		wg.Add(1)
@@ -251,6 +267,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	wg.Wait()
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, ErrRevoked):
+		a.cleanSites()
 		return ErrRevoked
 	case errors.Is(cause, ErrRestartForUpdate):
 		return ErrRestartForUpdate
@@ -358,7 +375,9 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	pol := policy.Load(a.Paths.PolicyFile())
 	a.setMetricsPolicy(pol.Metrics)
 	a.ipsAllowed.Store(pol.IPSEnabled)
-	a.ipsMayBlock.Store(pol.Permits(policy.FirewallApply))
+	if may := pol.Permits(policy.FirewallApply); a.ipsMayBlock.Swap(may) != may {
+		signal(a.wakeSiteBlocks)
+	}
 	a.setAppsPolicy(pol.Apps)
 	a.setRealtimePolicy(pol)
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
@@ -386,6 +405,9 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	if a.Firewall != nil {
 		req.Firewall, fwSeq = a.Firewall.Info(ctx)
 		req.IPList = a.ipListInfo()
+	}
+	if a.SiteBlocks != nil {
+		req.SiteBlocks = a.siteBlocksInfo()
 	}
 	var decisions ips.Delivery
 	req.IPS, decisions = a.ipsInfo(ctx)
@@ -620,6 +642,10 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	}
 	if v.Action == policy.IPList {
 		a.handleIPList(ctx, p.ID, v, now.Unix())
+		return
+	}
+	if v.Action == policy.SiteBlocks {
+		a.handleSiteBlocks(ctx, p.ID, v, now.Unix())
 		return
 	}
 	// 10. scanner engine.

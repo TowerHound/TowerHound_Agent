@@ -42,13 +42,16 @@ const (
 	// IPList switches the list of known bad addresses on or off (§21). It is not listed in the allow list either:
 	// switching it on needs the permission for FirewallApply, switching it off nothing.
 	IPList = "ip_list"
+	// SiteBlocks sets the addresses blocked in the .htaccess files of an account without root (§23). It is not listed in
+	// the allow list either and follows the same rule as IPList.
+	SiteBlocks = "site_blocks"
 )
 
 // Actions is the allow list of policy.toml, in agent protocol order.
 var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply}
 
 // Commands is every action the agent accepts.
-var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList}
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList, SiteBlocks}
 
 // Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
 var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
@@ -103,6 +106,8 @@ enabled = true
 # Port access rules (IP / country) and blocked addresses (attacking and known bad ones). false: the agent removes its
 # nftables tables (inet towerhound, inet towerhound_auto, inet towerhound_list), loads no rules and blocks nobody, whatever
 # the panel says. "towerhound-agent firewall off" does the same until "towerhound-agent firewall on".
+# Without root (hosting account) this is the switch for the addresses blocked in the .htaccess files of the sites: false
+# takes them out again.
 [firewall]
 enabled = true
 
@@ -459,8 +464,8 @@ func (p Policy) Permits(action string) bool {
 	switch action {
 	case FirewallRollback:
 		return true
-	case IPList:
-		return true // command.Checker asks for FirewallApply when it switches the list on
+	case IPList, SiteBlocks:
+		return true // command.Checker asks for FirewallApply when it switches them on
 	case IPSPolicy:
 		return true // the mode decides: command.Checker rejects anything but "off" while IPSEnabled is false
 	case FirewallConfirm:

@@ -92,6 +92,14 @@ func (p Paths) IPListPolicyFile() string { return filepath.Join(p.StateDir, "ip-
 // IPListFile is the signed list of known bad addresses (protocol §21).
 func (p Paths) IPListFile() string { return filepath.Join(p.StateDir, "ip-list.json") }
 
+// SiteBlocksPolicyFile is the last site_blocks received from the panel (protocol §23).
+func (p Paths) SiteBlocksPolicyFile() string {
+	return filepath.Join(p.StateDir, "site-blocks-policy.json")
+}
+
+// SiteBlocksFile lists the .htaccess files with blocked addresses (protocol §23).
+func (p Paths) SiteBlocksFile() string { return filepath.Join(p.StateDir, "site-blocks.json") }
+
 // RealtimeFile holds the real-time protection setting and its last state.
 func (p Paths) RealtimeFile() string { return filepath.Join(p.StateDir, "realtime.json") }
 

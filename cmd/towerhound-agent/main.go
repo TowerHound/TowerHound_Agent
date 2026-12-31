@@ -248,7 +248,9 @@ func cmdRun(ctx context.Context, paths config.Paths, args []string, stderr io.Wr
 			return update.Systemd{}.ScopeArgv("towerhound-command-"+strings.ToLower(id), background, argv)
 		}
 	}
-	if !config.UserMode() {
+	if config.UserMode() {
+		a.SiteBlocks = agent.SiteBlocker(paths, log)
+	} else {
 		a.Firewall = firewallManager(paths, client.FirewallGeo, log)
 	}
 	if err := a.Run(ctx); errors.Is(err, agent.ErrRevoked) {
@@ -406,6 +408,9 @@ func cmdStatus(paths config.Paths, args []string, stdout, stderr io.Writer) int 
 	fmt.Fprintf(stdout, "  Metrics:      %s, %d batches pending (%d bytes)\n", plan, si.MetricsPending, si.MetricsPendingSize)
 	fmt.Fprintf(stdout, "  Attack scoring: %s\n", si.AttackScoring)
 	fmt.Fprintf(stdout, "  Real-time:    %s\n", si.Realtime)
+	if si.UserMode {
+		fmt.Fprintf(stdout, "  Site blocks:  %s\n", si.SiteBlocks)
+	}
 	return 0
 }
 
