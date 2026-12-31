@@ -16,6 +16,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/state"
 )
 
 // SystemdDropIn gives the agent's systemd unit (ProtectSystem=full) write access to the engine directory, which
@@ -48,6 +49,7 @@ func engineOptions(paths config.Paths, o engine.Options) engine.Options {
 	if o.Prefix == "" && config.UserMode() {
 		o.Prefix = UserScannerDir()
 	}
+	o.Ours = readScannerMeta(paths).InstalledByTowerHound
 	return o
 }
 
@@ -149,6 +151,92 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)
 	}
 	return res, nil
+}
+
+const (
+	refreshBusyRetry   = 10 * time.Minute // a scan was running
+	refreshFailedRetry = time.Hour
+	refreshWithin      = 10 * time.Minute
+)
+
+// refreshScanner brings the scanner engine up to the bundle in this binary. A self-update replaces only the agent, and
+// `scanner ensure` runs with the installer, so without this a server that updates itself would keep the engine files of
+// the bundle it was installed with. It runs once per bundle, after the first heartbeat (an update that fails is rolled
+// back before that), and between commands, so that no scan from the panel starts meanwhile. It installs no missing engine
+// and changes no settings.
+func (a *Agent) refreshScanner(ctx context.Context) {
+	if a.refreshDone || time.Now().Before(a.refreshAt) {
+		return
+	}
+	o := a.EngineBundle
+	if o.Bundle == nil && !engine.Embedded() {
+		a.refreshDone = true
+		return
+	}
+	var contact int64
+	a.state.View(func(s state.State) { contact = s.LastHeartbeatAt })
+	if contact < a.startedAt.Unix() {
+		return
+	}
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
+	want := o.ExpectedSHA256
+	if want == "" {
+		want = engine.Pinned().SHA256
+	}
+	meta := readScannerMeta(a.Paths)
+	if meta.EnsuredAt == 0 || meta.BundleSHA256 == want {
+		a.refreshDone = true // not set up by the agent, or up to date
+		return
+	}
+	out, err := os.OpenFile(a.Paths.ScannerSetupLog(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err == nil {
+		defer out.Close()
+		o.Stderr = out
+	}
+	o = engineOptions(a.Paths, o)
+	o.Refresh, o.Timeout = true, refreshWithin
+	res, err := engine.Ensure(ctx, o, true, nil)
+	switch {
+	case ctx.Err() != nil:
+		return
+	case errors.Is(err, engine.ErrUpgradeRequired):
+		a.refreshDone = true
+		a.Log.Warn("the scanner engine is too old for this agent; run `towerhound-agent scanner ensure`", "err", err)
+		return
+	case err != nil:
+		a.refreshAt = time.Now().Add(refreshFailedRetry)
+		a.Log.Warn("could not bring the scanner engine up to date", "err", err, "log", a.Paths.ScannerSetupLog(), "retry_in", refreshFailedRetry)
+		return
+	case res.Action == engine.ActionBusy:
+		a.refreshAt = time.Now().Add(refreshBusyRetry)
+		a.Log.Info("the scanner engine is in use; it is brought up to date later", "retry_in", refreshBusyRetry)
+		return
+	case res.Action == engine.ActionAbsent:
+		a.refreshDone = true
+		return
+	}
+	a.refreshDone = true
+	meta.Version, meta.BundleSHA256, meta.EnsuredAt = res.Version, want, time.Now().Unix()
+	if err := writeScannerMeta(a.Paths, meta); err != nil {
+		a.Log.Warn("cannot update the scanner engine record", "file", a.Paths.ScannerMetaFile(), "err", err)
+	}
+	a.Log.Info("scanner engine checked against this agent's bundle", "action", res.Action)
+	if w := ScanFixWarning(res); w != "" {
+		a.Log.Warn(w)
+	}
+}
+
+// ScanFixWarning says that scans of the engine can miss infected files because its program files were left as they are;
+// empty if they are fine.
+func ScanFixWarning(res *engine.EnsureResult) string {
+	switch res.ScanFix {
+	case engine.ScanFixNotOurs:
+		return "scans of this scanner engine can miss infected files; it was not installed by TowerHound, so its files were not corrected"
+	case engine.ScanFixUnknown:
+		return "scans of this scanner engine can miss infected files; its files were changed on this server, so they were not corrected"
+	}
+	return ""
 }
 
 // ignoreEngineDir keeps the engine's own files out of its scans, and nothing else (scanner.Engine.IgnoreOwnDir). bundle is

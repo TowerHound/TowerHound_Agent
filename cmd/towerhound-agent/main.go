@@ -472,6 +472,9 @@ func cmdScanner(ctx context.Context, paths config.Paths, args []string, stdout, 
 	if res.MonitorService != "" && res.MonitorService != "unchanged" {
 		fmt.Fprintf(stdout, "  engine monitor service: %s\n", strings.ReplaceAll(res.MonitorService, "_", " "))
 	}
+	if w := agent.ScanFixWarning(res); w != "" {
+		fmt.Fprintf(stdout, "  warning: %s\n", w)
+	}
 	fmt.Fprintf(stdout, "  config:      %s\n", paths.AgentFile())
 	return 0
 }

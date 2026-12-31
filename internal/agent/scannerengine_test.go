@@ -17,12 +17,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/mockapi"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/state"
 )
 
 // fakeSystemd points the drop-in at a temporary /etc/systemd/system and disables daemon-reload.
@@ -53,6 +55,12 @@ remove)
 	;;
 esac
 `, engineDir)
+	return scriptBundle(t, setup)
+}
+
+// scriptBundle builds a bundle with the given setup script.
+func scriptBundle(t *testing.T, setup string) engine.Options {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -195,5 +203,104 @@ func TestDropInRejectsUnsafeEngineDir(t *testing.T) {
 	}
 	if err := writeDropIn("/opt/engine", log); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// After a self-update the running agent brings the engine up to its own bundle, once, and not while the engine is in use.
+func TestRefreshScanner(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{ConfigDir: filepath.Join(dir, "etc"), StateDir: filepath.Join(dir, "var")}
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	answer := filepath.Join(dir, "answer")
+	calls := filepath.Join(dir, "calls")
+	o := scriptBundle(t, fmt.Sprintf("#!/bin/sh\necho \"$*\" >>%q\necho progress >&2\ncat %q\n", calls, answer))
+	says := func(s string) { os.WriteFile(answer, []byte(s+"\n"), 0o644) }
+	called := func() []string {
+		b, _ := os.ReadFile(calls)
+		os.Remove(calls)
+		return strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+	st, err := state.Open(paths.StateFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	newAgent := func() *Agent {
+		return &Agent{Paths: paths, EngineBundle: o, state: st, startedAt: time.Now(), Log: slog.New(slog.NewTextHandler(&logged, nil))}
+	}
+	ctx := context.Background()
+	const result = `{"action":%q,"version":"2.0.1","previous_version":"2.0.1","installed_by_bundle":false,"engine_dir":"/e","engine_bin":"/e/bin","scan_fix":%q,"settings_changed":{}}`
+
+	a := newAgent()
+	writeScannerMeta(paths, ScannerMeta{InstalledByTowerHound: true, Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1, RealtimeSettings: true})
+	says(fmt.Sprintf(result, "upgraded", engine.ScanFixApplied))
+	a.refreshScanner(ctx)
+	if c := called(); c[0] != "" {
+		t.Fatalf("setup ran before the first heartbeat: %q", c)
+	}
+	st.Update(func(s *state.State) { s.LastHeartbeatAt = time.Now().Unix() })
+
+	says(`{"action":"busy"}`)
+	a.refreshScanner(ctx)
+	if c := called(); len(c) != 1 || c[0] != "ensure --no-upgrade --refresh --ours" {
+		t.Fatalf("setup calls %q", c)
+	}
+	if m := readScannerMeta(paths); m.BundleSHA256 != "old" {
+		t.Fatalf("a busy engine was recorded as up to date: %+v", m)
+	}
+	a.refreshScanner(ctx)
+	if c := called(); c[0] != "" {
+		t.Fatalf("tried again right away: %q", c)
+	}
+
+	says(fmt.Sprintf(result, "upgraded", engine.ScanFixApplied))
+	a.refreshAt = time.Now()
+	a.refreshScanner(ctx)
+	if m := readScannerMeta(paths); m.BundleSHA256 != o.ExpectedSHA256 || !m.InstalledByTowerHound || !m.RealtimeSettings || m.EnsuredAt == 1 {
+		t.Fatalf("scanner.json %+v", m)
+	}
+	if b, _ := os.ReadFile(paths.ScannerSetupLog()); string(b) != "progress\n" {
+		t.Fatalf("setup log %q", b)
+	}
+	called()
+	a.refreshScanner(ctx)
+	newAgent().refreshScanner(ctx) // the next start with the same bundle
+	if c := called(); c[0] != "" {
+		t.Fatalf("setup ran again for the same bundle: %q", c)
+	}
+
+	// A failure is tried again later; an engine that is not ours is left alone with a warning, once.
+	writeScannerMeta(paths, ScannerMeta{Version: "2.0.1", BundleSHA256: "old", EnsuredAt: 1})
+	a = newAgent()
+	says(`{"action":"nonsense"}`)
+	a.refreshScanner(ctx)
+	if a.refreshDone || !a.refreshAt.After(time.Now()) || readScannerMeta(paths).BundleSHA256 != "old" {
+		t.Fatal("a failed run was not scheduled again")
+	}
+	called()
+	says(fmt.Sprintf(result, "unchanged", engine.ScanFixNotOurs))
+	a.refreshAt = time.Time{}
+	a.refreshScanner(ctx)
+	if c := called(); c[0] != "ensure --no-upgrade --refresh" {
+		t.Fatalf("setup calls %q", c)
+	}
+	if !strings.Contains(logged.String(), "not installed by TowerHound") || readScannerMeta(paths).BundleSHA256 != o.ExpectedSHA256 {
+		t.Fatalf("log %s", logged.String())
+	}
+
+	// Without a record the agent did not set the engine up; without an engine there is nothing to do.
+	os.Remove(paths.ScannerMetaFile())
+	newAgent().refreshScanner(ctx)
+	if c := called(); c[0] != "" {
+		t.Fatalf("setup ran without a record: %q", c)
+	}
+	writeScannerMeta(paths, ScannerMeta{BundleSHA256: "old", EnsuredAt: 1})
+	says(`{"action":"absent"}`)
+	a = newAgent()
+	a.refreshScanner(ctx)
+	if !a.refreshDone || readScannerMeta(paths).BundleSHA256 != "old" {
+		t.Fatal("missing engine")
 	}
 }
