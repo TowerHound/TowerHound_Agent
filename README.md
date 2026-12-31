@@ -76,7 +76,7 @@ leave that directory) and only relies on this contract:
 
 | Call | Meaning |
 |---|---|
-| `setup ensure [--no-upgrade] [--refresh] [--ours] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place (except for corrected files, see below), then write the settings into the engine configuration |
+| `setup ensure [--no-upgrade] [--refresh] [--set key=value]...` | Install the engine if it is missing, upgrade it if it is older than the bundled version, leave a newer or equal one in place (except for corrected files, see below), then write the settings into the engine configuration |
 | `setup remove --quarantine-backup DIR` | Uninstall the engine; a non-empty quarantine is copied to `DIR` first |
 
 With `--prefix DIR` (user mode) both work on an engine in `DIR` without root. `setup` marks that directory with
@@ -89,8 +89,8 @@ still run there and moves the quarantine to the backup directory.
 means "upgrade required but `--no-upgrade` was given".
 
 A bundle can correct program files without a new engine version. `setup ensure` then also replaces those files in an
-engine of the same version if TowerHound installed it (`--ours`, from `scanner.json`) and nobody changed them; otherwise
-it leaves them and `scan_fix` in the result says why (`not_ours`, `unknown`), which `scanner ensure` prints as a warning.
+engine of the same version, whoever installed it, and keeps the replaced ones next to them as `*.before-towerhound`. It
+leaves files that somebody changed; `scan_fix` in the result is then `unknown`, which `scanner ensure` prints as a warning.
 A self-update replaces only the agent, so after the first heartbeat of a new version the running agent calls
 `setup ensure --no-upgrade --refresh` once: it changes no settings and no schedule, installs no missing engine (`absent`),
 and waits while a user install is in use (`busy`, tried again every 10 minutes).

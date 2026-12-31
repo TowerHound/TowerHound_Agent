@@ -49,7 +49,6 @@ func engineOptions(paths config.Paths, o engine.Options) engine.Options {
 	if o.Prefix == "" && config.UserMode() {
 		o.Prefix = UserScannerDir()
 	}
-	o.Ours = readScannerMeta(paths).InstalledByTowerHound
 	return o
 }
 
@@ -230,11 +229,8 @@ func (a *Agent) refreshScanner(ctx context.Context) {
 // ScanFixWarning says that scans of the engine can miss infected files because its program files were left as they are;
 // empty if they are fine.
 func ScanFixWarning(res *engine.EnsureResult) string {
-	switch res.ScanFix {
-	case engine.ScanFixNotOurs:
-		return "scans of this scanner engine can miss infected files; it was not installed by TowerHound, so its files were not corrected"
-	case engine.ScanFixUnknown:
-		return "scans of this scanner engine can miss infected files; its files were changed on this server, so they were not corrected"
+	if res.ScanFix == engine.ScanFixUnknown {
+		return "scans of this scanner engine can miss infected files; files that were changed on this server were not corrected"
 	}
 	return ""
 }
