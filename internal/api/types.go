@@ -341,6 +341,10 @@ type RealtimeInfo struct {
 	OffBy   string `json:"off_by,omitempty"` // "policy": policy.toml keeps it off
 	State   string `json:"state"`            // off, on, limited, unsupported or error
 	Reason  string `json:"reason,omitempty"`
+	// UserMode: the agent runs without root and watches the directories of its account one by one; Folders counts them
+	// while it does.
+	UserMode bool             `json:"user_mode,omitempty"`
+	Folders  *RealtimeFolders `json:"folders,omitempty"`
 	// Files since the protection was started last.
 	Queued      int   `json:"queued"`  // waiting to be checked
 	Checked     int64 `json:"checked"` // looked at by the scanner engine
@@ -357,6 +361,13 @@ type RealtimeInfo struct {
 	// Unrecorded are files with malware that no report has: the scanner engine cannot record their name (a line break in
 	// it), or they changed before they were recorded.
 	Unrecorded []string `json:"unrecorded,omitempty"`
+}
+
+// RealtimeFolders counts the directories that are watched one by one.
+type RealtimeFolders struct {
+	Watched int `json:"watched"`
+	Limit   int `json:"limit"`    // the most the agent watches on this server
+	LeftOut int `json:"left_out"` // over the limit, not counting those below them
 }
 
 // RealtimeCatchUp is the state of the catch-up scans.

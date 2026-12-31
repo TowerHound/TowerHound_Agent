@@ -89,11 +89,29 @@ func (a *Agent) setRealtimeState(state, reason string) {
 	}
 }
 
-func (a *Agent) realtimeLoop(ctx context.Context) {
-	support, reason := realtime.StateUnsupported, realtime.ReasonUserMode
-	if !config.UserMode() {
-		support, reason = realtime.Support()
+func (a *Agent) realtimeSupported() (support, reason string) {
+	if config.UserMode() {
+		return realtime.UserSupport(config.HomeDir())
 	}
+	return realtime.Support()
+}
+
+// realtimeOptions are the options of the service. Without root only the home directory is watched, without the files of the
+// agent in it.
+func (a *Agent) realtimeOptions() realtime.Options {
+	o := realtime.Options{
+		Dir: a.Paths.RealtimeDir(), Engine: a.Engine, Log: a.Log.With("component", "real-time"),
+		Reported: func() { signal(a.wakeCollect) }, Changed: func() { signal(a.wakeRealtime) },
+	}
+	if config.UserMode() {
+		o.Home = config.HomeDir()
+		o.Own = []string{config.UserBaseDir(), QuarantineBackupDir(), a.Paths.ConfigDir, a.Paths.StateDir, a.Engine.Dir}
+	}
+	return o
+}
+
+func (a *Agent) realtimeLoop(ctx context.Context) {
+	support, reason := a.realtimeSupported()
 	a.realtimeMu.Lock()
 	a.realtimeSupport = support
 	a.realtimeMu.Unlock()
@@ -128,11 +146,10 @@ func (a *Agent) realtimeLoop(ctx context.Context) {
 		case !a.Engine.Available():
 			a.setRealtimeState(realtime.StateError, realtime.ReasonNoScanner)
 		case !time.Now().Before(retryAt):
-			a.realtimeSettings(ctx)
-			svc, err := realtime.New(realtime.Options{
-				Dir: a.Paths.RealtimeDir(), Engine: a.Engine, Log: a.Log.With("component", "real-time"),
-				Reported: func() { signal(a.wakeCollect) }, Changed: func() { signal(a.wakeRealtime) },
-			})
+			if !config.UserMode() { // the daily job of a user's engine does not read these settings
+				a.realtimeSettings(ctx)
+			}
+			svc, err := realtime.New(a.realtimeOptions())
 			if err != nil {
 				retryAt = a.realtimeFailed(err)
 				break
@@ -172,7 +189,7 @@ func (a *Agent) realtimeFailed(err error) time.Time {
 
 // realtimeInfo is the heartbeat block.
 func (a *Agent) realtimeInfo() *api.RealtimeInfo {
-	info := &api.RealtimeInfo{Enabled: a.realtimeWanted.Load()}
+	info := &api.RealtimeInfo{Enabled: a.realtimeWanted.Load(), UserMode: config.UserMode()}
 	if info.Enabled && !a.realtimeAllowed.Load() {
 		info.OffBy = realtimeOffPolicy
 	}
@@ -197,6 +214,9 @@ func (a *Agent) realtimeInfo() *api.RealtimeInfo {
 	info.Failed, info.Dropped, info.LastCheckAt = st.Stats.Failed, st.Stats.Dropped, unix(st.Stats.LastRound)
 	info.CatchUp = &api.RealtimeCatchUp{Needed: st.CatchUp.Needed, StartedAt: st.CatchUp.Started, FinishedAt: st.CatchUp.Finished, Failed: st.CatchUp.Failed}
 	info.DailyScanSkipped = st.DailySkipped
+	if f := st.Folders; f != nil {
+		info.Folders = &api.RealtimeFolders{Watched: f.Watched, Limit: f.Limit, LeftOut: f.LeftOut}
+	}
 	for _, u := range st.Unwatched[:min(len(st.Unwatched), maxRealtimeUnwatch)] {
 		info.Unwatched = append(info.Unwatched, api.RealtimeUnwatched{Path: u.Path, Reason: u.Reason})
 	}

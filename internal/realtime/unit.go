@@ -34,6 +34,20 @@ type job struct {
 	silent   bool // may be killed at any time: it leaves nothing behind
 }
 
+// emptyPrivate creates the private directories.
+func (j job) emptyPrivate() error {
+	for _, name := range j.private {
+		dir := filepath.Join(j.work, name)
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // launcher runs a job and returns its standard output; tests replace it.
 type launcher interface {
 	run(ctx context.Context, j job) ([]byte, error)
@@ -112,14 +126,8 @@ func (l *systemdLauncher) argv(unit string, j job) []string {
 }
 
 func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
-	for _, name := range j.private {
-		dir := filepath.Join(j.work, name)
-		if err := os.RemoveAll(dir); err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
+	if err := j.emptyPrivate(); err != nil {
+		return nil, err
 	}
 	unit := "towerhound-realtime-" + j.kind + "-" + strings.ToLower(ulid.New(time.Now()))
 	argv := l.argv(unit, j)

@@ -448,7 +448,7 @@ func (l layout) accountsIn(dir string) []string {
 		if l.dir(b.path).interest != watchNothing { // files right in it belong to a site too
 			out = append(out, b.path)
 		}
-		if b.kind == baseExtra {
+		if b.kind == baseExtra || b.kind == baseAccount {
 			continue
 		}
 		f, _, err := openReal(b.path, syscall.S_IFDIR)

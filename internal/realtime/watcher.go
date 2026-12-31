@@ -59,7 +59,7 @@ type view struct {
 	byDev  map[uint64][]string // the same by device number, for limited mode
 }
 
-// watcher turns kernel events into changed files.
+// watcher turns kernel events into changed files. It needs root; see treeWatcher for the way without.
 type watcher struct {
 	k     kernel
 	group *os.File
@@ -107,6 +107,8 @@ func heldLimit() int {
 	}
 	return maxHeld
 }
+
+func (w *watcher) close() { w.group.Close() }
 
 func (w *watcher) mode() string {
 	if w.full {

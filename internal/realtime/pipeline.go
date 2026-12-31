@@ -78,6 +78,9 @@ type pipeline struct {
 	log      *slog.Logger
 	window   time.Duration
 	limit    int
+	// Rounds of the bulk queue.
+	bulkChunk, bulkWorkers int
+	bulkCopies             int64
 	// release makes the watcher report the files it keeps open; called when a window ends.
 	release func()
 	// lost asks for a catch-up scan of an account, or with "" of all.
@@ -135,6 +138,7 @@ type Stats struct {
 func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 	return &pipeline{
 		dir: dir, launch: l, log: log, window: defaultWindow, limit: maxQueued, now: time.Now,
+		bulkChunk: bulkChunk, bulkWorkers: bulkWorkers, bulkCopies: bulkCopies,
 		filter:  func() fileFilter { return fileFilter{} },
 		users:   readUsers,
 		release: func() {}, lost: func(string, string) {}, reported: func() {},
@@ -144,6 +148,12 @@ func newPipeline(dir string, l launcher, log *slog.Logger) *pipeline {
 		wakeQuick: make(chan struct{}, 1), wakeBulk: make(chan struct{}, 1), wakeApart: make(chan struct{}, 1),
 		wakeSend: make(chan struct{}, 1), wakeRetry: make(chan struct{}, 1),
 	}
+}
+
+// smallRounds makes the rounds of the bulk queue as small as the others. Without root only one round runs at a time, on an
+// account that often has a single processor: a new file must not wait long for the current one.
+func (p *pipeline) smallRounds() {
+	p.bulkChunk, p.bulkWorkers, p.bulkCopies = quickChunk, quickWorkers, quickCopies
 }
 
 func signal(ch chan struct{}) {
@@ -286,7 +296,7 @@ func (p *pipeline) run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, l := range []lane{
 		{name: "quick", next: p.nextQuick, wake: p.wakeQuick, copies: quickCopies, workers: quickWorkers, timeout: quickTimeout, weight: 100, nice: 5},
-		{name: "bulk", next: p.nextBulk, wake: p.wakeBulk, copies: bulkCopies, workers: bulkWorkers, timeout: bulkTimeout, weight: 20, nice: 19},
+		{name: "bulk", next: p.nextBulk, wake: p.wakeBulk, copies: p.bulkCopies, workers: p.bulkWorkers, timeout: bulkTimeout, weight: 20, nice: 19},
 		{name: "apart", next: p.nextApart, wake: p.wakeApart, copies: quickCopies, workers: quickWorkers, timeout: quickTimeout, weight: 50, nice: 10, apart: true},
 	} {
 		wg.Go(func() { p.work(ctx, l) })
@@ -309,7 +319,7 @@ type lane struct {
 }
 
 func (p *pipeline) nextQuick() []item { return p.quick.take(quickChunk, bulkFrom, p.isApart) }
-func (p *pipeline) nextBulk() []item  { return p.bulk.take(bulkChunk, bulkChunk, p.isApart) }
+func (p *pipeline) nextBulk() []item  { return p.bulk.take(p.bulkChunk, p.bulkChunk, p.isApart) }
 
 func (p *pipeline) isApart(account string) bool { return p.apart[account] != nil }
 
