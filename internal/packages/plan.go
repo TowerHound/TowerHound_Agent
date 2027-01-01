@@ -446,7 +446,7 @@ var messages = map[string]string{
 	CodeDiskFull:      "there is not enough space on the disk, or the quota of the account is used up",
 	CodeTooLarge:      "vendor is larger than 1 GB, or the new packages are larger than 2 GB",
 	CodeOwnerMismatch: "vendor has files of another user, or a group the new packages could not be given",
-	CodeVendorOwn:     "vendor has files Composer did not install; they would be lost",
+	CodeVendorOwn:     "vendor has files Composer did not install; move them elsewhere first, they would be lost",
 	CodeUnsupported:   "the file system cannot swap two directories in one step",
 }
 

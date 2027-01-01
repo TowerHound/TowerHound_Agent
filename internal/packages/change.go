@@ -37,6 +37,8 @@ const (
 	maxBackups  = 10 << 30
 	freeState   = 5 << 30
 	freeProject = 1 << 30
+	// undoTime is how long the agent goes on trying to put the earlier packages back after that failed.
+	undoTime = 24 * time.Hour
 	// keepRecords is how many records without a backup stay, for the administrator of the server.
 	keepRecords = 30
 
@@ -86,7 +88,9 @@ type record struct {
 	// Until is when the backup is deleted, 0 = there is none.
 	Until int64  `json:"backup_until,omitempty"`
 	Code  string `json:"code,omitempty"`
-	Steps int    `json:"steps"`
+	// UndoFailed: the earlier packages could not be put back, and the panel knows. Since then a person may have repaired the site.
+	UndoFailed bool `json:"undo_failed,omitempty"`
+	Steps      int  `json:"steps"`
 
 	dir string
 }
@@ -293,7 +297,13 @@ func (p *Planner) Rollback(ctx context.Context, id string, a RollbackArgs) (*Out
 		return nil, perr
 	}
 	defer done()
-	return r.make(ctx, early, a.Check, func() *Error { return r.unpack(early, backup) })
+	return r.make(ctx, early, a.Check, func() *Error {
+		// What somebody put into vendor after the update is in no backup.
+		if _, perr := r.step(early, job{Step: stepSurvey}, nil, false, nil, nil); perr != nil {
+			return perr
+		}
+		return r.unpack(early, backup)
+	})
 }
 
 const backupName = "backup.tar.gz"
@@ -621,9 +631,7 @@ func (r *run) make(ctx, early context.Context, extra string, prepare func() *Err
 		}
 		return res, perr
 	}
-	if r.Backup != "" {
-		r.Until = time.Unix(r.At, 0).Add(BackupLife).Unix()
-	}
+	r.keep()
 	res.BackupUntil = r.Until
 	// Should this fail, the record says that the change is to be undone, and the next start of the agent would do so.
 	if perr := r.save(stateFinishing); perr != nil {
@@ -631,6 +639,13 @@ func (r *run) make(ctx, early context.Context, extra string, prepare func() *Err
 	}
 	r.finish(late)
 	return res, nil
+}
+
+// keep sets how long the earlier packages can be put back.
+func (r *run) keep() {
+	if r.Backup != "" {
+		r.Until = time.Unix(r.At, 0).Add(BackupLife).Unix()
+	}
 }
 
 func (r *run) caches() []string {
@@ -674,7 +689,11 @@ func (r *run) putBack(ctx context.Context, why *Error) *Error {
 	_ = r.save(stateUndoing) // a full disk must not keep the site broken
 	if perr := r.undo(ctx); perr != nil {
 		r.p.Log.Error("the earlier packages could not be put back", "project", r.Path, "earlier_packages", r.inProject(), "err", perr)
-		return fail(CodeUndoFailed, "%s, and the earlier packages could not be put back: %s. They are in %s in the project", why.Message, perr.Message, r.Stage)
+		r.UndoFailed = true
+		_ = r.save(stateUndoing)
+		// What follows the semicolon is only true when this works.
+		happened, _, _ := strings.Cut(why.Message, ";")
+		return fail(CodeUndoFailed, "%s, and the earlier packages could not be put back: %s. They are in %s in the project", happened, perr.Message, r.Stage)
 	}
 	r.Backup = ""
 	_ = os.Remove(r.file(backupName))
@@ -684,6 +703,38 @@ func (r *run) putBack(ctx context.Context, why *Error) *Error {
 	}
 	_ = r.save(stateUndone)
 	return why
+}
+
+// leave ends a change whose earlier packages could not be put back. Doing it much later, or when the site works with the new
+// packages, would undo what a person did meanwhile, and bring vulnerable versions back. The backup stays until Prune deletes it.
+func (r *run) leave(ctx context.Context, works bool) *Error {
+	r.Code = CodeUndoFailed
+	if !works {
+		r.p.Log.Error("the earlier packages could not be put back; the agent does not try it again", "project", r.Path, "earlier_packages", r.inProject())
+		_ = r.save(stateFailed)
+		return fail(CodeUndoFailed, "the earlier packages could not be put back within a day, and the agent does not try it again. They are in %s in the project", r.Stage)
+	}
+	r.p.Log.Warn("the site works with the new packages, so the earlier ones are not put back any more", "project", r.Path)
+	if perr := r.remove(ctx); perr != nil {
+		r.p.Log.Warn("the earlier vendor directory is left behind; the agent tries again to delete it", "path", r.inProject(), "err", perr)
+	} else {
+		_ = r.save(stateFailed)
+	}
+	return fail(CodeUndoFailed, "the site works with the new packages, so the earlier ones are not put back any more")
+}
+
+// repaired reports whether the site works with the new packages.
+func (r *run) repaired(ctx context.Context) bool {
+	if !r.swapped() {
+		return false
+	}
+	pages := r.p.pages(ctx, r.pr, "")
+	for _, pg := range pages {
+		if !works(pg.Before) {
+			return false
+		}
+	}
+	return len(pages) > 0 && !r.p.broken(ctx, pages)
 }
 
 func (r *run) undo(ctx context.Context) *Error {
@@ -806,7 +857,22 @@ func (p *Planner) recover(ctx context.Context, rec *record) (Recovered, bool) {
 		if r.before, err = readLimited(rec.file("before.lock"), maxFile); err != nil || digest(r.before) != rec.OldLock {
 			return res, false
 		}
-		res.Err = r.putBack(ctx, why)
+		late := time.Since(time.Unix(rec.At, 0)) >= undoTime
+		fixed := (rec.UndoFailed || late) && r.repaired(ctx)
+		switch {
+		case rec.UndoFailed && (fixed || late):
+			res.Err = r.leave(ctx, fixed)
+		case fixed && r.lockIs(rec.NewLock):
+			// The agent was away for a day, and the site does well with the new packages.
+			r.keep()
+			if perr := r.save(stateFinishing); perr != nil {
+				return res, false
+			}
+			r.finish(ctx)
+			res.Outcome = &Outcome{ChangeID: rec.ID, Pages: []Page{}, BackupUntil: rec.Until}
+		default:
+			res.Err = r.putBack(ctx, why)
+		}
 	}
 	return res, rec.finished()
 }

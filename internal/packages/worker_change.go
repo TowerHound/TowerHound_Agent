@@ -27,6 +27,7 @@ import (
 // The steps of a change. Each one is a run of the worker of its own, with the least it needs:
 //
 //	backup    reads the project and writes it to stdout      no network, nothing writable
+//	survey    looks for what would be lost in vendor         no network, nothing writable
 //	open      makes the new directory of packages            no network, its parent is writable
 //	install   Composer fills it                              internet, only the new directory is writable
 //	autoload  Composer writes the autoloader in the project  no network, only the new directory is writable
@@ -38,6 +39,7 @@ import (
 // Composer runs in install and autoload only, so what a package does there reaches nothing but that package directory.
 const (
 	stepBackup   = "backup"
+	stepSurvey   = "survey"
 	stepOpen     = "open"
 	stepInstall  = "install"
 	stepAutoload = "autoload"
@@ -90,8 +92,8 @@ var errTooLarge = errors.New("too large")
 // ---- backup ----
 
 // survey looks at the vendor directory before anything is made: what Composer did not put there would be lost, and what
-// belongs to somebody else could not be deleted later.
-func (w *worker) survey() answer {
+// belongs to somebody else could not be deleted later. Before a backup, vendor also has to fit into one.
+func (w *worker) survey(backup bool) answer {
 	dir := w.vendor()
 	st, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -119,7 +121,7 @@ func (w *worker) survey() answer {
 		if info.Mode().IsRegular() {
 			size += info.Size()
 		}
-		if n++; size > maxVendor || n > maxEntriesVendor {
+		if n++; backup && (size > maxVendor || n > maxEntriesVendor) {
 			return errTooLarge
 		}
 		return nil
@@ -131,11 +133,34 @@ func (w *worker) survey() answer {
 	if err != nil {
 		return w.failed(err)
 	}
-	if own := notInstalled(dir); len(own) > 0 {
+	if own := append(looseFiles(dir), notInstalled(dir)...); len(own) > 0 {
 		fmt.Fprintln(w.log, "in vendor, but not installed by Composer:", own)
 		return answer{Code: CodeVendorOwn, Names: own}
 	}
 	return answer{Loader: loaderOf(dir)}
+}
+
+// runnable are names a web server may run as PHP, also with one more ending, and the file that tells PHP to run another one.
+var runnable = regexp.MustCompile(`(?i)\.(php[0-9]*|phtml|pht|phps|phar)(\.|$)|^\.user\.ini$`)
+
+// looseFiles lists what lies at the top of vendor and would not come along: carry takes small plain files only, and no program.
+// A program there is nothing of Composer's, and a back door must not outlive an update by being copied.
+func looseFiles(dir string) []string {
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == "autoload.php" {
+			continue
+		}
+		info, err := e.Info()
+		if n++; n > maxCarry || err != nil || !info.Mode().IsRegular() || info.Size() > maxCarrySize || runnable.MatchString(e.Name()) {
+			if len(out) < 50 {
+				out = append(out, vendorDir+"/"+strings.ToLower(e.Name()))
+			}
+		}
+	}
+	return out
 }
 
 var errOwner = errors.New("file of another user")
@@ -166,7 +191,7 @@ func notInstalled(dir string) []string {
 			if v.Name() == "composer" && (!p.IsDir() || strings.HasPrefix(p.Name(), "tmp-")) {
 				continue // Composer's own
 			}
-			if p.IsDir() && !hasFiles(filepath.Join(dir, v.Name(), p.Name())) || p.Type().IsRegular() && filepath.Ext(name) != ".php" {
+			if p.IsDir() && !hasFiles(filepath.Join(dir, v.Name(), p.Name())) || p.Type().IsRegular() && litter[path.Base(name)] {
 				continue
 			}
 			if len(out) < 50 {
@@ -176,6 +201,9 @@ func notInstalled(dir string) []string {
 	}
 	return out
 }
+
+// litter is what file managers leave everywhere and nobody misses.
+var litter = map[string]bool{".ds_store": true, "thumbs.db": true, "desktop.ini": true, ".gitkeep": true}
 
 // hasFiles reports whether there is anything but directories below dir.
 func hasFiles(dir string) (found bool) {
@@ -573,7 +601,7 @@ func carry(from, to string) error {
 	}
 	n := 0
 	for _, e := range entries {
-		if !e.Type().IsRegular() || e.Name() == "autoload.php" || n == maxCarry {
+		if !e.Type().IsRegular() || e.Name() == "autoload.php" || runnable.MatchString(e.Name()) || n == maxCarry {
 			continue
 		}
 		info, err := e.Info()

@@ -110,7 +110,7 @@ func RunWorker(stdin io.Reader, stdout, stderr io.Writer) int {
 func (w *worker) do(ctx context.Context, in io.Reader, out io.Writer) int {
 	enc := json.NewEncoder(out)
 	if w.job.Step == stepBackup {
-		a := w.survey()
+		a := w.survey(true)
 		if _ = enc.Encode(a); a.Code != "" {
 			return 1
 		}
@@ -124,6 +124,8 @@ func (w *worker) do(ctx context.Context, in io.Reader, out io.Writer) int {
 	switch w.job.Step {
 	case "":
 		a = w.plan(ctx)
+	case stepSurvey:
+		a = w.survey(false)
 	case stepOpen:
 		a = w.open()
 	case stepInstall, stepAutoload:

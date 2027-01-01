@@ -504,6 +504,7 @@ runs on the old one, and afterwards the agent looks whether the site still works
 3. **Backup** of `vendor`, `composer.json` and `composer.lock` to `/var/lib/towerhound/packages/changes/<id>/`, readable for root only,
    at most 1 GB, and 5 GB stay free there. Root stores what the process as the owner sends and never opens it. If `vendor`
    has packages Composer did not install, or files of another user, the update stops here (`vendor_modified`, `owner_mismatch`).
+   So it does when a PHP file, a link or a file above 64 KB lies at the top of `vendor`; smaller files of another kind, such as `.htaccess`, are taken over.
 4. **New packages.** Composer fills a directory with a random name, `.th-<32 hex digits>`, and can write to nothing else, not even to the
    project. If the web server hands out the project directory itself (CodeIgniter 3), that directory is made above the document root
    and comes into the project only when every file is there. Without such a place, or with SELinux, an
@@ -519,9 +520,13 @@ runs on the old one, and afterwards the agent looks whether the site still works
    counted in the daily limit and never refused. **Only these pages are checked**: a working home page does not prove that everything works.
 7. **Cleaning up.** A process as the owner deletes the old directory. Root never deletes in a project.
 
+If the earlier packages cannot be put back (`rollback_failed`), for example because somebody changed `composer.lock` meanwhile, they
+stay in `.th-<32 hex digits>` in the project. The agent tries again when it starts, or before the next update of the project, but only
+within 24 hours and only while the site does not work: later it would undo what a person repaired.
+
 If the agent or the server stops in between, the next start finishes the update or takes it back, depending on how far it
 was. `packages_rollback` puts the backup in place by the same steps and checks; it needs the `composer.lock` the update made, and
-counts in the daily limit. Backups stay for 14 days, the last 3 of each project.
+counts in the daily limit. Like an update it stops when something in `vendor` would be lost. Backups stay for 14 days, the last 3 of each project.
 
 What the agent does not do: it runs no `artisan` command and no database migration, restarts neither PHP nor queue workers
 and changes neither `composer.json` nor the versions it allows. Where OPcache does not look for changed files

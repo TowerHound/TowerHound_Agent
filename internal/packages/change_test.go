@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -437,6 +438,187 @@ func TestUndoOverAnotherLock(t *testing.T) {
 	}
 }
 
+// TestFailedUndo: the agent tries again to put the earlier packages back, but not when somebody repaired the site or a day later.
+func TestFailedUndo(t *testing.T) {
+	for name, try := range map[string]struct {
+		works bool // the site works with the new packages by now
+		fits  bool // composer.lock is again one of the two
+		age   time.Duration
+		want  string // the packages in place
+		left  int    // earlier packages in the project
+	}{
+		"still broken, lock file as before":     {fits: true, want: "old"},
+		"repaired with the new packages":        {works: true, fits: true, want: "new"},
+		"repaired with another lock file":       {works: true, want: "new"},
+		"broken for ten days":                   {fits: true, age: 240 * time.Hour, want: "new", left: 1},
+		"broken for ten days, other lock file":  {age: 240 * time.Hour, want: "new", left: 1},
+		"works and is ten days old":             {works: true, fits: true, age: 240 * time.Hour, want: "new"},
+		"still broken with the other lock file": {want: "pending", left: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChangeBench(t)
+			version := func() string {
+				b, _ := os.ReadFile(filepath.Join(c.project, "vendor/acme/lib/version"))
+				if strings.Contains(string(b), "1.0.1") {
+					return "new"
+				}
+				return "old"
+			}
+			c.status = func() int {
+				if version() == "old" {
+					return 200
+				}
+				write(t, c.project, "composer.lock", "{}")
+				return 500
+			}
+			change := c.next()
+			_, perr := c.Apply(t.Context(), change, c.preview(t), nil)
+			if code(perr) != CodeUndoFailed || strings.Contains(perr.Message, "are back") {
+				t.Fatal(perr)
+			}
+			c.status = func() int {
+				if try.works || version() == "old" {
+					return 200
+				}
+				return 500
+			}
+			if try.fits {
+				write(t, c.project, "composer.lock", lockB+"\n")
+			}
+			age(t, c, change, try.age)
+
+			list, pending := c.Recover(t.Context())
+			left, _ := filepath.Glob(filepath.Join(strings.ReplaceAll(c.project, "[", "?"), ".th-*"))
+			if len(left) != try.left {
+				t.Errorf("left: %v", left)
+			}
+			if try.want == "pending" {
+				if !pending || version() != "new" {
+					t.Errorf("%+v, pending %v, %s", list, pending, version())
+				}
+				return
+			}
+			if pending || len(list) != 1 || list[0].Err == nil || version() != try.want {
+				t.Fatalf("%+v, pending %v, %s", list, pending, version())
+			}
+			if again, pending := c.Recover(t.Context()); len(again) > 0 || pending {
+				t.Errorf("tried again: %+v", again)
+			}
+			if _, err := os.Stat(filepath.Join(c.changes(), change, backupName)); (err == nil) != (try.want == "new") {
+				t.Errorf("backup: %v", err)
+			}
+		})
+	}
+}
+
+// age makes a change older.
+func age(t *testing.T, c *changeBench, change string, by time.Duration) {
+	t.Helper()
+	rec, err := readRecord(filepath.Join(c.changes(), change))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.At -= int64(by.Seconds())
+	if perr := rec.save(rec.State); perr != nil {
+		t.Fatal(perr)
+	}
+}
+
+// TestStoppedForDays: the agent stopped right after the swap. Days later a site that works keeps the new packages.
+func TestStoppedForDays(t *testing.T) {
+	for works, want := range map[bool]string{true: "new", false: "old"} {
+		c := newChangeBench(t)
+		a, change := c.preview(t), c.next()
+		c.box.around = func(w *worker, run func() int) int {
+			code := run()
+			if w.job.Step == stepPlace {
+				panic(stopped{})
+			}
+			return code
+		}
+		if !stops(func() { _, _ = c.Apply(t.Context(), change, a, nil) }) {
+			t.Fatal("not stopped")
+		}
+		c.box.around = nil
+		c.Planner.mu = sync.Mutex{}
+		c.status = func() int {
+			if works {
+				return 200
+			}
+			return 500
+		}
+		age(t, c, change, 48*time.Hour)
+		list, pending := c.Recover(t.Context())
+		if pending || len(list) != 1 || (list[0].Err == nil) != works || c.state(t) != want {
+			t.Fatalf("site works %v: %+v, pending %v, %s", works, list, pending, c.state(t))
+		}
+		if works {
+			if list[0].Outcome.BackupUntil == 0 {
+				t.Error("no backup")
+			}
+			if _, perr := c.Rollback(t.Context(), c.next(), RollbackArgs{ChangeID: change}); perr != nil || c.state(t) != "old" {
+				t.Errorf("rollback: %v", perr)
+			}
+		}
+	}
+}
+
+// TestRollbackKeepsWhatWasAdded: what somebody put into vendor after the update is in no backup.
+func TestRollbackKeepsWhatWasAdded(t *testing.T) {
+	c := newChangeBench(t)
+	change := c.next()
+	if _, perr := c.Apply(t.Context(), change, c.preview(t), nil); perr != nil {
+		t.Fatal(perr)
+	}
+	for file, name := range map[string]string{"own/code/a.txt": "own/code", "own/notes.txt": "own/notes.txt", "Shell.PHP": "vendor/shell.php"} {
+		write(t, c.project, "vendor/"+file, "x")
+		_, perr := c.Rollback(t.Context(), c.next(), RollbackArgs{ChangeID: change})
+		if code(perr) != CodeVendorOwn || !slices.Equal(perr.Packages, []string{name}) {
+			t.Errorf("%s: %+v", file, perr)
+		}
+		if c.state(t) != "new" {
+			t.Error(c.state(t))
+		}
+		_ = os.RemoveAll(filepath.Join(c.project, "vendor", strings.Split(file, "/")[0]))
+	}
+	write(t, c.project, "vendor/.gitignore", "*")
+	if _, perr := c.Rollback(t.Context(), c.next(), RollbackArgs{ChangeID: change}); perr != nil || c.state(t) != "old" {
+		t.Fatalf("%v", perr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(c.project, "vendor/.gitignore")); string(b) != "*" {
+		t.Error("a small file was not taken over")
+	}
+}
+
+func TestLooseFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"autoload.php", ".htaccess", "README.md", "phpinfo.txt", "acme/lib/a.php"} {
+		write(t, dir, f, "x")
+	}
+	if got := looseFiles(dir); len(got) > 0 {
+		t.Errorf("%v", got)
+	}
+	want := []string{"vendor/.user.ini", "vendor/a.php", "vendor/b.php5", "vendor/c.phtml", "vendor/d.php.jpg", "vendor/dump.sql", "vendor/e.phar", "vendor/link"}
+	for _, f := range []string{".user.ini", "a.php", "b.php5", "c.pHtml", "d.php.jpg", "e.phar"} {
+		write(t, dir, f, "x")
+	}
+	write(t, dir, "dump.sql", strings.Repeat("x", maxCarrySize+1))
+	if err := os.Symlink("/etc", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if got := looseFiles(dir); !slices.Equal(got, want) {
+		t.Errorf("%v", got)
+	}
+	to := t.TempDir()
+	if err := carry(dir, to); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(to)
+	if len(entries) != 3 {
+		t.Errorf("taken over: %v", entries)
+	}
+}
+
 func TestRefused(t *testing.T) {
 	for name, try := range map[string]struct {
 		change func(t *testing.T, c *changeBench)
@@ -452,7 +634,8 @@ func TestRefused(t *testing.T) {
 				t.Skip(err)
 			}
 		}, CodeTooLarge},
-		"package put there by hand": {func(t *testing.T, c *changeBench) { write(t, c.project, "vendor/own/code/a.php", "<?php") }, CodeVendorOwn},
+		"package put there by hand":     {func(t *testing.T, c *changeBench) { write(t, c.project, "vendor/own/code/a.php", "<?php") }, CodeVendorOwn},
+		"PHP file at the top of vendor": {func(t *testing.T, c *changeBench) { write(t, c.project, "vendor/shell.php", "<?php") }, CodeVendorOwn},
 		"no space for the backup": {func(_ *testing.T, c *changeBench) {
 			c.free = func(dir string) int64 {
 				if strings.HasPrefix(dir, c.Dir) {
