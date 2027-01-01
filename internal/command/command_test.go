@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -303,6 +304,39 @@ func TestRestoreTarget(t *testing.T) {
 	}
 	if _, rj := c.RestoreTarget(orig, "/usr/local/towerhound/scanner/quarantine/../../../../tmp/evil"); rj == nil {
 		t.Fatal("escaped quarantine with ../")
+	}
+}
+
+func TestRestoreOfAFileThatIsGone(t *testing.T) {
+	root := t.TempDir()
+	dir := "/usr/local/towerhound/scanner/quarantine"
+	mkdirs(t, root, dir+"/sub", "tmp")
+	os.WriteFile(filepath.Join(root, dir, "no-info.php.1"), nil, 0o600)
+	pol, _ := policy.Parse([]byte(`mode = "managed"`))
+	c := Checker{Root: root, ScannerDir: "/usr/local/towerhound/scanner", Policy: pol}
+	const file = "/home/alice/a b.php"
+	check := func(path string) (*Validated, *Rejection) {
+		args, _ := json.Marshal(map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "file": file, "quarantine_path": path})
+		return c.Check(&Payload{V: 1, Action: "restore", Args: args})
+	}
+	v, rj := check(dir + "/a b.php.77")
+	if rj != nil || !v.Gone {
+		t.Fatalf("%+v %v", v, rj)
+	}
+	x := &Executor{Root: root, Runner: nil} // nothing is run
+	o := x.Execute(context.Background(), testCommand, v)
+	want := Affected{File: file, Status: StatusMissing, QuarantinePath: dir + "/a b.php.77"}
+	if got := affected(t, o); o.Failure != nil || o.ExitCode != nil || len(got) != 1 || got[0] != want {
+		t.Fatalf("%+v %v", got, o.Failure)
+	}
+	for _, path := range []string{dir + "/no-info.php.1", dir + "/sub/a.php.1", "/tmp/a.php.1", dir + "/../../a.php.1", dir + "/sub/../a.php.1", dir} {
+		if v, rj := check(path); rj == nil {
+			t.Errorf("%s: %+v", path, v)
+		}
+	}
+	os.Rename(filepath.Join(root, dir), filepath.Join(root, dir+".away"))
+	if v, rj := check(dir + "/a b.php.77"); rj == nil {
+		t.Errorf("without the quarantine directory: %+v", v)
 	}
 }
 
