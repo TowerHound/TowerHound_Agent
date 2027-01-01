@@ -74,6 +74,8 @@ type record struct {
 	PHP    string `json:"php"`
 	Plan   string `json:"plan,omitempty"`
 	Undoes string `json:"undoes,omitempty"` // the change a rollback puts back
+	// Check is the address that is asked for besides the home page, also when a later process has to decide whether the site works.
+	Check string `json:"check,omitempty"`
 	// Outside is where the new packages are prepared when the web server serves the project itself; "" = in the project.
 	Outside *directory `json:"outside,omitempty"`
 	Stage   string     `json:"stage"`
@@ -599,6 +601,7 @@ func (c *capped) Write(b []byte) (int, error) {
 // counts: a site is never left half way because the agent is stopped.
 func (r *run) make(ctx, early context.Context, extra string, prepare func() *Error) (*Outcome, *Error) {
 	late := context.WithoutCancel(ctx)
+	r.Check = extra
 	if perr := prepare(); perr != nil {
 		return nil, r.giveUp(late, perr)
 	}
@@ -693,6 +696,9 @@ func (r *run) putBack(ctx context.Context, why *Error) *Error {
 		_ = r.save(stateUndoing)
 		// What follows the semicolon is only true when this works.
 		happened, _, _ := strings.Cut(why.Message, ";")
+		if !r.swapped() {
+			return fail(CodeUndoFailed, "%s. The new packages are not in vendor any more, "+onlyLock+": %s", happened, perr.Message)
+		}
 		return fail(CodeUndoFailed, "%s, and the earlier packages could not be put back: %s. They are in %s in the project", happened, perr.Message, r.Stage)
 	}
 	r.Backup = ""
@@ -705,10 +711,26 @@ func (r *run) putBack(ctx context.Context, why *Error) *Error {
 	return why
 }
 
+// onlyLock is the part of a message the panel knows this case by: whoever followed the other message would put the packages
+// that broke the site in place again.
+const onlyLock = "only composer.lock could not be written back"
+
 // leave ends a change whose earlier packages could not be put back. Doing it much later, or when the site works with the new
 // packages, would undo what a person did meanwhile, and bring vulnerable versions back. The backup stays until Prune deletes it.
 func (r *run) leave(ctx context.Context, works bool) *Error {
 	r.Code = CodeUndoFailed
+	if !works && !r.swapped() {
+		r.p.Log.Error("composer.lock could not be written back; the agent does not try it again", "project", r.Path, "earlier_file", r.file("before.lock"))
+		// What is left of ours are the new packages. Another directory of that name is not ours to delete.
+		if st, err := r.pr.Stat(r.Stage); err == nil && st.Ino == r.StageIno {
+			if perr := r.remove(ctx); perr != nil {
+				r.p.Log.Warn("the new packages are left behind; the agent tries again to delete them", "path", r.inProject(), "err", perr)
+				return fail(CodeUndoFailed, "%s", onlyLock)
+			}
+		}
+		_ = r.save(stateFailed)
+		return fail(CodeUndoFailed, "the new packages are not in vendor any more, "+onlyLock+" within a day")
+	}
 	if !works {
 		r.p.Log.Error("the earlier packages could not be put back; the agent does not try it again", "project", r.Path, "earlier_packages", r.inProject())
 		_ = r.save(stateFailed)
@@ -723,12 +745,12 @@ func (r *run) leave(ctx context.Context, works bool) *Error {
 	return fail(CodeUndoFailed, "the site works with the new packages, so the earlier ones are not put back any more")
 }
 
-// repaired reports whether the site works with the new packages.
+// repaired reports whether the site works with the new packages: every page that was asked for when they were put in place.
 func (r *run) repaired(ctx context.Context) bool {
 	if !r.swapped() {
 		return false
 	}
-	pages := r.p.pages(ctx, r.pr, "")
+	pages := r.p.pages(ctx, r.pr, r.Check)
 	for _, pg := range pages {
 		if !works(pg.Before) {
 			return false

@@ -511,6 +511,114 @@ func TestFailedUndo(t *testing.T) {
 	}
 }
 
+// TestOtherPageStillBroken: the home page works, the address the person named does not. That is no repaired site.
+func TestOtherPageStillBroken(t *testing.T) {
+	for _, away := range []bool{false, true} {
+		c := newChangeBench(t)
+		broken := func() bool {
+			b, _ := os.ReadFile(filepath.Join(c.project, "vendor/acme/lib/version"))
+			return strings.Contains(string(b), "1.0.1")
+		}
+		spoil := !away
+		c.Ask = func(_ context.Context, _ apps.Site, uri string) int {
+			if uri != "/login" || !broken() {
+				return 200
+			}
+			if spoil {
+				write(t, c.project, "composer.lock", "{}")
+			}
+			return 500
+		}
+		a, change := c.preview(t), c.next()
+		a.Check = "/login"
+		if away {
+			c.box.around = func(w *worker, run func() int) int {
+				if code := run(); w.job.Step != stepPlace {
+					return code
+				}
+				panic(stopped{})
+			}
+			if !stops(func() { _, _ = c.Apply(t.Context(), change, a, nil) }) {
+				t.Fatal("not stopped")
+			}
+			c.box.around = nil
+			c.Planner.mu = sync.Mutex{}
+			age(t, c, change, 48*time.Hour)
+		} else {
+			if _, perr := c.Apply(t.Context(), change, a, nil); code(perr) != CodeUndoFailed {
+				t.Fatal(perr)
+			}
+			// The lock file is still another one: nothing can be put back, and nothing may be deleted.
+			spoil = false
+			if list, pending := c.Recover(t.Context()); !pending || len(list) > 0 {
+				t.Errorf("%+v, pending %v", list, pending)
+			}
+			if old, _ := filepath.Glob(filepath.Join(strings.ReplaceAll(c.project, "[", "?"), ".th-*/acme/lib/version")); len(old) != 1 {
+				t.Error("the earlier packages are gone")
+			}
+			write(t, c.project, "composer.lock", lockB+"\n")
+		}
+		if list, pending := c.Recover(t.Context()); pending || len(list) != 1 || list[0].Err == nil || c.state(t) != "old" {
+			t.Errorf("away %v: %+v, pending %v, %s", away, list, pending, c.state(t))
+		}
+	}
+}
+
+// TestOnlyLockLeft: vendor is the earlier one again, but composer.lock cannot be written. The message must not send anybody to
+// the directory with the new packages.
+func TestOnlyLockLeft(t *testing.T) {
+	for _, later := range []time.Duration{0, 48 * time.Hour} {
+		c := newChangeBench(t)
+		c.status = func() int {
+			if b, _ := os.ReadFile(filepath.Join(c.project, "vendor/acme/lib/version")); strings.Contains(string(b), "1.0.1") {
+				return 500
+			}
+			return 200
+		}
+		c.box.around = func(w *worker, run func() int) int {
+			if w.job.Step == stepPlace && !w.job.Carry {
+				write(t, w.lockTemp(), "in the way", "x")
+			}
+			return run()
+		}
+		change := c.next()
+		_, perr := c.Apply(t.Context(), change, c.preview(t), nil)
+		if code(perr) != CodeUndoFailed || !strings.Contains(perr.Message, onlyLock) || strings.Contains(perr.Message, ".th-") {
+			t.Fatal(perr)
+		}
+		if later == 0 {
+			c.box.around = nil
+			_ = os.RemoveAll(c.lockTemps(t))
+		}
+		age(t, c, change, later)
+		list, pending := c.Recover(t.Context())
+		if pending || len(list) != 1 || list[0].Err == nil {
+			t.Fatalf("%+v, pending %v", list, pending)
+		}
+		if later == 0 {
+			if got := c.state(t); got != "old" {
+				t.Error(got)
+			}
+			continue
+		}
+		version, _ := os.ReadFile(filepath.Join(c.project, "vendor/acme/lib/version"))
+		left, _ := filepath.Glob(filepath.Join(strings.ReplaceAll(c.project, "[", "?"), ".th-*"))
+		if string(version) != "1.0.0" || len(left) > 0 || !strings.Contains(list[0].Err.Message, onlyLock) {
+			t.Errorf("version %s, left %v, %v", version, left, list[0].Err)
+		}
+	}
+}
+
+// lockTemps is the unfinished composer.lock of a change.
+func (c *changeBench) lockTemps(t *testing.T) string {
+	t.Helper()
+	found, _ := filepath.Glob(filepath.Join(strings.ReplaceAll(c.project, "[", "?"), ".th-*.lock"))
+	if len(found) != 1 {
+		t.Fatal(found)
+	}
+	return found[0]
+}
+
 // age makes a change older.
 func age(t *testing.T, c *changeBench, change string, by time.Duration) {
 	t.Helper()

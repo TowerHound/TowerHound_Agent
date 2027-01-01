@@ -522,7 +522,7 @@ runs on the old one, and afterwards the agent looks whether the site still works
 
 If the earlier packages cannot be put back (`rollback_failed`), for example because somebody changed `composer.lock` meanwhile, they
 stay in `.th-<32 hex digits>` in the project. The agent tries again when it starts, or before the next update of the project, but only
-within 24 hours and only while the site does not work: later it would undo what a person repaired.
+within 24 hours and only while the site does not work, the address named in the panel included: later it would undo what a person repaired.
 
 If the agent or the server stops in between, the next start finishes the update or takes it back, depending on how far it
 was. `packages_rollback` puts the backup in place by the same steps and checks; it needs the `composer.lock` the update made, and
