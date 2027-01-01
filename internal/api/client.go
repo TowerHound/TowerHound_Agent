@@ -375,6 +375,19 @@ func (c *Client) FirewallGeo(ctx context.Context, version, cc string) ([]byte, e
 	return resp.Body, nil
 }
 
+// Composer calls GET /packages/composer and returns the signed records of Composer versions into out (protocol §24.5). The
+// caller checks their signatures.
+func (c *Client) Composer(ctx context.Context, out any) error {
+	resp, err := c.do(ctx, request{method: http.MethodGet, path: "/packages/composer", timeout: DefaultTimeout})
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(resp.Body, out); err != nil {
+		return fmt.Errorf("api: /packages/composer response: %w", err)
+	}
+	return nil
+}
+
 // IPList calls GET /firewall/ip-list and returns the newest list of known bad addresses, if it is newer than version
 // (protocol §21.3). The caller checks its signature.
 func (c *Client) IPList(ctx context.Context, version int64) (*IPListAnswer, error) {

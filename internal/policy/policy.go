@@ -20,6 +20,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
+	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 )
 
 // Actions: these are the only ones the agent knows (agent protocol §6.4, §17.4). There is no generic "run command"
@@ -45,16 +46,22 @@ const (
 	// SiteBlocks sets the addresses blocked in the .htaccess files of an account without root (§23). It is not listed in
 	// the allow list either and follows the same rule as IPList.
 	SiteBlocks = "site_blocks"
+	// PackagesPlan works out what an update of a project's packages would change (§24). It changes no file of the project,
+	// but it starts a process as the owner of the project.
+	PackagesPlan = "packages_plan"
 )
 
 // Actions is the allow list of policy.toml, in agent protocol order.
-var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply}
+var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, PackagesPlan}
 
 // Commands is every action the agent accepts.
-var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList, SiteBlocks}
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList, SiteBlocks, PackagesPlan}
 
 // Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
 var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
+
+// managedOnly lists the other actions that are disabled in monitor mode.
+var managedOnly = map[string]bool{PackagesPlan: true}
 
 // IsFirewall reports whether the action belongs to the port access rules.
 func IsFirewall(action string) bool {
@@ -76,8 +83,9 @@ const ExampleFile = `# TowerHound local restriction file (optional). Only this s
 mode = "monitor"
 
 # Effective permissions = allow ∩ actions permitted by the mode. firewall_apply loads the port access rules chosen
-# in the panel and lets the agent block attacking and known bad addresses (only in managed mode).
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
+# in the panel and lets the agent block attacking and known bad addresses (only in managed mode). packages_plan previews
+# package updates, see [packages] (only in managed mode).
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
 extra_scan_roots = []
@@ -132,6 +140,14 @@ settings = true         # false: .env and other settings are not read, the web s
 files = true            # false: PHP files are not compared with the official release or with the last deployment
 exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
+
+# Package updates: which Composer packages of a project would move to which version. The panel switches it on per server.
+# Composer never runs as root: it runs as the owner of the project, in a process that cannot write to the disk and cannot
+# reach private networks or this server. It needs managed mode, packages_plan above and [apps] enabled; exclude_paths
+# keeps a project out. false: no such command is carried out, whatever the panel says.
+[packages]
+enabled = true
+allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
 `
 
 // Policy is the evaluated policy.
@@ -147,6 +163,10 @@ type Policy struct {
 	// RealtimeEnabled is false when policy.toml switches real-time protection off.
 	RealtimeEnabled bool
 	Apps            Apps
+	// PackagesEnabled is false when policy.toml switches package updates off. PackagesHosts are the private addresses
+	// Composer may reach.
+	PackagesEnabled bool
+	PackagesHosts   []netip.Prefix
 	SHA256          *string // nil if there is no file
 	Err             string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
 }
@@ -187,6 +207,7 @@ const (
 	MaxExcludeSites    = 256
 	MaxTrustedProxies  = 64
 	MaxExcludeApps     = 256 // per list of [apps]
+	MaxAllowHosts      = 64
 )
 
 // noMetricsRestriction is the metrics block without a local restriction.
@@ -214,6 +235,11 @@ type file struct {
 	} `toml:"realtime"`
 	Traffic *trafficFile `toml:"traffic"`
 	Apps    *appsFile    `toml:"apps"`
+
+	Packages *struct {
+		Enabled    *bool    `toml:"enabled"`
+		AllowHosts []string `toml:"allow_hosts"`
+	} `toml:"packages"`
 }
 
 type appsFile struct {
@@ -245,7 +271,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true, IPSEnabled: true, RealtimeEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}}
+			FirewallEnabled: true, IPSEnabled: true, RealtimeEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}, PackagesEnabled: true}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -320,7 +346,17 @@ func Parse(b []byte) (Policy, error) {
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
 	rt := f.Realtime == nil || f.Realtime.Enabled == nil || *f.Realtime.Enabled
-	return Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, RealtimeEnabled: rt, Apps: inventory}, nil
+	p := Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, RealtimeEnabled: rt, Apps: inventory, PackagesEnabled: true}
+	if f.Packages != nil {
+		p.PackagesEnabled = f.Packages.Enabled == nil || *f.Packages.Enabled
+		if len(f.Packages.AllowHosts) > MaxAllowHosts {
+			return Policy{}, fmt.Errorf("policy.toml packages.allow_hosts: at most %d entries", MaxAllowHosts)
+		}
+		if p.PackagesHosts, err = packages.ParseAllowHosts(f.Packages.AllowHosts); err != nil {
+			return Policy{}, fmt.Errorf("policy.toml packages.allow_hosts %w", err)
+		}
+	}
+	return p, nil
 }
 
 func parseApps(f *appsFile) (Apps, error) {
@@ -434,7 +470,7 @@ func effective(mode string, allow []string) []string {
 		if !slices.Contains(allow, a) {
 			continue
 		}
-		if mode == ModeMonitor && Destructive[a] {
+		if mode == ModeMonitor && (Destructive[a] || managedOnly[a]) {
 			continue
 		}
 		out = append(out, a)
@@ -472,6 +508,10 @@ func (p Policy) Permits(action string) bool {
 		action = FirewallApply
 	}
 	if action == FirewallApply && !p.FirewallEnabled {
+		return false
+	}
+	// Package updates work on the projects of the inventory.
+	if action == PackagesPlan && !(p.PackagesEnabled && p.Apps.Enabled) {
 		return false
 	}
 	return slices.Contains(p.Allow, action)

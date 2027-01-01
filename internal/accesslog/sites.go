@@ -94,7 +94,7 @@ func parseNginxSites(dump []byte) []VHost {
 	var stack []string // block names; a location with its argument
 	var stmt []string
 	httpRoot := ""
-	for _, t := range nginxTokens(dump) {
+	for _, t := range nginxExpanded(dump) {
 		switch t {
 		case "{":
 			name := strings.Join(stmt, " ")

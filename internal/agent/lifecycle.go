@@ -279,6 +279,7 @@ func Uninstall(ctx context.Context, paths config.Paths, o UninstallOptions, log 
 	if !config.UserMode() {
 		removeDropIn(log)
 	}
+	removePackages(ctx, paths, log)
 	for _, p := range []string{paths.KeyFile(), paths.AgentFile(), paths.PolicyFile()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

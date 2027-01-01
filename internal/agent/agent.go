@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/iplist"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
+	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
@@ -75,6 +77,9 @@ type Agent struct {
 	Firewall *firewall.Manager
 	// SiteBlocks blocks addresses in the sites of a hosting account (protocol §23); nil as root.
 	SiteBlocks *siteblock.Manager
+	// Packages works out package updates (protocol §24); Run sets it up, nil in user mode. PackagesHTTP downloads Composer.
+	Packages     *packages.Planner
+	PackagesHTTP *http.Client
 	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
 	AppsDelay time.Duration
 	// EngineBundle is the scanner engine bundle to keep the engine up to; the zero value is the embedded one (tests).
@@ -132,6 +137,8 @@ type Agent struct {
 	appsPol  atomic.Pointer[policy.Apps] // policy.toml [apps], refreshed every heartbeat
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
 	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
+
+	packages packagesState // package updates (§24, packages.go)
 
 	// Real-time protection (§22, realtime.go).
 	realtime        atomic.Pointer[realtime.Service] // nil while it does not run
@@ -258,6 +265,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop, a.ipListLoop)
 	}
+	if a.Packages == nil {
+		a.Packages = a.newPlanner()
+	}
+	if a.Packages != nil {
+		a.Packages.Clean(ctx) // a preview the last process of the agent started
+	}
 	if a.SiteBlocks != nil {
 		loops = append(loops, a.siteBlocksLoop)
 	}
@@ -267,6 +280,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		go func() { defer wg.Done(); loop(ctx) }()
 	}
 	wg.Wait()
+	a.packages.wg.Wait()
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, ErrRevoked):
 		a.cleanSites()
@@ -403,6 +417,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Metrics:     a.metricsInfo(),
 		Apps:        api.AppsInfo{Enabled: pol.Apps.Enabled},
 		Realtime:    a.realtimeInfo(),
+		Packages:    a.packagesInfo(pol),
 	}
 	var fwSeq int64
 	if a.Firewall != nil {
@@ -617,6 +632,9 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 		}
 	})
 	if rec != nil {
+		if a.packagesBusy(p.ID) {
+			return
+		}
 		if rec.Status == "started" {
 			a.finish(ctx, p.ID, api.CommandResult{Status: "failed", StartedAt: rec.At, FinishedAt: now.Unix(),
 				Execution: &api.Execution{Argv: []string{"scanner"}},
@@ -649,6 +667,10 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 	}
 	if v.Action == policy.SiteBlocks {
 		a.handleSiteBlocks(ctx, p.ID, v, now.Unix())
+		return
+	}
+	if v.Action == policy.PackagesPlan {
+		a.handlePackages(ctx, p.ID, v, now.Unix())
 		return
 	}
 	// 10. scanner engine.
