@@ -653,10 +653,10 @@ func TestInTurn(t *testing.T) {
 func TestRecordedFiles(t *testing.T) {
 	r := runner{
 		"--json-report list":          `{"schema_version":"1.2","type":"report_list","active":[],"stopped":[],"reports":[{"scan_id":"261230-1928.2","path":"/w/found-b.list"},{"scan_id":"261230-1928.1","path":"/w/found-a.list"}]}`,
-		"--json-report 261230-1928.1": `{"schema_version":"1.2","type":"scan","reports":[{"scan_id":"261230-1928.1","completed_epoch":1,"hits":[{"file":"/s/a b.php"}]}]}`,
+		"--json-report 261230-1928.1": `{"schema_version":"1.2","type":"scan","reports":[{"scan_id":"261230-1928.1","completed_epoch":1,"hits":[{"file":"/s/a b.php"},{"file":"/s/a\\xE9.php"}]}]}`,
 	}
 	got, err := recordedFiles(t.Context(), r, "/w/found-a.list")
-	if err != nil || len(got) != 1 || !got["/s/a b.php"] {
+	if err != nil || len(got) != 2 || !got["/s/a b.php"] || !got[`/s/a\xE9.php`] { // paths on the disk, not as the API knows them
 		t.Fatalf("%v %v", got, err)
 	}
 	if got, err := recordedFiles(t.Context(), r, "/w/found-c.list"); err != nil || len(got) != 0 { // all files were gone

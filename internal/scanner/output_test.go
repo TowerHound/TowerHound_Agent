@@ -3,12 +3,14 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -153,9 +155,48 @@ func TestExtractJSONToleratesBannerAndInvalidUTF8(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !json.Valid(raw) || !strings.Contains(string(raw), "�") {
+	if string(raw) != `{"file":"/home/u/\\xFF\\xFE.php"}` {
 		t.Fatalf("invalid UTF-8 was not fixed: %q", raw)
 	}
+}
+
+func TestPrintable(t *testing.T) {
+	for in, want := range map[string]string{
+		"/home/a b/café.php": "/home/a b/café.php", "b\xfc\xe7.php": `b\xFC\xE7.php`, "b\xfe.php": `b\xFE.php`, "\uFFFD": "\uFFFD",
+		`b\xFC.php`: `b\x5CxFC.php`, `b\xfc.php`: `b\xfc.php`, `\\xFC`: `\\x5CxFC`, "\\\xfc": `\\xFC`, `\x5CxFC`: `\x5Cx5CxFC`, "\\xF\xfc": `\xF\xFC`,
+		`C:\x`: `C:\x`, "\xe2\x82": `\xE2\x82`, "\xed\xa0\x80": `\xED\xA0\x80`, "": "",
+	} {
+		if got := Printable(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Whatever the name of a file is: the document has the name that Printable gives it, and no other file has that one.
+func FuzzPrintable(f *testing.F) {
+	for _, s := range []string{"b\xfc\xe7.php", `b\xFC.php`, `\\xFC`, "\\\xfc", `\x5CxFC`, "\\xF\xfc", "a\"b\t\\", "\xed\xa0\x80", "é\uFFFD\xc3"} {
+		f.Add(s)
+	}
+	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\t", `\t`, "\r", `\r`, "\n", `\n`) // as the engine does
+	f.Fuzz(func(t *testing.T, name string) {
+		for _, c := range []byte(name) {
+			if c < 0x20 && c != '\t' && c != '\r' && c != '\n' {
+				t.Skip()
+			}
+		}
+		raw, err := ExtractJSON([]byte(`{"file":"` + escape.Replace(name) + `"}`))
+		var v struct{ File string }
+		if err != nil || json.Unmarshal(raw, &v) != nil || v.File != Printable(name) {
+			t.Fatalf("%q: %v, %q in the document, %q alone", name, err, v.File, Printable(name))
+		}
+		back := regexp.MustCompile(`\\x[0-9A-F]{2}`).ReplaceAllStringFunc(v.File, func(s string) string {
+			b, _ := hex.DecodeString(s[2:])
+			return string(b)
+		})
+		if back != name {
+			t.Fatalf("%q is shown as %q, which is %q", name, v.File, back)
+		}
+	})
 }
 
 // The protocol's example batch (docs/agent-protocol/examples/ingest-request.json in the API repo) was built

@@ -185,7 +185,7 @@ func recordedFiles(ctx context.Context, r scanner.Runner, list string) (map[stri
 			return nil, err
 		}
 		for _, h := range hits {
-			files[h.File] = true
+			files[h.Name] = true
 		}
 	}
 	return files, nil

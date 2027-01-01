@@ -237,7 +237,7 @@ func (x *Executor) run(ctx context.Context, id, action string, argv []string) Ou
 // not print its SCANID, so the list output is polled for a scan of the same path started at or after the command.
 func (x *Executor) findScan(ctx context.Context, path string, started time.Time) *string {
 	deadline := time.Now().Add(orDefault(x.ScanLookup, 15*time.Second))
-	want := strings.TrimRight(path, "/")
+	want := scanner.Printable(strings.TrimRight(path, "/"))
 	for {
 		if l, err := scanner.ReadList(ctx, x.runner()); err == nil {
 			for _, group := range [][]scanner.ScanSummary{l.Active, l.Reports, l.Stopped} {
