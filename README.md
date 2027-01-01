@@ -574,6 +574,42 @@ After the walk the agent checks every PHP project it found (protocol §19.5). Th
   for all of them, and one account gets at most half of what is left. A file is read again only when its size, times or
   inode changed. The checks take at most 30 minutes and rest half of the time.
 
+## System packages and restarts
+
+When the API asks for it (heartbeat response `system`, protocol §25), the agent lists the packages of the operating system every few
+hours, the updates the package manager already knows, and whether a restart waits, so the panel can show them. It only
+looks: it downloads no lists, installs nothing and restarts nothing.
+
+| | Debian, Ubuntu | AlmaLinux, RHEL, Rocky, CloudLinux (8 and newer) |
+|---|---|---|
+| Installed | `/var/lib/dpkg/status` | `rpm -qa` |
+| Updates | `apt-cache policy` | `dnf -C repoquery --upgrades` |
+| Age of the lists | when apt last fetched or confirmed the `InRelease` file | `dnf -C -v repolist` |
+
+- **No trace on the server.** The package managers run in a transient systemd service, `towerhound-system-*`: this same
+  binary, with a read-only disk, no network, none of root's privileges, no view of home directories, password hashes, SSH keys
+  and the agent's own files, 1.5 GB of memory at most and the lowest priority. They
+  get their caches as links in memory. They take no lock, so they neither wait for an update that runs nor hold one up.
+- **The lists are as old as the server lets them get.** The agent does not refresh them. The panel gets the time of the last
+  refresh per repository and says so when it is long ago; an old list that names no update proves nothing. A configured
+  repository whose list never arrived is reported too (`apt-get update --print-uris` names them without fetching anything).
+- **Cost.** About 2 seconds of CPU and 70 MB of memory for 930 packages with apt; about 15 seconds and 190 MB with dnf, which starts four
+  times.
+- **Restart.** The running kernel is compared with the newest installed one of the same flavor. A kernel the packages do not
+  know (of the provider, for example) or a container is reported as such. `/run/reboot-required` and updates of libc, D-Bus and
+  systemd since the last boot count too. Services that still use a library file that was replaced are listed by name; which
+  file it is stays on the server. A process with an extremely long memory map is passed over and its service logged.
+- **What is sent.** Package names, versions and architectures; the names of repositories, never their addresses. A name is
+  sent only if it is known not to be part of an address: for apt what the Release file says, for dnf an id that `repolist` shows and
+  that was not made out of the address. Every other one is sent as `custom`.
+  Also PHP versions with the sites that use them, and whether automatic updates are on.
+- **Not visible:** programs compiled by hand, `/usr/local`, `/opt` without a package, and what runs in containers.
+- **Not available** without root, without systemd 239, and with other package managers.
+- **When.** At the interval of the API, and a few minutes after packages changed on the server.
+- **Switches.** `[system] enabled = false` in `policy.toml` stops it within a minute and makes the API delete what it has.
+  Packages in `exclude` are listed as held. `[metrics] services = false` and `exclude_services` keep services out of
+  it, `[traffic] exclude_sites` sites.
+
 ## Failed SSH logins
 
 When the plan lists the `ssh` kind (lower bound 60 s, default 300 s), the agent counts failed SSH logins per remote
@@ -930,6 +966,10 @@ exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme
 enabled = true          # false: no package update is previewed or made, whatever the panel says (agents before this feature refuse
                         # this section)
 allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
+
+[system]
+enabled = true          # false: no system packages are read (agents before this inventory refuse this section)
+exclude = []            # packages you never want updated, names or glob patterns, e.g. ["mariadb-server*", "docker-ce"]
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
@@ -950,8 +990,8 @@ allow_hosts = []        # addresses or networks of your own Composer repositorie
 - `[ssh]` `enabled = false` stops reading failed SSH logins; nothing read before that is sent any more, except batches
   that were already waiting for delivery.
 - `[realtime]` `enabled = false`, or an `allow` list without `scan_recent`, keeps real-time protection off.
-- File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor`, no health metrics and
-  no project inventory, with the error reported in the heartbeat.
+- File present but invalid (unknown key/action, invalid root or pattern) → fail safe: `monitor`, no health metrics,
+  no project and no system inventory, with the error reported in the heartbeat.
 
 ## Scanner engine settings
 
@@ -1016,6 +1056,7 @@ already had it enabled keeps it).
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the tables of the automatically blocked and of the known bad addresses |
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
 | `internal/packages` | Previews of package updates: owner, PHP version, signed Composer records, the restricted process and its self-check |
+| `internal/system` | Packages of the operating system, their updates, waiting restarts, PHP versions: the restricted process, apt and dnf readers, services with replaced libraries |
 | `internal/realtime` | Real-time protection: kernel events (fanotify, or inotify without root), moved directories, queues, rounds of the scanner engine, catch-up scans |
 | `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
 | `internal/siteblock` | Addresses blocked in the `.htaccess` files of a cPanel account without root: the block, safe replacement of the file, the sites, the self-check |

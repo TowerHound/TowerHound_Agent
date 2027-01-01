@@ -35,6 +35,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/spool"
 	"github.com/TowerHound/TowerHound_Agent/internal/sshlog"
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
+	"github.com/TowerHound/TowerHound_Agent/internal/system"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
@@ -137,6 +138,12 @@ type Agent struct {
 	appsPlan atomic.Int64                // seconds between two inventories; 0 = the API does not ask for one
 	webCheck atomic.Pointer[webCheck]    // the requests of the last project checks to this server's own sites
 
+	System      systemCollector               // takes the inventory of the operating system (§25, system.go); nil in user mode
+	SystemDelay time.Duration                 // like AppsDelay
+	systemPol   atomic.Pointer[policy.System] // policy.toml [system], refreshed every heartbeat
+	systemPlan  atomic.Int64                  // seconds between two inventories; 0 = the API does not ask for one
+	systemInfo  systemState                   // the heartbeat's part
+
 	packages packagesState // package updates (§24, packages.go)
 
 	// Real-time protection (§22, realtime.go).
@@ -171,6 +178,7 @@ type Agent struct {
 	wakeMetrics   chan struct{}
 	wakeApps      chan struct{}
 	rescanApps    atomic.Bool // the projects changed: read them now
+	wakeSystem    chan struct{}
 	wakeIPList    chan struct{}
 	wakeRealtime  chan struct{}
 
@@ -226,6 +234,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.ipsAllowed.Store(local.IPSEnabled)
 	a.ipsMayBlock.Store(local.Permits(policy.FirewallApply))
 	a.setAppsPolicy(local.Apps)
+	a.wakeSystem = make(chan struct{}, 1)
+	a.setSystemPolicy(local.System)
 	a.wakeRealtime = make(chan struct{}, 1)
 	a.setRealtimePolicy(local)
 	a.realtimeWanted.Store(readRealtime(a.Paths, a.Config.AgentID).Enabled)
@@ -262,6 +272,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	if a.Packages == nil && !config.UserMode() {
 		a.Packages = a.newPlanner()
+	}
+	if a.System == nil && !config.UserMode() {
+		a.System = system.NewCollector(agentBinary())
+	}
+	if a.System != nil {
+		loops = append(loops, a.systemLoop)
 	}
 	if a.Packages != nil {
 		a.Packages.Clean(ctx) // what the last process of the agent started
@@ -392,6 +408,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		signal(a.wakeSiteBlocks)
 	}
 	a.setAppsPolicy(pol.Apps)
+	a.setSystemPolicy(pol.System)
 	a.setRealtimePolicy(pol)
 	_ = a.skipServerFiles(pol) // logged
 	targets := a.Probe.ScanTargets(pol.ExtraScanRoots)
@@ -415,6 +432,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		Apps:        api.AppsInfo{Enabled: pol.Apps.Enabled},
 		Realtime:    a.realtimeInfo(),
 		Packages:    a.packagesInfo(pol),
+		System:      a.systemBlock(pol),
 	}
 	var fwSeq int64
 	if a.Firewall != nil {
@@ -469,6 +487,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	}
 	a.applyMetricsPlan(resp.MetricsPlan)
 	a.applyAppsPlan(resp.Apps)
+	a.applySystemPlan(resp.System)
 	a.applyRealtime(resp.Realtime)
 	a.offerIPList(resp)
 	var resend []string
