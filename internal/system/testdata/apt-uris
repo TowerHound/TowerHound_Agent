@@ -1,0 +1,12 @@
+'http://archive.ubuntu.com/ubuntu/dists/noble/InRelease' archive.ubuntu.com_ubuntu_dists_noble_InRelease 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease' archive.ubuntu.com_ubuntu_dists_noble-updates_InRelease 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-security/InRelease' archive.ubuntu.com_ubuntu_dists_noble-security_InRelease 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-src/InRelease' archive.ubuntu.com_ubuntu_dists_noble-src_InRelease 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble/main/binary-amd64/Packages.xz' archive.ubuntu.com_ubuntu_dists_noble_main_binary-amd64_Packages 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-updates/main/binary-amd64/Packages.xz' archive.ubuntu.com_ubuntu_dists_noble-updates_main_binary-amd64_Packages 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-security/main/binary-amd64/Packages.xz' archive.ubuntu.com_ubuntu_dists_noble-security_main_binary-amd64_Packages 0 
+'http://archive.ubuntu.com/ubuntu/dists/noble-security/main/i18n/Translation-en.xz' archive.ubuntu.com_ubuntu_dists_noble-security_main_i18n_Translation-en 0 
+'https://user:s3cret@repo.internal.example/./InRelease' repo.internal.example_._InRelease 0 
+'https://user:s3cret@repo.internal.example/./Packages.xz' repo.internal.example_._Packages 0 
+'file:/opt/repo/./InRelease' _opt_repo_._InRelease 0 
+'file:/opt/repo/./Packages.xz' _opt_repo_._Packages 0 

@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,7 +76,16 @@ func readDpkg(root string) (list []Package, native string, err error) {
 }
 
 // aptRelease is what the Release file of a repository says about itself.
-type aptRelease struct{ origin, name string }
+type aptRelease struct{ origin, codename, suite string }
+
+// repo names a repository "Ubuntu noble-updates". suite is where the address says it is. It is part of the name only if the
+// Release file has it as well: it can be a part of an address too, with a key in it.
+func (r aptRelease) repo(suite string) string {
+	if suite == "" || suite != r.suite && suite != r.codename {
+		suite = cmp.Or(r.codename, r.suite)
+	}
+	return joinRepo(r.origin, suite)
+}
 
 // parseSources reads `apt-cache policy` without arguments: the release behind every source line.
 func parseSources(out string) map[string]aptRelease {
@@ -98,9 +109,9 @@ func parseSources(out string) map[string]aptRelease {
 			case "o":
 				r.origin = v
 			case "n":
-				r.name = v
+				r.codename = v
 			case "a":
-				r.name = cmp.Or(r.name, v)
+				r.suite = v
 			}
 		}
 		if source != "" {
@@ -118,15 +129,11 @@ func aptRepo(source string, releases map[string]aptRelease) string {
 	if len(f) < 2 {
 		return ""
 	}
-	suite := f[1]
-	if i := strings.LastIndex(suite, "/"); i >= 0 {
-		suite = suite[:i] // without the component
+	suite := ""
+	if i := strings.LastIndex(f[1], "/"); i >= 0 {
+		suite = f[1][:i] // without the component
 	}
-	r := releases[source]
-	if suite == "." || suite == "" {
-		suite = r.name
-	}
-	return joinRepo(r.origin, suite)
+	return releases[source].repo(suite)
 }
 
 // parsePolicy reads `apt-cache policy name…` into the installed packages: where the installed version came from, if a
@@ -202,22 +209,89 @@ func parsePolicy(out, native string, list []Package, releases map[string]aptRele
 // it: apt replaces or confirms the file when the server answers and leaves it alone when it does not.
 func aptRepos(root string) []Repo {
 	var out []Repo
-	for _, pattern := range []string{"*_InRelease", "*_Release"} {
-		files, _ := filepath.Glob(filepath.Join(root+aptLists, pattern))
-		for _, file := range files {
-			st, err := os.Stat(file)
-			if err != nil || !st.Mode().IsRegular() {
-				continue
-			}
-			var at int64
-			if s, ok := st.Sys().(*syscall.Stat_t); ok {
-				at = int64(s.Ctim.Sec)
-			}
-			out = addRepo(out, releaseName(file), at)
+	entries, _ := os.ReadDir(root + aptLists)
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), "_InRelease") && !strings.HasSuffix(e.Name(), "_Release") {
+			continue
+		}
+		file := filepath.Join(root+aptLists, e.Name())
+		st, err := os.Stat(file)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		var at int64
+		if s, ok := st.Sys().(*syscall.Stat_t); ok {
+			at = int64(s.Ctim.Sec)
+		}
+		out = addRepo(out, releaseName(file), at)
+	}
+	return out
+}
+
+// missingRepos names the repositories apt is told to use but has no list of: it never reached them, or refused their key.
+// `apt-cache policy` does not mention them. uris is what `apt-get update --print-uris` would fetch, one file in a line:
+//
+//	'http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease' security.ubuntu.com_ubuntu_dists_noble-security_InRelease 0
+func missingRepos(root, uris string) []Repo {
+	var releases, packages []string // what the names of the files of a repository start with; the files with packages
+	for line := range strings.Lines(uris) {
+		uri, rest, ok := strings.Cut(strings.TrimPrefix(line, "'"), "' ")
+		f := strings.Fields(rest)
+		if !ok || len(f) == 0 {
+			continue
+		}
+		switch scheme, _, _ := strings.Cut(uri, ":"); scheme {
+		case "cdrom", "file", "copy": // no network can keep apt from them, and it does not always copy their lists
+			continue
+		}
+		if name, ok := strings.CutSuffix(f[0], "InRelease"); ok {
+			releases = append(releases, name)
+		} else if strings.HasSuffix(f[0], "Packages") {
+			packages = append(packages, f[0])
 		}
 	}
-	slices.SortFunc(out, func(a, b Repo) int { return strings.Compare(a.Name, b.Name) })
+	entries, _ := os.ReadDir(root + aptLists)
+	// Without a Release file, which apt accepts of a repository marked as trusted, there are only the packages.
+	have := func(name string) bool {
+		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			rest, ok := strings.CutPrefix(e.Name(), name)
+			return ok && (rest == "InRelease" || rest == "Release" || slices.ContainsFunc(packages, func(p string) bool { return strings.HasPrefix(e.Name(), p) }))
+		})
+	}
+	// No Release file says what the repository calls itself, and a suite can be a part of an address. The ones of the
+	// distribution are known: "noble-security".
+	ours := regexp.MustCompile(`^` + regexp.QuoteMeta(cmp.Or(osCodename(root), " ")) + `(-[a-z]+){0,3}$`)
+	var out []Repo
+	for _, name := range releases {
+		if have(name) || !slices.ContainsFunc(packages, func(p string) bool { return strings.HasPrefix(p, name) }) { // only sources
+			continue
+		}
+		repo := customRepo
+		if suite := suiteOf(strings.TrimSuffix(name, "_")); ours.MatchString(suite) {
+			repo = suite
+		}
+		out = addRepo(out, repo, 0)
+	}
 	return out
+}
+
+func osCodename(root string) string {
+	for line := range strings.Lines(read(root + "/etc/os-release")) {
+		if v, ok := strings.CutPrefix(line, "VERSION_CODENAME="); ok {
+			return strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return ""
+}
+
+// suiteOf reads the suite out of the name of a list, "archive.ubuntu.com_ubuntu_dists_noble-updates"; "" = it has none.
+func suiteOf(name string) string {
+	i := strings.LastIndex(name, "_dists_")
+	if i < 0 {
+		return ""
+	}
+	suite, _ := url.PathUnescape(strings.ReplaceAll(name[i+len("_dists_"):], "_", "/"))
+	return suite
 }
 
 // releaseName builds the same name as aptRepo from the Release file: the origin is in it, the suite in the name apt gave
@@ -239,12 +313,8 @@ func releaseName(file string) string {
 			field[k] = strings.TrimSpace(v)
 		}
 	}
-	suite := cmp.Or(field["Codename"], field["Suite"])
 	name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(file), "_InRelease"), "_Release")
-	if _, dist, ok := strings.Cut(name, "_dists_"); ok {
-		suite = strings.ReplaceAll(dist, "_", "/")
-	}
-	return joinRepo(field["Origin"], suite)
+	return aptRelease{field["Origin"], field["Codename"], field["Suite"]}.repo(suiteOf(name))
 }
 
 // joinRepo makes "Ubuntu noble-updates" of origin and suite.
@@ -293,14 +363,24 @@ func (w *worker) apt(ctx context.Context) error {
 		}
 		_ = os.Symlink(w.root+"/var/cache/apt/"+name, filepath.Join(cache, name))
 	}
+	// This only prints what an update would fetch.
+	if uris, err := w.output(ctx, "apt-get", "-o", "Dir::Cache="+cache, "--print-uris", "update"); err != nil {
+		w.warn("apt-get --print-uris update", err)
+		w.s.Incomplete = true // a repository without a list would go unnoticed
+	} else {
+		for _, r := range missingRepos(w.root, string(uris)) {
+			w.s.Repos = addRepo(w.s.Repos, r.Name, 0)
+		}
+	}
+	slices.SortFunc(w.s.Repos, func(a, b Repo) int { return strings.Compare(a.Name, b.Name) })
 	policy := []string{"-o", "Dir::Cache=" + cache, "policy"}
-	sources, err := w.output(ctx, "apt-cache", policy...)
+	files, err := w.output(ctx, "apt-cache", policy...)
 	if err == nil && len(names) > 0 {
 		var out []byte
 		if out, err = w.output(ctx, "apt-cache", slices.Concat(policy, []string{"--"}, names)...); err == nil {
-			releases := parseSources(string(sources))
+			releases := parseSources(string(files))
 			parsePolicy(string(out), native, w.s.Packages, releases)
-			w.s.Checked = len(w.s.Repos) > 0
+			w.s.Checked = slices.ContainsFunc(w.s.Repos, func(r Repo) bool { return r.RefreshedAt > 0 })
 		}
 	}
 	if err != nil {

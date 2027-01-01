@@ -20,6 +20,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/hostinfo"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/mockapi"
+	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/system"
 )
 
@@ -139,6 +140,25 @@ func TestSystemInventory(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if n, _ := fake.state(); n != 2 || len(mock.SystemSnapshots()) != 1 {
 		t.Fatalf("%d runs, %d sent after it was switched off", n, len(mock.SystemSnapshots()))
+	}
+
+	// policy.toml breaks between two heartbeats: which sites it keeps back is not known, so nothing is read or sent. The
+	// same if it breaks while the snapshot is taken.
+	pol := policy.System{Enabled: true}
+	setPolicy("[traffic\n")
+	if err := a.sendSystem(ctx, &pol, api.NewBackoff()); !errors.Is(err, errPolicyChanged) {
+		t.Fatalf("with a broken policy.toml: %v", err)
+	}
+	if n, _ := fake.state(); n != 2 {
+		t.Fatal("packages were read with a broken policy.toml")
+	}
+	setPolicy("")
+	fake.mu.Lock()
+	fake.during = func() { setPolicy("[traffic]\nexclude_sites = [\"new.example\"]\n") }
+	fake.runs-- // this one is not the loop's
+	fake.mu.Unlock()
+	if err := a.sendSystem(ctx, &pol, api.NewBackoff()); !errors.Is(err, errPolicyChanged) || len(mock.SystemSnapshots()) != 1 {
+		t.Fatalf("with a policy.toml that changed meanwhile: %v", err)
 	}
 
 	// A failed run sends nothing and does not repeat before the interval.

@@ -35,7 +35,7 @@ type worker struct {
 	notes string // what the last command wrote to stderr
 
 	s           Snapshot
-	repoNames   map[string]string // ids of repositories that must not be sent → what is sent instead
+	repoNames   map[string]string // repository id → the name that is sent
 	installedAt func(Package) int64
 }
 

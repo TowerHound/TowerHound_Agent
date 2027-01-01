@@ -117,48 +117,83 @@ func applyUpdates(list []Package, allowed, all []rpmLine, names map[string]strin
 	}
 }
 
-// dnfName is the name to send for a repository id. names holds the ids that must not be sent.
+// installerRepo is where the packages of the installation come from. It is never configured.
+const installerRepo = "anaconda"
+
+// dnfName is the name to send for a repository id. names has what `repolist` says about the configured ones. Nothing is
+// known about any other id, so it could be one that was made out of an address.
 func dnfName(id string, names map[string]string) string {
 	if n, ok := names[id]; ok {
 		return n
 	}
-	return repoName(id)
+	if id == installerRepo {
+		return id
+	}
+	return customRepo
 }
 
-// parseRepolist reads `dnf -v repolist`: the ids of the enabled repositories and when each was last confirmed. names has
-// the ids that `dnf config-manager --add-repo ADDRESS` made out of an address, with its host name and possibly a password.
+// parseRepolist reads `dnf -v repolist --all`: the enabled repositories and when each was last confirmed, and for every id
+// the name to send. `dnf config-manager --add-repo ADDRESS` makes the id out of the address, with its host name and the key
+// or password in it; those are custom.
 func parseRepolist(out string) (repos []Repo, names map[string]string) {
 	names = map[string]string{}
-	id, address := "", false
-	var at int64
+	id, key, field := "", "", map[string]string{}
 	flush := func() {
 		if id == "" {
 			return
 		}
-		if address {
+		names[id] = repoName(id)
+		if fromAddress(id, field["Repo-baseurl"]+" "+field["Repo-mirrors"]+" "+field["Repo-metalink"]) {
 			names[id] = customRepo
 		}
-		repos = addRepo(repos, dnfName(id, names), at)
-		id, address, at = "", false, 0
+		if field["Repo-status"] != "disabled" {
+			repos = addRepo(repos, names[id], lastRefresh(field["Repo-expire"]))
+		}
+		id, field = "", map[string]string{}
 	}
 	for line := range strings.Lines(out) {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		k, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
 			continue
 		}
-		value = strings.TrimSpace(value)
-		switch strings.TrimSpace(key) {
-		case "Repo-id":
+		k, value = strings.TrimSpace(k), strings.TrimSpace(value)
+		switch {
+		case k == "" || strings.Trim(k, ".") == "": // dnf breaks long values
+			field[key] += value
+			continue
+		case k == "Repo-id":
 			flush()
 			id = value
-		case "Repo-name":
-			address = strings.Contains(value, "config-manager from")
-		case "Repo-expire":
-			at = lastRefresh(value)
 		}
+		key, field[k] = k, value
 	}
 	flush()
 	return repos, names
+}
+
+var (
+	urlHost = regexp.MustCompile(`[a-z][a-z0-9+.-]*://([^/\s,]+)`)
+	// hostID is an id that starts with the name or number of a host: "dl.example.io_key_rpm_el8".
+	hostID = regexp.MustCompile(`^(?:[a-z0-9-]+\.)+(?:[a-z][a-z0-9-]*[a-z0-9]|[0-9]+\.[0-9]+\.[0-9]+)(?::[0-9]+)?_`)
+	noWord = regexp.MustCompile(`[^a-z0-9]+`)
+)
+
+// fromAddress reports whether a repository id was made out of an address: it has the host of one of its addresses in it, or
+// it looks like one, in case the address was changed later.
+func fromAddress(id, addresses string) bool {
+	id = strings.ToLower(id)
+	if hostID.MatchString(id) {
+		return true
+	}
+	words := func(s string) string { return "_" + strings.Trim(noWord.ReplaceAllString(s, "_"), "_") + "_" }
+	for _, m := range urlHost.FindAllStringSubmatch(strings.ToLower(addresses), -1) {
+		host := m[1][strings.LastIndex(m[1], "@")+1:]
+		host, _, _ = strings.Cut(strings.TrimPrefix(host, "www."), ":")
+		if host != "" && strings.Contains(words(id), words(host)) {
+			return true
+		}
+	}
+	return false
 }
 
 var ignoredRe = regexp.MustCompile(`(?m)^Ignoring repositories: (.+)$`)
@@ -324,7 +359,7 @@ func (w *worker) dnfUpdates(ctx context.Context) error {
 	if err := linkCache(w.root, cache); err != nil {
 		return err
 	}
-	out, err := run("-v", "repolist", "--enabled")
+	out, err := run("-v", "repolist", "--all")
 	if err != nil {
 		return err
 	}

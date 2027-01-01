@@ -59,7 +59,8 @@ func TestOnServer(t *testing.T) {
 	for p := range before {
 		t.Errorf("removed: %s", p)
 	}
-	t.Logf("%d packages, %d updates, checked %v, incomplete %v, %d old services", len(s.Packages), s.Updates(), s.Checked, s.Incomplete, len(OldServices("", func(string) bool { return true })))
+	old, skipped := OldServices("", func(string) bool { return true })
+	t.Logf("%d packages, %d updates, checked %v, incomplete %v, %d old services, %d skipped", len(s.Packages), s.Updates(), s.Checked, s.Incomplete, len(old), len(skipped))
 	if file := os.Getenv("TOWERHOUND_SYSTEM_OUT"); file != "" {
 		b, _ := json.MarshalIndent(s, "", " ")
 		_ = os.WriteFile(file, b, 0o600)

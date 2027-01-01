@@ -550,18 +550,22 @@ looks: it downloads no lists, installs nothing and restarts nothing.
 | Age of the lists | when apt last fetched or confirmed the `InRelease` file | `dnf -C -v repolist` |
 
 - **No trace on the server.** The package managers run in a transient systemd service, `towerhound-system-*`: this same
-  binary, with a read-only disk, no network, none of root's privileges, 1.5 GB of memory at most and the lowest priority. They
+  binary, with a read-only disk, no network, none of root's privileges, no view of home directories, password hashes, SSH keys
+  and the agent's own files, 1.5 GB of memory at most and the lowest priority. They
   get their caches as links in memory. They take no lock, so they neither wait for an update that runs nor hold one up.
 - **The lists are as old as the server lets them get.** The agent does not refresh them. The panel gets the time of the last
-  refresh per repository and says so when it is long ago; an old list that names no update proves nothing.
+  refresh per repository and says so when it is long ago; an old list that names no update proves nothing. A configured
+  repository whose list never arrived is reported too (`apt-get update --print-uris` names them without fetching anything).
 - **Cost.** About 2 seconds of CPU and 70 MB of memory for 930 packages with apt; about 15 seconds and 190 MB with dnf, which starts four
   times.
 - **Restart.** The running kernel is compared with the newest installed one of the same flavor. A kernel the packages do not
   know (of the provider, for example) or a container is reported as such. `/run/reboot-required` and updates of libc, D-Bus and
   systemd since the last boot count too. Services that still use a library file that was replaced are listed by name; which
-  file it is stays on the server.
-- **What is sent.** Package names, versions and architectures; the names of repositories, never their addresses (one that dnf named after
-  its address is sent as `custom`); PHP versions with the sites that use them; whether automatic updates are on.
+  file it is stays on the server. A process with an extremely long memory map is passed over and its service logged.
+- **What is sent.** Package names, versions and architectures; the names of repositories, never their addresses. A name is
+  sent only if it is known not to be part of an address: for apt what the Release file says, for dnf an id that `repolist` shows and
+  that was not made out of the address. Every other one is sent as `custom`.
+  Also PHP versions with the sites that use them, and whether automatic updates are on.
 - **Not visible:** programs compiled by hand, `/usr/local`, `/opt` without a package, and what runs in containers.
 - **Not available** without root, without systemd 239, and with other package managers.
 - **When.** At the interval of the API, and a few minutes after packages changed on the server.

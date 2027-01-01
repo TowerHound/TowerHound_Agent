@@ -1,13 +1,16 @@
 package system
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -72,12 +75,13 @@ func ubuntu(t *testing.T) (string, map[string]string) {
 	root := t.TempDir()
 	put(t, root, "/usr/bin/apt-cache", "")
 	put(t, root, dpkgStatus, fixture(t, "dpkg-status"))
-	release := "Origin: Ubuntu\nLabel: Ubuntu\nSuite: noble-updates\nCodename: noble\nMD5Sum:\n"
 	for _, suite := range []string{"noble", "noble-updates", "noble-security"} {
-		put(t, root, aptLists+"/archive.ubuntu.com_ubuntu_dists_"+suite+"_InRelease", release)
+		put(t, root, aptLists+"/archive.ubuntu.com_ubuntu_dists_"+suite+"_InRelease", "Origin: Ubuntu\nLabel: Ubuntu\nSuite: "+suite+"\nCodename: noble\nMD5Sum:\n")
 	}
+	put(t, root, "/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=noble\n")
 	put(t, root, aptLists+"/user:"+secret+"@repo.internal.example_._Release", "Suite: stable\nCodename: main\nMD5Sum:\n")
-	return root, map[string]string{" policy": fixture(t, "apt-sources"), " policy --": fixture(t, "apt-policy"), "apt-config dump": "APT::Periodic \"\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"}
+	put(t, root, aptLists+"/repo.internal.example_._Release", "Suite: stable\nCodename: main\nMD5Sum:\n")
+	return root, map[string]string{" policy": fixture(t, "apt-sources"), " policy --": fixture(t, "apt-policy"), "--print-uris update": fixture(t, "apt-uris"), "apt-config dump": "APT::Periodic \"\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"}
 }
 
 func TestAPT(t *testing.T) {
@@ -130,8 +134,85 @@ func TestAPT(t *testing.T) {
 		}
 	}
 	for _, line := range *ran {
-		if f := strings.Fields(line); f[0] != "apt-cache" && f[0] != "apt-config" {
+		if f := strings.Fields(line); f[0] != "apt-cache" && f[0] != "apt-config" && line != "apt-get -o Dir::Cache=TMP/apt --print-uris update" {
 			t.Errorf("ran %s", line)
+		}
+	}
+}
+
+// A list that was never fetched is not mentioned by apt-cache. Without it "no update" would be a wrong answer.
+func TestAPTMissingList(t *testing.T) {
+	take := func(change func(root string, answers map[string]string)) Snapshot {
+		root, answers := ubuntu(t)
+		change(root, answers)
+		w, _ := fake(t, root, answers)
+		if err := w.collect(t.Context(), job{}); err != nil {
+			t.Fatal(err)
+		}
+		return w.s
+	}
+	never := func(s Snapshot) (names []string) {
+		for _, r := range s.Repos {
+			if r.RefreshedAt == 0 {
+				names = append(names, r.Name)
+			}
+		}
+		return names
+	}
+	const security = aptLists + "/archive.ubuntu.com_ubuntu_dists_noble-security_"
+	if s := take(func(string, map[string]string) {}); len(never(s)) != 0 {
+		t.Errorf("all lists are there: %q", never(s))
+	}
+	s := take(func(root string, _ map[string]string) { os.Remove(root + security + "InRelease") })
+	if !slices.Equal(never(s), []string{"noble-security"}) || !s.Checked {
+		t.Errorf("without the security list: %+v", s.Repos)
+	}
+	// A repository marked as trusted needs no Release file.
+	s = take(func(root string, _ map[string]string) {
+		os.Remove(root + security + "InRelease")
+		put(t, root, security+"main_binary-amd64_Packages.lz4", "")
+	})
+	if len(never(s)) != 0 {
+		t.Errorf("with the packages only: %+v", s.Repos)
+	}
+	s = take(func(root string, _ map[string]string) {
+		os.Remove(root + aptLists + "/user:" + secret + "@repo.internal.example_._Release")
+		os.Remove(root + aptLists + "/repo.internal.example_._Release")
+	})
+	if !slices.Equal(never(s), []string{customRepo}) {
+		t.Errorf("without the list of the unknown repository: %+v", s.Repos)
+	}
+	if s := take(func(_ string, answers map[string]string) { delete(answers, "--print-uris update") }); !s.Incomplete {
+		t.Error("it is not known whether lists are missing")
+	}
+}
+
+// A suite can be part of an address, with a key in it. Only what the Release file says is a name.
+func TestAPTNames(t *testing.T) {
+	root := t.TempDir()
+	const release = "Origin: Acme\nSuite: stable\nCodename: main\nMD5Sum:\n"
+	put(t, root, aptLists+"/host.example_"+secret+"_deb_InRelease", release)
+	put(t, root, aptLists+"/host.example_dists_"+secret+"_dists_stable_InRelease", release)
+	put(t, root, aptLists+"/host.example_dists_"+secret+"_InRelease", "MD5Sum:\n")
+	var names []string
+	for _, r := range aptRepos(root) {
+		names = append(names, r.Name)
+	}
+	if slices.Sort(names); !slices.Equal(names, []string{"Acme main", "Acme stable", customRepo}) {
+		t.Errorf("%q", names)
+	}
+	r := aptRelease{"Acme", "main", "stable"}
+	for source, want := range map[string]string{
+		"https://host.example " + secret + "/deb/ Packages":               "Acme main",
+		"https://host.example " + secret + "/stable/main amd64 Packages":  "Acme main",
+		"https://host.example/" + secret + " stable/main amd64 Packages":  "Acme stable",
+		"https://host.example/" + secret + " main/contrib amd64 Packages": "Acme main",
+	} {
+		if got := aptRepo(source, map[string]aptRelease{source: r}); got != want {
+			t.Errorf("%s: %q", source, got)
+		}
+		if got := aptRepo(source, nil); got != customRepo {
+			t.Errorf("%s without a Release file: %q", source, got)
 		}
 	}
 }
@@ -287,8 +368,75 @@ func TestDNFWithoutLists(t *testing.T) {
 	if err := w.collect(t.Context(), job{}); err != nil {
 		t.Fatal(err)
 	}
-	if w.s.Checked || len(w.s.Packages) == 0 || find(t, w.s, "openssl").Repo != "baseos" {
+	if w.s.Checked || len(w.s.Packages) == 0 || find(t, w.s, "openssl").Repo != customRepo {
 		t.Fatalf("%+v", w.s)
+	}
+}
+
+// `dnf config-manager --add-repo` makes the id of a repository out of its address, key included. Only ids that repolist
+// shows with an address they were not made of are sent.
+func TestDNFAddressIDs(t *testing.T) {
+	const id = "dl.example.io_" + secret + "_acme_rpm_el8"
+	repo := func(id, status, name, url string) string {
+		return "\nRepo-id            : " + id + "\nRepo-name          : " + name + "\nRepo-status        : " + status + "\nRepo-baseurl       : " + url +
+			"\nRepo-expire        : 172800 second(s) (last: Fri Jan  1 14:35:06 2027)\n"
+	}
+	root, answers := almalinux(t)
+	installed := strings.ReplaceAll(answers["--installed"], "repo.internal.example_el8", id)
+	for name, c := range map[string]struct {
+		repolist string
+		want     string // of mariadb-server
+	}{
+		"removed":                 {answers["repolist"], customRepo},
+		"repolist fails":          {"", customRepo},
+		"disabled":                {answers["repolist"] + repo(id, "disabled", "created by dnf config-manager from https://dl.example.io/"+secret, "https://dl.example.io/"+secret+"/acme/rpm/el8"), customRepo},
+		"other name":              {answers["repolist"] + repo(id, "enabled", "added from: https://dl.example.io/"+secret, "https://www.dl.example.io/"+secret+"/acme/rpm/el8"), customRepo},
+		"the address was changed": {answers["repolist"] + repo(id, "enabled", "Acme", "https://new.example/"), customRepo},
+	} {
+		a := map[string]string{"rpm -qa": answers["rpm -qa"], "--installed": installed, "repoquery --upgrades": answers["repoquery --upgrades"], "--disableexcludes=all": strings.ReplaceAll(answers["--disableexcludes=all"], "repo.internal.example_el8", id)}
+		if c.repolist != "" {
+			a["repolist"] = c.repolist
+		}
+		w, _ := fake(t, root, a)
+		if err := w.collect(t.Context(), job{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := find(t, w.s, "mariadb-server").Repo; got != c.want {
+			t.Errorf("%s: %q", name, got)
+		}
+		if b, _ := json.Marshal(w.s); strings.Contains(string(b), secret) || strings.Contains(string(b), "example") {
+			t.Errorf("%s: the address is sent: %s", name, b)
+		}
+	}
+
+	// dnf left this one out, as it has no list of it, and shows it as disabled.
+	repos, names := parseRepolist(repo("epel", "disabled", "Extra Packages", "https://dl.fedoraproject.org/pub/epel/8/Everything/x86_64/") + repo("crb", "enabled", "CRB", "https://repo.almalinux.org/crb"))
+	if len(repos) != 1 || repos[0].Name != "crb" || dnfName("epel", names) != "epel" || dnfName(installerRepo, names) != installerRepo || dnfName("unknown", names) != customRepo {
+		t.Errorf("%+v %v", repos, names)
+	}
+}
+
+func TestFromAddress(t *testing.T) {
+	for _, c := range []struct {
+		id, address string
+		want        bool
+	}{
+		{"baseos", "http://mirror.example/8/BaseOS/x86_64/os/ (9 more)", false},
+		{"epel", "https://dl.fedoraproject.org/pub/epel/8/", false},
+		{"mysql84-community", "http://repo.mysql.com/yum/mysql-8.4-community/el/9/", false},
+		{"copr:copr.fedorainfracloud.org:group:project", "https://download.copr.fedorainfracloud.org/results/group/project/", false},
+		{"rhel-9-for-x86_64-baseos-rpms", "https://cdn.redhat.com/content/dist/rhel9/", false},
+		{"repo.example.com", "https://repo.example.com", true},
+		{"build_rpm_key", "http://build/rpm/key", true},
+		{"10.0.0.5_key", "http://10.0.0.5/key", true},
+		{"10.0.0.5_key", "", true},
+		{"pass_host.example_8443_key", "https://user:pass@host.example:8443/key", true},
+		{"My-Host.example_key", "https://my-host.example/key", true},
+		{"xn--bcher-kva.example_key", "https://bücher.example/key", true},
+	} {
+		if got := fromAddress(c.id, c.address); got != c.want {
+			t.Errorf("%s from %s: %v", c.id, c.address, got)
+		}
 	}
 }
 
@@ -404,9 +552,67 @@ func TestOldServices(t *testing.T) {
 	proc("12", "0::/system.slice/redis.service", "7f0-7f1 r-xp 0 08:01 1 /usr/lib/libc.so.6\n7f0-7f1 r--p 0 08:01 1 /usr/lib/old.so (deleted)\n7f0-7f1 rwxs 0 00:01 1 /dev/zero (deleted)\n7f0-7f1 r-xp 0 08:01 1 /home/bob/x.so (deleted)")
 	proc("13", "0::/system.slice/secret-app.service", gone)
 	proc("14", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nginx.service", gone) // a user's own unit
-	got := OldServices(root, func(u string) bool { return u != "secret-app.service" })
-	if !slices.Equal(got, []string{"nginx.service", "php-fpm@a.service"}) {
-		t.Fatalf("%q", got)
+	got, skipped := OldServices(root, func(u string) bool { return u != "secret-app.service" })
+	if !slices.Equal(got, []string{"nginx.service", "php-fpm@a.service"}) || len(skipped) != 0 {
+		t.Fatalf("%q %q", got, skipped)
+	}
+}
+
+// endless is a memory map that never ends and is not read into memory.
+type endless struct {
+	line []byte
+	read int
+}
+
+func (e *endless) Read(b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		c := copy(b[n:], e.line[(e.read+n)%len(e.line):])
+		n += c
+	}
+	e.read += n
+	return n, nil
+}
+
+// The owner of a process decides how long its memory map is. The agent must neither run out of memory nor of time.
+func TestMemoryMapLimits(t *testing.T) {
+	const gone = "7f0-7f1 r-xp 00026000 08:01 123 /usr/lib/libssl.so.3 (deleted)\n"
+	later := time.Now().Add(time.Minute)
+	scan := func(r io.Reader, max int64, until time.Time) (bool, error) {
+		return usesOldCode(bufio.NewReaderSize(r, maxMapLine), max, until)
+	}
+	long := "7f0-7f1 r-xp 0 08:01 1 /home/bob/" + strings.Repeat("x", 3*maxMapLine) + "/usr/lib/a (deleted)\n"
+	if found, err := scan(strings.NewReader(long), maxMapBytes, later); found || err != nil {
+		t.Errorf("a long line: %v %v", found, err)
+	}
+	if found, err := scan(strings.NewReader(long+gone), maxMapBytes, later); !found || err != nil {
+		t.Errorf("behind a long line: %v %v", found, err)
+	}
+	for name, line := range map[string]string{"lines": "7f0-7f1 r--p 0 08:01 1 /home/bob/x\n", "one line": "x"} {
+		e := &endless{line: []byte(line)}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		found, err := scan(e, maxMapBytes, later)
+		runtime.ReadMemStats(&after)
+		if found || !errors.Is(err, errMapLimit) || e.read > maxMapBytes+maxMapLine {
+			t.Errorf("%s: %v %v after %d bytes", name, found, err, e.read)
+		}
+		if used := after.TotalAlloc - before.TotalAlloc; used > 1<<20 {
+			t.Errorf("%s: %d bytes of memory", name, used)
+		}
+	}
+	if _, err := scan(&endless{line: []byte("x\n")}, 1<<60, time.Now().Add(50*time.Millisecond)); !errors.Is(err, errMapLimit) {
+		t.Errorf("time: %v", err)
+	}
+
+	root := t.TempDir()
+	for pid, unit := range map[string]string{"10": "a", "11": "b", "12": "b", "13": "c"} {
+		put(t, root, "/proc/"+pid+"/cgroup", "0::/system.slice/"+unit+".service\n")
+		put(t, root, "/proc/"+pid+"/maps", map[string]string{"10": gone, "11": strings.Repeat("7f0-7f1 r--p 0 08:01 1 /x\n", 100), "12": gone, "13": strings.Repeat("7f0-7f1 r--p 0 08:01 1 /x\n", 100)}[pid])
+	}
+	old, skipped := oldServices(root, func(string) bool { return true }, 1000, later)
+	if !slices.Equal(old, []string{"a.service", "b.service"}) || !slices.Equal(skipped, []string{"c.service"}) {
+		t.Errorf("%q %q", old, skipped)
 	}
 }
 
@@ -459,9 +665,16 @@ func TestCompareVersions(t *testing.T) {
 // The process of the package managers has no network, no writable place on the disk and none of the rights of root.
 func TestProperties(t *testing.T) {
 	p := properties()
-	for _, want := range []string{"PrivateNetwork=yes", "ProtectSystem=strict", "ProtectHome=read-only", "CapabilityBoundingSet=", "NoNewPrivileges=yes", "RestrictAddressFamilies=AF_NETLINK"} {
+	for _, want := range []string{"PrivateNetwork=yes", "ProtectSystem=strict", "ProtectHome=yes", "CapabilityBoundingSet=", "NoNewPrivileges=yes", "RestrictAddressFamilies=AF_NETLINK"} {
 		if !slices.Contains(p, want) {
 			t.Errorf("%s is missing", want)
+		}
+	}
+	for _, secret := range []string{"/etc/shadow", "/etc/ssh", "/etc/towerhound", "/var/lib/towerhound"} {
+		if !slices.ContainsFunc(p, func(x string) bool {
+			return strings.HasPrefix(x, "InaccessiblePaths=") && strings.Contains(x+" ", "-"+secret+" ")
+		}) {
+			t.Errorf("%s can be read", secret)
 		}
 	}
 	for _, x := range p {

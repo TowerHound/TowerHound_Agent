@@ -85,9 +85,11 @@ func (c *Collector) Support() string {
 func properties() []string {
 	return []string{
 		"NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=",
-		"ProtectSystem=strict", "ProtectHome=read-only", "ReadOnlyPaths=/ /run -/run/lock -/run/user",
+		"ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/ /run -/run/lock -/run/user",
 		"TemporaryFileSystem=/tmp:mode=0700,size=1G,nr_inodes=50000,nosuid,nodev,noexec /var/tmp:mode=0700,size=1M,nosuid,nodev,noexec",
 		"PrivateDevices=yes", "MountFlags=private", "InaccessiblePaths=-/dev/shm -/dev/mqueue",
+		// Secrets a package manager has no business with.
+		"InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/ssh -/etc/towerhound -/var/lib/towerhound",
 		// No network, and no way to ask a service that has one: subscription-manager answers over D-Bus.
 		"PrivateNetwork=yes", "RestrictAddressFamilies=AF_NETLINK", "IPAddressDeny=any",
 		"ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",

@@ -40,6 +40,10 @@ type systemCollector interface {
 	Collect(ctx context.Context, excludeSites []string) (*system.Snapshot, string, error)
 }
 
+// errPolicyChanged: policy.toml cannot be read, or it changed while the snapshot was taken. What it keeps back is then not
+// known, so nothing is sent before it is.
+var errPolicyChanged = errors.New("policy.toml has changed")
+
 // errSystemTooLarge: a body over maxSystemBody, which the API would refuse.
 var errSystemTooLarge = errors.New("the inventory is too large to send")
 
@@ -112,13 +116,18 @@ func (a *Agent) systemLoop(ctx context.Context) {
 		if d := a.suspended(); d > 0 {
 			wait = max(wait, d)
 		} else if interval > 0 && pol.Enabled && due && a.System.Support() == "" {
-			if err := a.sendSystem(ctx, pol, b); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				a.Log.Warn("system inventory failed; trying again at the next interval", "err", err)
+			err := a.sendSystem(ctx, pol, b)
+			if ctx.Err() != nil {
+				return
 			}
-			last, lastPolicy, lastChange = time.Now(), pol, change
+			if errors.Is(err, errPolicyChanged) {
+				a.Log.Info("no system inventory is sent before policy.toml is read again")
+			} else {
+				if err != nil {
+					a.Log.Warn("system inventory failed; trying again at the next interval", "err", err)
+				}
+				last, lastPolicy, lastChange = time.Now(), pol, change
+			}
 		}
 		if !sleep(ctx, wait, a.wakeSystem) {
 			return
@@ -131,6 +140,9 @@ func (a *Agent) systemLoop(ctx context.Context) {
 func (a *Agent) sendSystem(ctx context.Context, pol *policy.System, b *api.Backoff) error {
 	started := time.Now()
 	local := policy.Load(a.Paths.PolicyFile())
+	if local.Err != "" || !local.System.Enabled {
+		return errPolicyChanged
+	}
 	s, log, err := a.System.Collect(ctx, local.Metrics.ExcludeSites)
 	if err != nil {
 		if log != "" {
@@ -138,13 +150,23 @@ func (a *Agent) sendSystem(ctx context.Context, pol *policy.System, b *api.Backo
 		}
 		return err
 	}
+	if !samePolicy(local, policy.Load(a.Paths.PolicyFile())) {
+		return errPolicyChanged
+	}
 	s.Hold(pol.Exclude)
 	// A server that keeps its service states to itself keeps these as well.
 	if local.Metrics.Enabled && local.Metrics.Services {
-		s.Services = system.OldServices("", func(unit string) bool {
+		var skipped []string
+		s.Services, skipped = system.OldServices("", func(unit string) bool {
 			return metrics.IsCandidate(unit) && metrics.ValidUnit(unit) &&
 				!slices.ContainsFunc(local.Metrics.ExcludeServices, func(p string) bool { m, _ := path.Match(p, unit); return m })
 		})
+		if len(skipped) > 0 {
+			a.Log.Warn("the memory map of a process is too long to look for replaced libraries; its service is left out", "services", skipped)
+			if len(s.Services) == 0 {
+				s.Services = nil // not known, which is not the same as none
+			}
+		}
 	}
 	a.Log.Info("system inventory taken", "packages", len(s.Packages), "updates", s.Updates(), "checked", s.Checked, "incomplete", s.Incomplete,
 		"took", time.Since(started).Round(time.Millisecond))
@@ -172,4 +194,9 @@ func (a *Agent) sendSystem(ctx context.Context, pol *policy.System, b *api.Backo
 			return ctx.Err()
 		}
 	}
+}
+
+// samePolicy reports whether both were read from the same content.
+func samePolicy(a, b policy.Policy) bool {
+	return a.Err == b.Err && (a.SHA256 == nil) == (b.SHA256 == nil) && (a.SHA256 == nil || *a.SHA256 == *b.SHA256)
 }
