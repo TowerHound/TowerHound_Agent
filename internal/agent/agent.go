@@ -170,6 +170,7 @@ type Agent struct {
 	wakeCollect   chan struct{}
 	wakeMetrics   chan struct{}
 	wakeApps      chan struct{}
+	rescanApps    atomic.Bool // the projects changed: read them now
 	wakeIPList    chan struct{}
 	wakeRealtime  chan struct{}
 
@@ -263,7 +264,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.Packages = a.newPlanner()
 	}
 	if a.Packages != nil {
-		a.Packages.Clean(ctx) // a preview the last process of the agent started
+		a.Packages.Clean(ctx) // what the last process of the agent started
+		a.packages.recovering = true
+		loops = append(loops, a.packagesLoop)
 	}
 	if a.SiteBlocks != nil {
 		loops = append(loops, a.siteBlocksLoop)
@@ -663,7 +666,7 @@ func (a *Agent) handleCommand(ctx context.Context, env *api.CommandEnvelope) {
 		a.handleSiteBlocks(ctx, p.ID, v, now.Unix())
 		return
 	}
-	if v.Action == policy.PackagesPlan {
+	if policy.IsPackages(v.Action) {
 		a.handlePackages(ctx, p.ID, v, now.Unix())
 		return
 	}

@@ -1,7 +1,9 @@
 package packages
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +36,26 @@ type job struct {
 	Manifest []byte
 	Lock     []byte
 	Config   []byte // config.json of Composer's own directory
+
+	// The rest belongs to a change (worker_change.go). Step is what to do; "" = a preview.
+	Step string
+	// Stage is the directory that becomes vendor, To where it is moved.
+	Stage, To string
+	// Autoload: install also writes the autoloader, which has to happen next to the vendor directory.
+	Autoload bool
+	Loader   loader
+	NoDev    bool
+	// Place.
+	WantManifest, WantLock string // digests; "" = not checked
+	Swap                   bool   // false: only the lock file is not as it should be
+	Carry                  bool   // take over files somebody put into vendor by hand
+	Absent                 bool   // there was no vendor directory: take it away again
+	Caches                 []string
+}
+
+// loader is how the autoloader of a project was made.
+type loader struct {
+	Optimize, Authoritative, APCu bool
 }
 
 // answer is what the worker says, one JSON object per line: first that its checks are done, then the result. Root treats
@@ -49,6 +71,9 @@ type answer struct {
 	Names nameList `json:"names,omitempty"`
 	// AllDependencies: also direct dependencies of the project that the packages need had to move.
 	AllDependencies bool `json:"all_dependencies,omitempty"`
+	// Loader is the answer of stepBackup, Migrations of stepPlace: there are database migrations vendor did not have.
+	Loader     loader `json:"loader,omitzero"`
+	Migrations bool   `json:"migrations,omitempty"`
 }
 
 // RunWorker is the command inside the sandbox. It refuses to run as root.
@@ -57,8 +82,14 @@ func RunWorker(stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "this command is started by the agent and never runs as root")
 		return 2
 	}
+	// The job is one line; what follows belongs to the step.
+	in := bufio.NewReaderSize(stdin, 64<<10)
 	var j job
-	if err := json.NewDecoder(io.LimitReader(stdin, 3*maxAnswer)).Decode(&j); err != nil {
+	line, err := readLine(in, 3*maxAnswer)
+	if err == nil {
+		err = json.Unmarshal(line, &j)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, "cannot read the job:", err)
 		return 2
 	}
@@ -72,8 +103,62 @@ func RunWorker(stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	_ = enc.Encode(answer{Checked: true})
-	_ = enc.Encode(w.plan(ctx))
+	return w.do(ctx, in, stdout)
+}
+
+// do carries one step out and says how it went.
+func (w *worker) do(ctx context.Context, in io.Reader, out io.Writer) int {
+	enc := json.NewEncoder(out)
+	if w.job.Step == stepBackup {
+		a := w.survey()
+		if _ = enc.Encode(a); a.Code != "" {
+			return 1
+		}
+		if err := w.backup(ctx, out); err != nil {
+			fmt.Fprintln(w.log, "backup:", err)
+			return 1 // root sees that the stream is not complete
+		}
+		return 0
+	}
+	a := answer{Code: CodeFailed}
+	switch w.job.Step {
+	case "":
+		a = w.plan(ctx)
+	case stepOpen:
+		a = w.open()
+	case stepInstall, stepAutoload:
+		a = w.install(ctx)
+	case stepUnpack:
+		a = w.unpack(ctx, in)
+	case stepMove:
+		a = w.move()
+	case stepPlace:
+		a = w.place()
+	case stepRemove:
+		a = w.remove()
+	}
+	if a.Code != "" && ctx.Err() != nil {
+		a.Code = CodeTimeout
+	}
+	_ = enc.Encode(a)
 	return 0
+}
+
+// readLine reads one line of at most limit bytes.
+func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if line = append(line, part...); len(line) > limit {
+			return nil, errors.New("line is too long")
+		}
+		if err == nil || errors.Is(err, io.EOF) && len(line) > 0 {
+			return line, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
+	}
 }
 
 type worker struct {
@@ -83,6 +168,7 @@ type worker struct {
 	log io.Writer
 
 	dir string // directory with the copy of composer.json and composer.lock
+	cwd string // where Composer works; "" = dir
 	env []string
 }
 
@@ -271,7 +357,7 @@ var nameInOutput = regexp.MustCompile(`[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*
 
 // composer runs one Composer command. It returns "" when it worked, or an error code and the packages Composer names.
 func (w *worker) composer(ctx context.Context, args ...string) (code string, names []string) {
-	always := []string{"--no-plugins", "--no-scripts", "--no-interaction", "--no-ansi", "--no-progress", "--working-dir=" + w.dir}
+	always := []string{"--no-plugins", "--no-scripts", "--no-interaction", "--no-ansi", "--no-progress", "--working-dir=" + cmp.Or(w.cwd, w.dir)}
 	cmd := w.php(ctx, slices.Concat([]string{w.job.Composer, args[0]}, always, args[1:])...)
 	var out bytes.Buffer
 	both := io.MultiWriter(w.log, &limited{w: &out, left: 1 << 20})
@@ -301,6 +387,9 @@ func (w *worker) composer(ctx context.Context, args ...string) (code string, nam
 		return CodeUnresolvable, names
 	case exitNetwork:
 		return CodeNetwork, nil
+	}
+	if s := out.String(); strings.Contains(s, "No space left on device") || strings.Contains(s, "Disk quota exceeded") {
+		return CodeDiskFull, nil
 	}
 	return CodeFailed, nil
 }

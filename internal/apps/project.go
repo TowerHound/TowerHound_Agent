@@ -80,6 +80,9 @@ func (s Scanner) OpenProject(shown string) (*Project, error) {
 	return nil, ErrNotProject
 }
 
+// Root is the real path of the scan root the project was found below.
+func (p *Project) Root() string { return p.root }
+
 // Close releases the directory.
 func (p *Project) Close() error { return p.dir.Close() }
 

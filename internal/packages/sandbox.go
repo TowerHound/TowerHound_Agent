@@ -1,7 +1,6 @@
 package packages
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,16 +35,27 @@ type sandbox interface {
 	support() string
 	// prepare makes sure no earlier worker runs and closes the network as far as systemd cannot.
 	prepare(ctx context.Context, n network) error
-	// run starts the worker and returns what it wrote. log gets the output of Composer.
-	run(ctx context.Context, id string, o *Owner, n network, job []byte, log io.Writer) ([]byte, error)
+	// run starts the worker, gives it stdin and waits for its end. out gets what it writes, log the output of Composer.
+	run(ctx context.Context, u unit, stdin io.Reader, out, log io.Writer) error
 	// clean takes everything of prepare away again.
 	clean(ctx context.Context)
 }
 
+// unit is one run of the worker.
+type unit struct {
+	id    string // of the command, and the number of the step
+	owner *Owner
+	net   network
+	// write is the one directory on the disk the worker may write to; "" = none.
+	write string
+	// offline takes the network away as a whole.
+	offline bool
+}
+
 // systemd is the sandbox of production: a transient service.
 type systemd struct {
-	argv   []string // this program as the worker
-	nft    loader   // nil without the nft command
+	argv   []string  // this program as the worker
+	nft    nftLoader // nil without the nft command
 	runBin string
 	ctl    string
 }
@@ -59,7 +69,7 @@ func first(names ...string) string {
 	return ""
 }
 
-func newSystemd(exe string, nft loader) *systemd {
+func newSystemd(exe string, nft nftLoader) *systemd {
 	return &systemd{argv: []string{exe, WorkerCommand}, nft: nft, runBin: first("/usr/bin/systemd-run", "/bin/systemd-run"), ctl: first("/usr/bin/systemctl", "/bin/systemctl")}
 }
 
@@ -131,17 +141,18 @@ func (s *systemd) clean(ctx context.Context) {
 
 func unitName(id string) string { return "towerhound-packages-" + strings.ToLower(id) + ".service" }
 
-// runArgs are the arguments of systemd-run. There is no path of a customer among them. BindPaths must never be: it opens
-// the private directory of another customer.
-func (s *systemd) runArgs(id string, o *Owner, n network, version int) []string {
-	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unitName(id), "--slice=" + Slice, "--description=TowerHound package preview"}
-	for _, p := range properties(o, n, version) {
+// runArgs are the arguments of systemd-run. The one path of a customer among them is the directory to write to. BindPaths
+// must never be: it opens the private directory of another customer.
+func (s *systemd) runArgs(u unit, version int) []string {
+	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unitName(u.id), "--slice=" + Slice, "--description=TowerHound package updates"}
+	for _, p := range properties(u, version) {
 		args = append(args, "-p", p)
 	}
 	return append(append(args, "--"), s.argv...)
 }
 
-func properties(o *Owner, n network, version int) []string {
+func properties(u unit, version int) []string {
+	o, n := u.owner, u.net
 	allow := append([]netip.Prefix(nil), n.allow...)
 	for _, a := range n.resolvers {
 		allow = append(allow, netip.PrefixFrom(a, a.BitLen()))
@@ -149,7 +160,8 @@ func properties(o *Owner, n network, version int) []string {
 	p := []string{
 		"User=" + strconv.FormatUint(uint64(o.UID), 10), "Group=" + strconv.FormatUint(uint64(o.GID), 10),
 		"NoNewPrivileges=yes", "CapabilityBoundingSet=", "AmbientCapabilities=",
-		// Nothing on the disk can be written. What Composer needs is in memory and counts to the limit below.
+		// Nothing on the disk can be written, but for the one directory of write. What else Composer needs is in memory and
+		// counts to the limit below.
 		// ProtectSystem=strict leaves /home, /root and /run/user writable; ProtectHome closes those.
 		// With ProtectProc or ProtectKernelTunables systemd 252 leaves /run writable as well, hence the third.
 		"ProtectSystem=strict", "ProtectHome=read-only", "ReadOnlyPaths=/ /run -/run/lock -/run/user",
@@ -168,6 +180,13 @@ func properties(o *Owner, n network, version int) []string {
 		"MemoryMax=1536M", "MemorySwapMax=0", "OOMScoreAdjust=1000", "TasksMax=64", "CPUQuota=100%", "CPUWeight=10", "IOWeight=10",
 		"Nice=15", "IOSchedulingClass=best-effort", "IOSchedulingPriority=7", "LimitCORE=0",
 		"RuntimeMaxSec=" + strconv.Itoa(int(runTime.Seconds())), "TimeoutStopSec=5", "UMask=0077", "WorkingDirectory=/",
+	}
+	if u.write != "" {
+		// In quotes: systemd splits at spaces. A path with quotes, backslashes or control characters was refused before.
+		p = append(p, `ReadWritePaths="`+u.write+`"`)
+	}
+	if u.offline {
+		p = append(p, "PrivateNetwork=yes")
 	}
 	// One network each: systemd-run 239 does not read a list.
 	for _, c := range n.closed {
@@ -190,25 +209,23 @@ func properties(o *Owner, n network, version int) []string {
 	return p
 }
 
-func (s *systemd) run(ctx context.Context, id string, o *Owner, n network, job []byte, log io.Writer) ([]byte, error) {
+func (s *systemd) run(ctx context.Context, u unit, stdin io.Reader, out, log io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, callTime)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, s.runBin, s.runArgs(id, o, n, s.version())...)
+	cmd := exec.CommandContext(ctx, s.runBin, s.runArgs(u, s.version())...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	cmd.Dir = "/"
-	cmd.Stdin = bytes.NewReader(job)
-	var out bytes.Buffer
-	cmd.Stdout = &limited{w: &out, left: maxAnswer}
+	cmd.Stdin = struct{ io.Reader }{stdin}
+	cmd.Stdout = struct{ io.Writer }{out}
 	// Pipes, all three: with SELinux a file in /tmp or in the state directory cannot be passed on over D-Bus.
 	cmd.Stderr = struct{ io.Writer }{log}
 	// Ending systemd-run does not end the service.
 	cmd.Cancel = func() error {
-		_ = s.systemctl(context.Background(), "kill", "--signal=SIGKILL", unitName(id))
+		_ = s.systemctl(context.Background(), "kill", "--signal=SIGKILL", unitName(u.id))
 		return cmd.Process.Kill()
 	}
 	cmd.WaitDelay = 10 * time.Second
-	err := cmd.Run()
-	return out.Bytes(), err
+	return cmd.Run()
 }
 
 // limited passes on the first bytes and drops the rest.

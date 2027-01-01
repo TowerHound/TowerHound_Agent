@@ -214,7 +214,7 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	only, _ := json.Marshal(attack{Disk: a.Disk})
-	args := s.runArgs(testID, o, n, s.version())
+	args := s.runArgs(unit{id: testID, owner: o, net: n}, s.version())
 	i := slices.Index(args, "PrivateUsers=yes")
 	open := exec.Command(s.runBin, slices.Delete(args, i-1, i+1)...)
 	open.Stdin = bytes.NewReader(only)
@@ -248,7 +248,9 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		}
 		job, _ := json.Marshal(a)
 		var log bytes.Buffer
-		out, err := s.run(t.Context(), testID, o, n, job, &log)
+		var answered bytes.Buffer
+		err := s.run(t.Context(), unit{id: testID, owner: o, net: n}, bytes.NewReader(job), &answered, &log)
+		out := answered.Bytes()
 		if _, err := os.Lstat(a.Disk); err == nil {
 			t.Errorf("round %d: %s was written", round, a.Disk)
 		}
@@ -285,7 +287,7 @@ func TestSandboxChecksItself(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.clean(t.Context())
-	full := s.runArgs(testID, o, n, s.version())
+	full := s.runArgs(unit{id: testID, owner: o, net: n}, s.version())
 	x := expect(t, o, n)
 	start := time.Now()
 	if s.support() == ReasonCgroupV1 {

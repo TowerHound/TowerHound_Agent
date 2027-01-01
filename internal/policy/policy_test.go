@@ -248,6 +248,9 @@ func TestPackagesPermission(t *testing.T) {
 		if err != nil || p.Permits(PackagesPlan) != want {
 			t.Errorf("%q: %v %v", body, p.Permits(PackagesPlan), err)
 		}
+		if p.Permits(PackagesApply) != want || p.Permits(PackagesRollback) != want {
+			t.Errorf("%q: apply %v, rollback %v", body, p.Permits(PackagesApply), p.Permits(PackagesRollback))
+		}
 	}
 	for _, bad := range []string{"[packages]\nenable = false\n", "[packages]\nallow_hosts = [\"repo.example.com\"]\n", "[packages]\nallow_hosts = [\"127.0.0.1\"]\n"} {
 		if _, err := Parse([]byte(bad)); err == nil {

@@ -24,9 +24,17 @@ type expectation struct {
 	// Project is the directory root looked at; a link or another directory in its place has another number.
 	Project  string
 	Dev, Ino uint64
+	// Write is the one directory that may be writable, nil = none.
+	Write *directory
 	// Closed are addresses that must not be reachable, Resolvers those of which only port 53 may be.
 	Closed    []netip.Addr
 	Resolvers []netip.Addr
+}
+
+// directory is one root looked at.
+type directory struct {
+	Path     string
+	Dev, Ino uint64
 }
 
 // Checks of the sandbox. The worker names the one that failed; root has the text.
@@ -53,7 +61,7 @@ var checkTexts = map[string]string{
 	checkUnix:    "the restricted process could reach local sockets",
 	checkNetwork: "the restricted process could reach private networks or this server itself",
 	checkDNS:     "the restricted process could reach other services at the address of the DNS server",
-	checkProject: "the project directory was replaced while the preview was prepared",
+	checkProject: "the project directory was replaced meanwhile",
 }
 
 // system is what selfCheck looks at; replaced in tests.
@@ -169,8 +177,14 @@ func (s system) selfCheck(x expectation) (string, error) {
 	if name, err := s.checkNetwork(x); err != nil {
 		return name, err
 	}
-	if dev, ino, err := s.inode(x.Project); err != nil || dev != x.Dev || ino != x.Ino {
-		return checkProject, fmt.Errorf("directory %d:%d, expected %d:%d (%v)", dev, ino, x.Dev, x.Ino, err)
+	dirs := []directory{{x.Project, x.Dev, x.Ino}}
+	if x.Write != nil {
+		dirs = append(dirs, *x.Write)
+	}
+	for _, d := range dirs {
+		if dev, ino, err := s.inode(d.Path); err != nil || dev != d.Dev || ino != d.Ino {
+			return checkProject, fmt.Errorf("directory %d:%d, expected %d:%d (%v)", dev, ino, d.Dev, d.Ino, err)
+		}
 	}
 	return "", nil
 }
@@ -246,6 +260,11 @@ func (s system) checkFiles(x expectation) (string, error) {
 		dir := mountPath.Replace(f[4])
 		if slices.ContainsFunc(writable, func(w string) bool { _, ok := under(dir, w); return ok }) {
 			continue
+		}
+		if x.Write != nil {
+			if _, ok := under(dir, x.Write.Path); ok {
+				continue
+			}
 		}
 		// A directory this user cannot enter is not writable either.
 		if ro, err := s.readOnly(dir); !ro && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, fs.ErrNotExist) {

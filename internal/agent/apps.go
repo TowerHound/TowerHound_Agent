@@ -82,10 +82,11 @@ func (a *Agent) appsLoop(ctx context.Context) {
 		if !pol.Enabled || !pol.Files {
 			_ = os.RemoveAll(a.Paths.AppsStateDir())
 		}
-		due := last.IsZero() || time.Since(last) >= interval || pol != lastPolicy
+		due := last.IsZero() || time.Since(last) >= interval || pol != lastPolicy || a.rescanApps.Load()
 		if d := a.suspended(); d > 0 {
 			wait = max(wait, d)
 		} else if interval > 0 && pol.Enabled && due {
+			a.rescanApps.Store(false)
 			res, ok := a.scanApps(ctx, *pol)
 			if !ok {
 				return
