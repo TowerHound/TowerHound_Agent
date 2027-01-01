@@ -354,6 +354,12 @@ func (c *Client) Apps(ctx context.Context, gz []byte) error {
 	return err
 }
 
+// System calls POST /system with the gzipped snapshot of the operating system (protocol §25.3).
+func (c *Client) System(ctx context.Context, gz []byte) error {
+	_, err := c.do(ctx, request{method: http.MethodPost, path: "/system", body: gz, gzipped: true, timeout: IngestTimeout})
+	return err
+}
+
 // Deregister calls POST /deregister.
 func (c *Client) Deregister(ctx context.Context, reason string, purgeScanner bool) error {
 	_, err := c.postJSON(ctx, "/deregister", DeregisterRequest{V: 1, Reason: reason, PurgeScanner: purgeScanner}, nil, DefaultTimeout)

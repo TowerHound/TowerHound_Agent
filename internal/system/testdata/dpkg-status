@@ -1,0 +1,92 @@
+Package: dpkg
+Status: install ok installed
+Priority: optional
+Architecture: amd64
+Version: 1.22.6ubuntu6.6
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: libc6
+Status: install ok installed
+Priority: optional
+Source: glibc
+Architecture: amd64
+Version: 2.39-0ubuntu8.13
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: libbpf1
+Status: install ok installed
+Priority: optional
+Source: libbpf (1.3.0-2build2)
+Architecture: amd64
+Version: 1:1.3.0-2build2
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: adduser
+Status: install ok installed
+Priority: optional
+Architecture: all
+Version: 3.137ubuntu1
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: curl
+Status: hold ok installed
+Priority: optional
+Architecture: amd64
+Version: 8.5.0-2ubuntu10.16
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: removed
+Status: deinstall ok config-files
+Priority: optional
+Architecture: amd64
+Version: 1.0
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: acme-tool
+Status: install ok installed
+Priority: optional
+Architecture: amd64
+Version: 2.0
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: nginx
+Status: install ok installed
+Priority: optional
+Architecture: amd64
+Version: 1.28.0-1~noble
+Description: test
+ Version: 9 in the description
+ .
+ more
+
+Package: unattended-upgrades
+Status: install ok installed
+Priority: optional
+Architecture: all
+Version: 2.9.1
+Description: test
+ Version: 9 in the description
+ .
+ more
+

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
+	inventory "github.com/TowerHound/TowerHound_Agent/internal/system"
 )
 
 // PHP is one PHP version installed on the server.
@@ -22,20 +23,22 @@ type PHP struct {
 
 // phpLayout is where a distribution or panel keeps its PHP versions. The captured part of a path is the version.
 type phpLayout struct {
+	source      string
 	bins, pools string // glob patterns
 	version     *regexp.Regexp
 }
 
 var phpLayouts = []phpLayout{
-	{"/opt/plesk/php/*/bin/php", "/opt/plesk/php/*/etc/php-fpm.d/*.conf", regexp.MustCompile(`^/opt/plesk/php/([0-9]+\.[0-9]+)/`)},
-	{"/opt/cpanel/ea-php*/root/usr/bin/php", "/opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf", regexp.MustCompile(`^/opt/cpanel/ea-php([0-9]{2})/`)},
-	{"/usr/bin/php*", "/etc/php/*/fpm/pool.d/*.conf", regexp.MustCompile(`^(?:/usr/bin/php|/etc/php/)([0-9]+\.[0-9]+)(?:/|$)`)},
-	{"/opt/remi/php*/root/usr/bin/php", "/etc/opt/remi/php*/php-fpm.d/*.conf", regexp.MustCompile(`^(?:/opt/remi|/etc/opt/remi)/php([0-9]{2})/`)},
+	{inventory.PHPPlesk, "/opt/plesk/php/*/bin/php", "/opt/plesk/php/*/etc/php-fpm.d/*.conf", regexp.MustCompile(`^/opt/plesk/php/([0-9]+\.[0-9]+)/`)},
+	{inventory.PHPCPanel, "/opt/cpanel/ea-php*/root/usr/bin/php", "/opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf", regexp.MustCompile(`^/opt/cpanel/ea-php([0-9]{2})/`)},
+	{inventory.PHPSystem, "/usr/bin/php*", "/etc/php/*/fpm/pool.d/*.conf", regexp.MustCompile(`^(?:/usr/bin/php|/etc/php/)([0-9]+\.[0-9]+)(?:/|$)`)},
+	{inventory.PHPRemi, "/opt/remi/php*/root/usr/bin/php", "/etc/opt/remi/php*/php-fpm.d/*.conf", regexp.MustCompile(`^(?:/opt/remi|/etc/opt/remi)/php([0-9]{2})/`)},
 }
 
 // The PHP of the RHEL family has no version in its paths.
 const (
 	plainPHP      = "/usr/bin/php"
+	plainFPM      = "/usr/sbin/php-fpm"
 	plainPHPPools = "/etc/php-fpm.d/*.conf"
 )
 
@@ -56,8 +59,8 @@ func (l phpLayout) versionOf(p string) string {
 
 // pool is a PHP-FPM pool.
 type pool struct {
-	version, user string
-	names         []string // file name and section: Plesk and cPanel name them after the site
+	source, version, user string
+	names                 []string // file name and section: Plesk and cPanel name them after the site
 }
 
 // InstalledPHP lists the PHP versions with a command line binary, oldest first.
@@ -127,10 +130,19 @@ func versionInside(file string) string {
 	return ""
 }
 
+// Pools lists the PHP-FPM pools of the server for the system inventory.
+func Pools(root string) []inventory.Pool {
+	var out []inventory.Pool
+	for _, p := range pools(root) {
+		out = append(out, inventory.Pool{Source: p.source, Version: p.version, Names: p.names})
+	}
+	return out
+}
+
 // pools reads the PHP-FPM pools of the server.
 func pools(root string) []pool {
 	var out []pool
-	read := func(file, version string) {
+	read := func(source, file, version string) {
 		if version == "" {
 			return
 		}
@@ -150,7 +162,7 @@ func pools(root string) []pool {
 			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 				section := strings.Trim(line, "[]")
 				if cur = nil; section != "global" {
-					out = append(out, pool{version: version, names: []string{name, section}})
+					out = append(out, pool{source: source, version: version, names: []string{name, section}})
 					cur = &out[len(out)-1]
 				}
 				continue
@@ -162,16 +174,18 @@ func pools(root string) []pool {
 	}
 	for _, l := range phpLayouts {
 		for _, f := range glob(root, l.pools) {
-			read(f, l.versionOf(f))
+			read(l.source, f, l.versionOf(f))
 		}
 	}
 	if plain := glob(root, plainPHPPools); len(plain) > 0 {
 		v := ""
-		if real, err := filepath.EvalSymlinks(root + plainPHP); err == nil {
-			v = versionInside(real)
+		for _, bin := range []string{plainPHP, plainFPM} { // a server can have PHP-FPM without the command line PHP
+			if real, err := filepath.EvalSymlinks(root + bin); err == nil && v == "" {
+				v = versionInside(real)
+			}
 		}
 		for _, f := range plain {
-			read(f, v)
+			read(inventory.PHPSystem, f, v)
 		}
 	}
 	return out

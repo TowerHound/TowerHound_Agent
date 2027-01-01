@@ -148,6 +148,13 @@ exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme
 [packages]
 enabled = true
 allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
+
+# System packages: what the distribution's package manager has installed, which updates it knows and whether a restart
+# waits. The agent only reads: it downloads no lists, installs nothing and restarts nothing. Sent are package names,
+# versions and the names of repositories, never their addresses.
+[system]
+enabled = true          # false: no system packages are read or sent, and what the panel has is deleted
+exclude = []            # packages you never want updated, names or glob patterns, e.g. ["mariadb-server*", "docker-ce"]
 `
 
 // Policy is the evaluated policy.
@@ -167,8 +174,20 @@ type Policy struct {
 	// Composer may reach.
 	PackagesEnabled bool
 	PackagesHosts   []netip.Prefix
+	System          System
 	SHA256          *string // nil if there is no file
 	Err             string  // read/parse error; Mode is then monitor and metrics are off (fail safe)
+}
+
+// System is the local restriction on the inventory of the operating system.
+type System struct {
+	Enabled bool     // false: no system packages are read
+	Exclude []string // names or path.Match patterns of packages that are never updated
+}
+
+// Equal reports whether both restrict the same.
+func (s System) Equal(b System) bool {
+	return s.Enabled == b.Enabled && slices.Equal(s.Exclude, b.Exclude)
 }
 
 // Apps is the local restriction on the project and package inventory.
@@ -208,6 +227,7 @@ const (
 	MaxTrustedProxies  = 64
 	MaxExcludeApps     = 256 // per list of [apps]
 	MaxAllowHosts      = 64
+	MaxExcludeSystem   = 256
 )
 
 // noMetricsRestriction is the metrics block without a local restriction.
@@ -240,6 +260,10 @@ type file struct {
 		Enabled    *bool    `toml:"enabled"`
 		AllowHosts []string `toml:"allow_hosts"`
 	} `toml:"packages"`
+	System *struct {
+		Enabled *bool    `toml:"enabled"`
+		Exclude []string `toml:"exclude"`
+	} `toml:"system"`
 }
 
 type appsFile struct {
@@ -271,7 +295,7 @@ func Load(path string) Policy {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{Mode: ModeManaged, Allow: effective(ModeManaged, Actions), ExtraScanRoots: []string{}, Metrics: noMetricsRestriction(),
-			FirewallEnabled: true, IPSEnabled: true, RealtimeEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}, PackagesEnabled: true}
+			FirewallEnabled: true, IPSEnabled: true, RealtimeEnabled: true, Apps: Apps{Enabled: true, Settings: true, Files: true}, PackagesEnabled: true, System: System{Enabled: true}}
 	}
 	if err != nil {
 		return fallback(nil, "policy.toml could not be read: "+err.Error())
@@ -346,7 +370,7 @@ func Parse(b []byte) (Policy, error) {
 	fw := f.Firewall == nil || f.Firewall.Enabled == nil || *f.Firewall.Enabled
 	ips := f.IPS == nil || f.IPS.Enabled == nil || *f.IPS.Enabled
 	rt := f.Realtime == nil || f.Realtime.Enabled == nil || *f.Realtime.Enabled
-	p := Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, RealtimeEnabled: rt, Apps: inventory, PackagesEnabled: true}
+	p := Policy{Mode: mode, Allow: effective(mode, allow), ExtraScanRoots: roots, Metrics: m, FirewallEnabled: fw, IPSEnabled: ips, RealtimeEnabled: rt, Apps: inventory, PackagesEnabled: true, System: System{Enabled: true}}
 	if f.Packages != nil {
 		p.PackagesEnabled = f.Packages.Enabled == nil || *f.Packages.Enabled
 		if len(f.Packages.AllowHosts) > MaxAllowHosts {
@@ -354,6 +378,18 @@ func Parse(b []byte) (Policy, error) {
 		}
 		if p.PackagesHosts, err = packages.ParseAllowHosts(f.Packages.AllowHosts); err != nil {
 			return Policy{}, fmt.Errorf("policy.toml packages.allow_hosts %w", err)
+		}
+	}
+	if f.System != nil {
+		p.System.Enabled = f.System.Enabled == nil || *f.System.Enabled
+		if len(f.System.Exclude) > MaxExcludeSystem {
+			return Policy{}, fmt.Errorf("policy.toml system.exclude: at most %d entries", MaxExcludeSystem)
+		}
+		for _, pattern := range f.System.Exclude {
+			if pattern = strings.TrimSpace(pattern); !apps.ValidPattern(pattern) || strings.ContainsAny(pattern, "/ ") {
+				return Policy{}, fmt.Errorf("policy.toml system.exclude %q: not a package name or glob pattern", pattern)
+			}
+			p.System.Exclude = append(p.System.Exclude, pattern)
 		}
 	}
 	return p, nil

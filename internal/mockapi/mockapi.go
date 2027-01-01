@@ -23,6 +23,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/identity"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
+	"github.com/TowerHound/TowerHound_Agent/internal/system"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
 )
 
@@ -73,6 +74,11 @@ type Server struct {
 	MetricsStatus func(body []byte) int
 	// AppsPlan, if set, is returned as heartbeat apps: the agent sends its project inventory.
 	AppsPlan *api.AppsPlan
+	// SystemPlan, if set, is returned as heartbeat system: the agent sends its inventory of the operating system.
+	SystemPlan *api.SystemPlan
+	// Systems holds the received ones; SystemStatus, if set, decides the status before one is accepted (0 = accept).
+	Systems      []api.SystemSnapshot
+	SystemStatus func(api.SystemSnapshot) int
 	// Realtime, if set, is returned as heartbeat realtime: the agent watches the sites for changed files.
 	Realtime *api.RealtimePlan
 	// AppsParts holds the received inventory parts, in arrival order.
@@ -291,6 +297,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) (int, string) {
 		return s.metrics(w, r, raw, sum)
 	case path == "/apps" && r.Method == http.MethodPost:
 		return s.apps(w, raw)
+	case path == "/system" && r.Method == http.MethodPost:
+		return s.system(w, raw)
 	case path == "/deregister" && r.Method == http.MethodPost:
 		var d api.DeregisterRequest
 		_ = json.Unmarshal(raw, &d)
@@ -360,7 +368,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, raw []byte) (int, string) {
 	writeJSON(w, 200, map[string]any{
 		"server_time": s.now().Unix(), "status": "online", "intervals": s.Intervals, "long_poll": map[string]any{"max_wait": 0},
 		"pending_commands": len(s.queue), "commands_enabled": true, "send_scan_targets": false, "resend_reports": []string{}, "update": update,
-		"metrics_plan": plan, "apps": s.AppsPlan, "realtime": s.Realtime,
+		"metrics_plan": plan, "apps": s.AppsPlan, "system": s.SystemPlan, "realtime": s.Realtime,
 	})
 	last := "null"
 	if hb.Agent.Update != nil && hb.Agent.Update.LastAttempt != nil {
@@ -497,6 +505,45 @@ func (s *Server) apps(w http.ResponseWriter, raw []byte) (int, string) {
 	s.AppsParts = append(s.AppsParts, p)
 	writeJSON(w, 202, map[string]any{"snapshot_id": p.SnapshotID, "status": "accepted"})
 	return 202, fmt.Sprintf("apps %s projects=%d last=%v", p.SnapshotID, len(p.Apps), p.Last)
+}
+
+func (s *Server) system(w http.ResponseWriter, raw []byte) (int, string) {
+	var p api.SystemSnapshot
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err == nil {
+		err = json.NewDecoder(io.LimitReader(zr, 8<<20)).Decode(&p)
+	}
+	if err != nil {
+		writeErr(w, 400, "invalid_json", err.Error(), nil)
+		return 400, "invalid_json"
+	}
+	if p.V != 1 || !ulid.Valid(p.SnapshotID) || p.ObservedAt <= 0 || len(p.Packages) == 0 || len(p.Packages) > system.MaxPackages {
+		writeErr(w, 422, "validation_failed", "system", nil)
+		return 422, "validation_failed"
+	}
+	if s.SystemStatus != nil {
+		if st := s.SystemStatus(p); st != 0 {
+			writeErr(w, st, map[int]string{422: "validation_failed", 500: "internal_error"}[st], "test answer", nil)
+			return st, "test answer"
+		}
+	}
+	s.Systems = append(s.Systems, p)
+	writeJSON(w, 202, map[string]any{"snapshot_id": p.SnapshotID, "status": "accepted"})
+	return 202, fmt.Sprintf("system %s packages=%d updates=%d", p.SnapshotID, len(p.Packages), p.Updates())
+}
+
+// SystemSnapshots returns a copy of the received inventories of the operating system.
+func (s *Server) SystemSnapshots() []api.SystemSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]api.SystemSnapshot(nil), s.Systems...)
+}
+
+// SetSystemPlan changes SystemPlan while the server runs.
+func (s *Server) SetSystemPlan(p *api.SystemPlan) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SystemPlan = p
 }
 
 // AppsSnapshot returns a copy of the received inventory parts.

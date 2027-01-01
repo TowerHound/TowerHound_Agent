@@ -1,0 +1,64 @@
+libc6:
+  Installed: 2.39-0ubuntu8.13
+  Candidate: 2.39-0ubuntu8.14
+  Version table:
+     2.39-0ubuntu8.14 500
+        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages
+ *** 2.39-0ubuntu8.13 100
+        100 /var/lib/dpkg/status
+     2.39-0ubuntu8 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+curl:
+  Installed: 8.5.0-2ubuntu10.16
+  Candidate: 8.5.0-2ubuntu10.18
+  Version table:
+     8.5.0-2ubuntu10.18 500
+        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages
+ *** 8.5.0-2ubuntu10.16 100
+        100 /var/lib/dpkg/status
+     8.5.0-2ubuntu10 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+libbpf1:
+  Installed: 1:1.3.0-2build2
+  Candidate: 1:1.3.0-2ubuntu0.1
+  Version table:
+     1:1.3.0-2ubuntu0.1 500
+        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+        500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages
+ *** 1:1.3.0-2build2 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+adduser:
+  Installed: 3.137ubuntu1
+  Candidate: 3.137ubuntu1
+  Version table:
+ *** 3.137ubuntu1 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+cron:
+  Installed: 3.0pl1-184ubuntu2
+  Candidate: 3.0pl1-184ubuntu2
+  Version table:
+ *** 3.0pl1-184ubuntu2 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+acme-tool:
+  Installed: 2.0
+  Candidate: 2.1
+  Version table:
+     2.1 500
+        500 https://user:s3cret@repo.internal.example ./ Packages
+ *** 2.0 500
+        500 https://user:s3cret@repo.internal.example ./ Packages
+        100 /var/lib/dpkg/status
+nginx:
+  Installed: 1.28.0-1~noble
+  Candidate: 1.26.0-1~noble
+  Version table:
+ *** 1.28.0-1~noble 500
+        500 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages
+        100 /var/lib/dpkg/status
+     1.26.0-1~noble 1001
+       1001 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages
