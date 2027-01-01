@@ -1,0 +1,21 @@
+Loaded plugins: builddep, config-manager, versionlock
+DNF version: 4.7.0
+Repo-id            : appstream
+Repo-name          : AlmaLinux 8 - AppStream
+Repo-updated       : Wed Dec 23 12:57:47 2026
+Repo-pkgs          : 20033
+Repo-mirrors       : https://mirrors.almalinux.org/mirrorlist/8/appstream
+Repo-baseurl       : http://almalinux.mirrors.ovh.net/8.10/AppStream/x86_64/os/ (9 more)
+Repo-expire        : 172800 second(s) (last: Fri Jan  1 14:35:11 2027)
+Repo-filename      : /etc/yum.repos.d/almalinux.repo
+
+Repo-id            : baseos
+Repo-name          : AlmaLinux 8 - BaseOS
+Repo-baseurl       : http://almalinux.mirrors.ovh.net/8.10/BaseOS/x86_64/os/ (9 more)
+Repo-expire        : 172800 second(s) (last: Fri Jan  1 14:35:06 2027)
+
+Repo-id            : repo.internal.example_el8
+Repo-name          : created by dnf config-manager from https://user:s3cret@repo.internal.example/el8
+Repo-baseurl       : https://user:s3cret@repo.internal.example/el8
+Repo-expire        : 172800 second(s) (last: unknown)
+Total packages: 31833

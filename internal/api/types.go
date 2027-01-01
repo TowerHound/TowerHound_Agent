@@ -5,6 +5,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
+	"github.com/TowerHound/TowerHound_Agent/internal/system"
 )
 
 // Intervals are loop intervals in seconds (protocol §5.2).
@@ -175,6 +176,9 @@ type HeartbeatRequest struct {
 	SiteBlocks *SiteBlocksInfo `json:"site_blocks,omitempty"`
 	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
 	Apps AppsInfo `json:"apps"`
+	// System is the state of the inventory of the operating system (protocol §25.2); nil in user mode, where the account has
+	// no say over the packages of the server. Its presence tells the API that this agent has one.
+	System *SystemInfo `json:"system,omitempty"`
 	// Packages is the state of package updates (protocol §24.1). Its presence tells the API that this agent knows
 	// packages_plan.
 	Packages *PackagesInfo `json:"packages,omitempty"`
@@ -199,6 +203,8 @@ type HeartbeatResponse struct {
 	MetricsPlan json.RawMessage `json:"metrics_plan"`
 	// Apps asks for the project inventory (protocol §19.2); without it the agent reads no project files.
 	Apps *AppsPlan `json:"apps"`
+	// System asks for the inventory of the operating system (protocol §25.2); without it the agent reads no packages.
+	System *SystemPlan `json:"system"`
 	// Realtime switches real-time protection on (protocol §22.1); without it the agent watches no files.
 	Realtime *RealtimePlan `json:"realtime"`
 	// IPList names the newest list of known bad addresses, while this server is to use it (protocol §21.4).
@@ -346,6 +352,25 @@ type AppsInfo struct {
 // AppsPlan is the heartbeat response apps block.
 type AppsPlan struct {
 	Interval int `json:"interval"` // seconds between two snapshots
+}
+
+// SystemInfo is the heartbeat system block (protocol §25.2).
+type SystemInfo struct {
+	Enabled bool   `json:"enabled"`          // false: switched off in policy.toml
+	Reason  string `json:"reason,omitempty"` // why this server has no inventory: package_manager, systemd_missing, systemd_too_old
+}
+
+// SystemPlan is the heartbeat response system block.
+type SystemPlan struct {
+	Interval int `json:"interval"` // seconds between two snapshots
+}
+
+// SystemSnapshot is the POST /system body (protocol §25.3).
+type SystemSnapshot struct {
+	V          int    `json:"v"`
+	SnapshotID string `json:"snapshot_id"`
+	ObservedAt int64  `json:"observed_at"`
+	system.Snapshot
 }
 
 // RealtimePlan is the heartbeat response realtime block.

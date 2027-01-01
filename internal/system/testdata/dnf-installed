@@ -1,0 +1,5 @@
+openssl	1:1.1.1k-18.el8_6	x86_64	@System	baseos
+kernel-core	0:4.18.0-553.187.1.el8_10	x86_64	@System	anaconda
+php-fpm	0:8.2.25-1.module_el8.10.0+3919+8d85b5b6	x86_64	@System	appstream
+mariadb-server	3:10.11.6-1.el8	x86_64	@System	repo.internal.example_el8
+tree	0:1	x86_64	@System	

@@ -26,6 +26,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/supervise"
+	"github.com/TowerHound/TowerHound_Agent/internal/system"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
 	"github.com/TowerHound/TowerHound_Agent/internal/version"
@@ -54,6 +55,7 @@ Commands:
                             known bad ones) and keep them off until "firewall on"
   firewall guard ...        Internal: run by the rollback timer after new rules were loaded
   packages-worker           Internal: started by the agent in a restricted process to preview package updates
+  system-worker             Internal: started by the agent in a restricted process to read the packages of the system
   uninstall --yes           Remove from the panel (deregister), delete agent files, the systemd unit, the installed
          [--keep-scanner]   binary and the scanner engine if the agent installed it (a non-empty quarantine is
                             copied to /var/backups/towerhound first)
@@ -100,6 +102,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	rest := g.Args()
 	if len(rest) == 1 && rest[0] == packages.WorkerCommand {
 		return packages.RunWorker(os.Stdin, stdout, stderr)
+	}
+	if len(rest) == 1 && rest[0] == system.WorkerCommand {
+		return system.RunWorker(os.Stdin, stdout, stderr, packages.Pools)
 	}
 	if len(rest) == 0 {
 		g.Usage()

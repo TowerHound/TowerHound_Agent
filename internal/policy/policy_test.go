@@ -261,3 +261,29 @@ func TestPackagesPermission(t *testing.T) {
 		t.Error("an unreadable file must switch package updates off")
 	}
 }
+
+func TestSystemPolicy(t *testing.T) {
+	for _, in := range []string{"", ExampleFile, "[system]"} {
+		if p, err := Parse([]byte(in)); err != nil || !p.System.Equal(System{Enabled: true}) {
+			t.Fatalf("%q must not restrict the inventory: %+v %v", in, p.System, err)
+		}
+	}
+	p, err := Parse([]byte("[system]\nexclude = [\"mariadb-server*\", \"docker-ce\", \"libstdc++6\"]"))
+	if err != nil || !p.System.Equal(System{Enabled: true, Exclude: []string{"mariadb-server*", "docker-ce", "libstdc++6"}}) {
+		t.Fatalf("%+v %v", p.System, err)
+	}
+	if p, err := Parse([]byte("[system]\nenabled = false")); err != nil || p.System.Enabled || !p.Apps.Enabled || !p.PackagesEnabled {
+		t.Fatalf("%+v %v", p, err)
+	}
+	for _, bad := range []string{`exclude = ["["]`, `exclude = [""]`, `exclude = ["a b"]`, `exclude = ["/usr/bin"]`, `auto = true`, `exclude = "curl"`} {
+		if _, err := Parse([]byte("[system]\n" + bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	if !Load(filepath.Join(t.TempDir(), "missing.toml")).System.Enabled {
+		t.Error("no file must not restrict the inventory")
+	}
+	if Load(t.TempDir()).System.Enabled { // a directory cannot be read: fail safe
+		t.Error("an unreadable file must switch the inventory off")
+	}
+}
