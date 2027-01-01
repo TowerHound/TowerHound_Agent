@@ -490,7 +490,7 @@ func (r *run) prepare(ctx context.Context, next *Lock, dev bool) *Error {
 		}
 		// The autoloader has paths relative to the project.
 		j.Step, j.Stage, j.Autoload = stepAutoload, stage.Path, true
-		if _, perr := r.step(ctx, j, stage, true, nil, nil); perr != nil {
+		if _, perr := r.step(ctx, j, stage, false, nil, nil); perr != nil {
 			return perr
 		}
 	}

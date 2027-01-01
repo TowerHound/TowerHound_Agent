@@ -406,24 +406,25 @@ func (w *worker) install(ctx context.Context) answer {
 	w.env = append(w.env, "COMPOSER_CACHE_DIR=/dev/null")
 	defer w.umask()()
 
-	args := []string{"dump-autoload"}
-	if j.Step == stepInstall {
-		if args = []string{"install", "--prefer-dist"}; !j.Autoload {
-			args = append(args, "--no-autoloader")
-		}
+	// stepAutoload installs as well and finds nothing to do: dump-autoload would leave vendor/composer/installed.php with the
+	// way from the earlier place of the packages to the project.
+	args := []string{"install", "--prefer-dist"}
+	if j.Step == stepAutoload {
+		// The lists of bad versions were asked for when the packages came; here is no network to ask again.
+		args = append(args, "--no-blocking")
+		w.env = append(w.env, "COMPOSER_DISABLE_NETWORK=1")
+	}
+	if !j.Autoload {
+		args = append(args, "--no-autoloader")
 	}
 	if j.NoDev {
 		args = append(args, "--no-dev")
 	}
 	if j.Autoload {
-		optimize, authoritative, apcu := "--optimize", "--classmap-authoritative", "--apcu"
-		if j.Step == stepInstall {
-			optimize, apcu = "--optimize-autoloader", "--apcu-autoloader"
-		}
 		for _, o := range []struct {
 			on   bool
 			name string
-		}{{j.Loader.Optimize, optimize}, {j.Loader.Authoritative, authoritative}, {j.Loader.APCu, apcu}} {
+		}{{j.Loader.Optimize, "--optimize-autoloader"}, {j.Loader.Authoritative, "--classmap-authoritative"}, {j.Loader.APCu, "--apcu-autoloader"}} {
 			if o.on {
 				args = append(args, o.name)
 			}
