@@ -206,6 +206,12 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		if err := s.prepare(t.Context(), n); err != nil {
 			t.Fatal(err)
 		}
+		// The site itself, the same user outside the service, keeps its database while the rule is loaded.
+		web := exec.Command("python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 3306), 3)")
+		web.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: o.UID, Gid: o.GID}}
+		if out, err := web.CombinedOutput(); err != nil {
+			t.Errorf("round %d: the site lost its database: %v\n%s", round, err, out)
+		}
 		job, _ := json.Marshal(a)
 		var log bytes.Buffer
 		out, err := s.run(t.Context(), testID, o, n, job, &log)
