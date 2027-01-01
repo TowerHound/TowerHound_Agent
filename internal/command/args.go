@@ -36,6 +36,8 @@ type Validated struct {
 	// File is the one file the action applies to (quarantine, clean), or the original location of the file being restored
 	// (restore).
 	File string
+	// Gone means that the file to restore is not in the quarantine any more.
+	Gone bool
 	// Firewall is the rule set of firewall_apply; Revision the target of firewall_confirm / firewall_rollback.
 	Firewall *firewall.Spec
 	Revision int64
@@ -142,6 +144,9 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 		}
 		if err := strictDecode(p.Args, &a); err != nil || a.FindingID == nil || a.File == nil || a.QuarantinePath == nil || !ulid.Valid(*a.FindingID) {
 			return nil, reject(CodeInvalidArgs, "expected args {finding_id, file, quarantine_path}")
+		}
+		if c.goneFromQuarantine(*a.File, *a.QuarantinePath) {
+			return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", *a.QuarantinePath}, File: *a.File, Gone: true}, nil
 		}
 		qp, rj := c.RestoreTarget(*a.File, *a.QuarantinePath)
 		if rj != nil {
@@ -318,6 +323,24 @@ func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection)
 		return "", reject(CodeInvalidArgs, "original path in .info does not match args.file")
 	}
 	return real, nil
+}
+
+// goneFromQuarantine reports whether quarantinePath names a file directly in the quarantine directory that is not there.
+// It is false if that cannot be told, for example because the directory itself is missing.
+func (c Checker) goneFromQuarantine(file, quarantinePath string) bool {
+	if !filepath.IsAbs(file) || !filepath.IsAbs(quarantinePath) || filepath.Clean(quarantinePath) != quarantinePath {
+		return false
+	}
+	qdir, err := c.realpath(filepath.Join(c.scannerDir(), "quarantine"))
+	if err != nil {
+		return false
+	}
+	if dir, err := c.realpath(filepath.Dir(quarantinePath)); err != nil || dir != qdir {
+		return false
+	}
+	entries, err := os.ReadDir(c.Root + qdir)
+	name := filepath.Base(quarantinePath)
+	return err == nil && !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == name || scanner.Printable(e.Name()) == name })
 }
 
 // quarantineName returns the path of the one quarantine file the API knows by this name. The bytes of a name that are not

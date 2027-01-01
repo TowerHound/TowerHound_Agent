@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/command"
 	"github.com/TowerHound/TowerHound_Agent/internal/config"
 	"github.com/TowerHound/TowerHound_Agent/internal/engine"
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
@@ -150,8 +151,8 @@ func EnsureScanner(ctx context.Context, paths config.Paths, o engine.Options, no
 	if _, err := skipServerFiles(m, policy.Load(paths.PolicyFile())); err != nil {
 		log.Warn("could not exclude logs and system files next to the sites from scans", "file", m.IgnoreListFile(), "err", err)
 	}
-	if _, err := lowerDailyScan(m); err != nil {
-		log.Warn("could not lower the priority of the daily scan", "err", err)
+	if _, err := setUpDailyJob(m); err != nil {
+		log.Warn("could not set up the daily job of the scanner engine; it deletes old files from the quarantine", "err", err)
 	}
 	if _, err := scanner.ReadList(ctx, m); err != nil {
 		return res, fmt.Errorf("scanner engine is installed but its report list is unreadable: %w", err)
@@ -292,13 +293,60 @@ func (a *Agent) skipServerFiles(pol policy.Policy) error {
 	return err
 }
 
-// lowerDailyScan keeps the engine's own daily scan behind the sites. In user mode the daily job comes from the
-// engine setup, which starts the scan with low priority itself.
-func lowerDailyScan(m scanner.Engine) (bool, error) {
+// setUpDailyJob makes the engine's own daily job leave the quarantine alone and keeps its scan behind the sites. In user
+// mode the job comes from the engine setup, which does both itself.
+func setUpDailyJob(m scanner.Engine) (bool, error) {
 	if config.UserMode() {
 		return false, nil
 	}
-	return m.LowerDailyScan()
+	return m.SetUpDailyJob()
+}
+
+const (
+	scannerCareEvery = 6 * time.Hour
+	scannerCareRetry = time.Hour
+)
+
+// scannerCareLoop keeps what the panel can still need on the server: files in the quarantine and reports with detections
+// that wait for a decision. It does not depend on the API.
+func (a *Agent) scannerCareLoop(ctx context.Context) {
+	for {
+		wait := scannerCareEvery
+		if !a.careForScanner(ctx) {
+			wait = scannerCareRetry
+		}
+		if !sleep(ctx, wait, nil) {
+			return
+		}
+	}
+}
+
+// careForScanner reports whether everything is as it should be.
+func (a *Agent) careForScanner(ctx context.Context) bool {
+	a.engineMu.Lock()
+	defer a.engineMu.Unlock()
+	if !a.Engine.Available() {
+		return true
+	}
+	ok := true
+	if changed, err := setUpDailyJob(a.Engine); err != nil {
+		ok = false
+		a.Log.Warn("could not set up the daily job of the scanner engine; it deletes old files from the quarantine", "err", err)
+	} else if changed {
+		a.Log.Info("the daily job of the scanner engine keeps quarantined files and scans with low priority")
+	}
+	x := &command.Executor{Engine: a.Engine, Runner: a.Runner}
+	if n, err := x.KeepReports(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		ok = false
+		a.Log.Warn("could not keep all scan reports that are still needed", "err", err)
+	} else if n > 0 {
+		a.Log.Info("scan reports with undecided detections kept", "reports", n)
+	}
+	if err := x.RemoveLeftCopies(time.Now()); err != nil {
+		ok = false
+		a.Log.Warn("could not remove old copies from the quarantine", "err", err)
+	}
+	return ok
 }
 
 // removeScanner removes the engine if the agent installed it. A non-empty quarantine is copied under backupDir first.

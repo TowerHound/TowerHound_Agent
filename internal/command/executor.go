@@ -117,6 +117,11 @@ func (x *Executor) Execute(ctx context.Context, id string, v *Validated) Outcome
 	if v.Action == policy.Quarantine || v.Action == policy.Clean {
 		return x.treatFile(ctx, id, v)
 	}
+	if v.Gone {
+		o := Outcome{Output: "The file is not in the quarantine any more. Nothing was done.\n"}
+		o.Result, _ = json.Marshal(affectedResult([]Affected{{File: v.File, Status: StatusMissing, QuarantinePath: v.Argv[len(v.Argv)-1]}}))
+		return o
+	}
 	started := time.Now()
 	out := x.run(ctx, id, v.Action, v.Argv)
 	if out.Failure != nil && out.Failure.Code != CodeExitNonzero {
