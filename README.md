@@ -520,9 +520,9 @@ never run twice.
 
 - The engine is started by absolute path, without a shell, with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C`,
   `LC_ALL=C`, in its own process group. Per-action timeouts: scans 5 min (they start in the background), `kill` 2 min,
-  `quarantine` 30 min, `clean` 2 h, `restore` 10 min; on timeout the group gets SIGTERM, then SIGKILL after 10 s.
+  `quarantine` 10 min, `clean` 30 min, `restore` 10 min; on timeout the group gets SIGTERM, then SIGKILL after 10 s.
 - Under systemd the command runs in its own transient scope (`towerhound-command-<id>`): it keeps the agent's sandbox,
-  but a background scan or a long quarantine is not killed when the agent restarts (e.g. after a self-update). If the
+  but a background scan or a quarantine is not killed when the agent restarts (e.g. after a self-update). If the
   agent restarts while a command runs, the result is reported as `failed` / `agent_restarted`.
 - Scans run behind everything else on the server: all their processes have nice 19, which also gives them the lowest
   best-effort disk priority, and under systemd 232 or newer the scope has `CPUWeight=10` and `IOWeight=10` (a normal
@@ -531,6 +531,14 @@ never run twice.
 - The engine's own daily scan gets the same: at start and on `scanner ensure` the agent writes a marked block to the
   file the engine keeps for settings of its daily job. Other lines in that file stay as they are. The block stays if the
   agent is removed and the engine is kept. In user mode the daily job itself starts its scan with low priority.
+- `quarantine` and `clean` are about **one file**. The command names it and the scan that detected it; a file the report
+  of that scan does not have is refused (`not_in_report`), so the API cannot make the agent touch any other file. The
+  engine itself only knows "all files of a scan", so the agent writes a list with this one file for it and removes the
+  list afterwards. Other detections of the scan stay where they are. The older form of the two commands, with a scan
+  only, is refused (`invalid_args`).
+- `clean` works on a private copy. The original moves to the quarantine and the cleaned copy takes its place, with the
+  same owner and permissions, only if the engine has removed the code and finds nothing in the result. Otherwise the file
+  is not touched (`unchanged`); the engine has cleaning rules for a few signatures only. The original can be restored.
 - The result carries the last 64 KiB of combined output and an action-specific `result`: the started scan's ID for
   scans (looked up in the list output for up to 15 s), and the per-file outcome (`quarantined`, `cleaned`,
   `restored`, `unchanged`, `missing`) for `quarantine`, `clean` and `restore`. Engine output is sent to the API only;

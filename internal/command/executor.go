@@ -35,8 +35,8 @@ var Timeouts = map[string]time.Duration{
 	policy.ScanAll:    5 * time.Minute,
 	policy.ScanRecent: 5 * time.Minute,
 	policy.Kill:       2 * time.Minute,
-	policy.Quarantine: 30 * time.Minute,
-	policy.Clean:      2 * time.Hour,
+	policy.Quarantine: 10 * time.Minute,
+	policy.Clean:      30 * time.Minute,
 	policy.Restore:    10 * time.Minute,
 }
 
@@ -114,27 +114,11 @@ func orDefault(d, def time.Duration) time.Duration {
 
 // Execute runs the command and builds the action-specific result (protocol §6.4 "result formats").
 func (x *Executor) Execute(ctx context.Context, id string, v *Validated) Outcome {
-	started := time.Now()
-	var (
-		hits   []scanner.Hit
-		infos  map[string]string
-		hashes map[string]string
-	)
-	switch v.Action {
-	case policy.Quarantine, policy.Clean:
-		// Without the hit list the action still runs; the result then lists only what can be observed.
-		hits, _ = scanner.ReadHits(ctx, x.runner(), v.ScanID)
-		if v.Action == policy.Quarantine {
-			infos = x.quarantineInfos()
-		} else {
-			hashes = map[string]string{}
-			for _, h := range hits {
-				hashes[h.File] = x.md5(h.File)
-			}
-		}
+	if v.Action == policy.Quarantine || v.Action == policy.Clean {
+		return x.treatFile(ctx, id, v)
 	}
-
-	out := x.run(ctx, id, v)
+	started := time.Now()
+	out := x.run(ctx, id, v.Action, v.Argv)
 	if out.Failure != nil && out.Failure.Code != CodeExitNonzero {
 		return out
 	}
@@ -147,16 +131,12 @@ func (x *Executor) Execute(ctx context.Context, id string, v *Validated) Outcome
 		}
 	case policy.Kill:
 		result = map[string]any{}
-	case policy.Quarantine:
-		result = affectedResult(x.quarantined(hits, infos))
-	case policy.Clean:
-		result = affectedResult(x.cleaned(hits, hashes))
 	case policy.Restore:
 		st := StatusUnchanged
 		if x.exists(v.File) {
 			st = StatusRestored
 		}
-		result = affectedResult([]Affected{{File: v.File, Status: st, QuarantinePath: v.Argv[len(v.Argv)-1]}})
+		result = affectedResult([]Affected{{File: scanner.Printable(v.File), Status: st, QuarantinePath: scanner.Printable(v.Argv[len(v.Argv)-1])}})
 	}
 	if result != nil {
 		out.Result, _ = json.Marshal(result)
@@ -182,17 +162,21 @@ func affectedResult(items []Affected) map[string]any {
 	return r
 }
 
-// run executes the engine. On timeout the whole process group gets SIGTERM, then SIGKILL after KillGrace.
-func (x *Executor) run(ctx context.Context, id string, v *Validated) Outcome {
-	timeout := Timeouts[v.Action]
-	if t, ok := x.Timeouts[v.Action]; ok {
-		timeout = t
+func (x *Executor) timeout(action string) time.Duration {
+	if t, ok := x.Timeouts[action]; ok {
+		return t
 	}
+	return Timeouts[action]
+}
+
+// run executes the engine. On timeout the whole process group gets SIGTERM, then SIGKILL after KillGrace.
+func (x *Executor) run(ctx context.Context, id, action string, argv []string) Outcome {
+	timeout := x.timeout(action)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	argv := append([]string{x.Engine.Bin()}, v.Argv[1:]...)
-	background := Background(v.Action)
+	argv = append([]string{x.Engine.Bin()}, argv[1:]...)
+	background := Background(action)
 	if background {
 		argv = niceArgv(argv)
 	}
@@ -289,50 +273,6 @@ func (x *Executor) quarantineInfos() map[string]string {
 		}
 	}
 	return m
-}
-
-func (x *Executor) quarantined(hits []scanner.Hit, before map[string]string) []Affected {
-	after := x.quarantineInfos()
-	moved := map[string]string{} // original path → new quarantine path
-	for q, orig := range after {
-		if _, seen := before[q]; !seen {
-			moved[orig] = q
-		}
-	}
-	var items []Affected
-	for _, h := range hits {
-		a := Affected{File: h.File, Signature: h.Signature}
-		switch q, ok := moved[h.File]; {
-		case ok:
-			a.Status, a.QuarantinePath = StatusQuarantined, q
-		case h.Quarantined && h.QuarantinePath != "" && x.exists(h.QuarantinePath):
-			// Already quarantined during the scan.
-			a.Status, a.QuarantinePath = StatusQuarantined, h.QuarantinePath
-		case x.exists(h.File):
-			a.Status = StatusUnchanged
-		default:
-			a.Status = StatusMissing
-		}
-		items = append(items, a)
-	}
-	return items
-}
-
-func (x *Executor) cleaned(hits []scanner.Hit, before map[string]string) []Affected {
-	var items []Affected
-	for _, h := range hits {
-		a := Affected{File: h.File, Signature: h.Signature}
-		switch sum := x.md5(h.File); {
-		case sum == "":
-			a.Status = StatusMissing
-		case sum != before[h.File]:
-			a.Status = StatusCleaned
-		default:
-			a.Status = StatusUnchanged
-		}
-		items = append(items, a)
-	}
-	return items
 }
 
 func (x *Executor) exists(p string) bool {
