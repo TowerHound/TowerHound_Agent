@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -41,6 +42,12 @@ func TestOnServer(t *testing.T) {
 			})
 		}
 		return m
+	}
+	// The same restrictions around a shell: what must not be read cannot be.
+	args := c.args("towerhound-system-probe.service")
+	args = append(args[:len(args)-2], "/bin/sh", "-c", `for f in /etc/shadow /etc/ssh/sshd_config /etc/towerhound /var/lib/towerhound /root/.ssh /root/.bashrc; do head -c1 $f 2>/dev/null | grep -q . && echo "$f"; ls $f/* >/dev/null 2>&1 && echo "$f"; done; echo x 2>/dev/null > /etc/probe && echo writable; test -r /etc/passwd && echo end`)
+	if out, err := exec.Command(c.runBin, args...).CombinedOutput(); strings.TrimSpace(string(out)) != "end" {
+		t.Errorf("open to the package managers: %s %v", out, err)
 	}
 	before := files()
 	started := time.Now()

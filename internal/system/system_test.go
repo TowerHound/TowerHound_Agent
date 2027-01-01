@@ -432,7 +432,7 @@ func TestFromAddress(t *testing.T) {
 		{"10.0.0.5_key", "", true},
 		{"pass_host.example_8443_key", "https://user:pass@host.example:8443/key", true},
 		{"My-Host.example_key", "https://my-host.example/key", true},
-		{"xn--bcher-kva.example_key", "https://bücher.example/key", true},
+		{"xn--bcher-kva.example_key", "https://b\u00fccher.example/key", true},
 	} {
 		if got := fromAddress(c.id, c.address); got != c.want {
 			t.Errorf("%s from %s: %v", c.id, c.address, got)
@@ -670,7 +670,7 @@ func TestProperties(t *testing.T) {
 			t.Errorf("%s is missing", want)
 		}
 	}
-	for _, secret := range []string{"/etc/shadow", "/etc/ssh", "/etc/towerhound", "/var/lib/towerhound"} {
+	for _, secret := range []string{"/etc/ssh", "/etc/towerhound", "/var/lib/towerhound"} {
 		if !slices.ContainsFunc(p, func(x string) bool {
 			return strings.HasPrefix(x, "InaccessiblePaths=") && strings.Contains(x+" ", "-"+secret+" ")
 		}) {
@@ -684,6 +684,20 @@ func TestProperties(t *testing.T) {
 	}
 	if RunWorker(strings.NewReader("{}"), &bytes.Buffer{}, &bytes.Buffer{}, nil) == 0 {
 		t.Error("the worker runs outside its service")
+	}
+}
+
+func TestPasswordFiles(t *testing.T) {
+	root := t.TempDir()
+	shadow := put(t, root, "/etc/shadow", "x")
+	if got := passwordFiles(root); !slices.Equal(got, []string{"InaccessiblePaths=-/etc/shadow"}) {
+		t.Errorf("Debian: %q", got)
+	}
+	if err := os.Chmod(shadow, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := passwordFiles(root); got != nil {
+		t.Errorf("Red Hat: %q", got)
 	}
 }
 

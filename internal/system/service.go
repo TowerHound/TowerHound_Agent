@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -89,7 +90,7 @@ func properties() []string {
 		"TemporaryFileSystem=/tmp:mode=0700,size=1G,nr_inodes=50000,nosuid,nodev,noexec /var/tmp:mode=0700,size=1M,nosuid,nodev,noexec",
 		"PrivateDevices=yes", "MountFlags=private", "InaccessiblePaths=-/dev/shm -/dev/mqueue",
 		// Secrets a package manager has no business with.
-		"InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/ssh -/etc/towerhound -/var/lib/towerhound",
+		"InaccessiblePaths=-/etc/ssh -/etc/towerhound -/var/lib/towerhound",
 		// No network, and no way to ask a service that has one: subscription-manager answers over D-Bus.
 		"PrivateNetwork=yes", "RestrictAddressFamilies=AF_NETLINK", "IPAddressDeny=any",
 		"ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
@@ -101,9 +102,25 @@ func properties() []string {
 	}
 }
 
+// passwordFiles returns the property that closes the files with the password hashes, nil if root can read them only with its
+// rights, which the process does not have. That is so on the Red Hat family, and it must stay out there: SELinux does not let
+// systemd cover these files, and systemd 239 then starts the service without any of the restrictions on the disk.
+func passwordFiles(root string) []string {
+	var files []string
+	for _, name := range []string{"/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-"} {
+		if st, err := os.Lstat(root + name); err == nil && st.Mode().Perm()&0o400 != 0 {
+			files = append(files, "-"+name)
+		}
+	}
+	if files == nil {
+		return nil
+	}
+	return []string{"InaccessiblePaths=" + strings.Join(files, " ")}
+}
+
 func (c *Collector) args(unit string) []string {
 	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound system inventory"}
-	for _, p := range properties() {
+	for _, p := range slices.Concat(properties(), passwordFiles("")) {
 		args = append(args, "-p", p)
 	}
 	return append(args, "--", c.exe, WorkerCommand)
