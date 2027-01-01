@@ -16,13 +16,13 @@ from the panel.
   (`cmd/towerhound-agent/main_test.go`). It makes HTTPS requests to the API and downloads its signed updates from
   `https://get.towerhound.com` (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). The scanner engine
   downloads its malware signatures over HTTPS from their provider; the agent's proxy setting does not cover that.
-- **There is no generic command execution capability, and there never will be.** The agent accepts thirteen
+- **There is no generic command execution capability, and there never will be.** The agent accepts fifteen
   commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
   its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`),
   one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`), one for the
   [known bad addresses](#known-bad-addresses) (`ip_list`), one for
-  [addresses blocked without root](#blocked-addresses-without-root-cpanel) (`site_blocks`) and one for
-  [previews of package updates](#package-updates) (`packages_plan`). It invokes the engine without a shell, with a
+  [addresses blocked without root](#blocked-addresses-without-root-cpanel) (`site_blocks`) and three for
+  [package updates](#package-updates) (`packages_plan`, `packages_apply`, `packages_rollback`). It invokes the engine without a shell, with a
   fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
   this repository.
 - **The API is not trusted.** Every command is checked for its signature against an embedded public key, the target
@@ -270,7 +270,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
 | `/var/lib/towerhound/apps/` (0600) | Checksums of the PHP files of each project, see [Checks of PHP projects](#checks-of-php-projects) |
-| `/var/lib/towerhound/packages/` (0700) | [Package updates](#package-updates): the previews with Composer's output (7 days, 50 at most) and the signed records of Composer versions |
+| `/var/lib/towerhound/packages/` (0700) | [Package updates](#package-updates): the previews with Composer's output (7 days, 50 at most), the backups of updated projects (14 days, 3 per project, 10 GB at most), the count of the daily limit and the signed records of Composer versions |
 | `/var/lib/towerhound-composer/` | The Composer program. Outside `/var/lib/towerhound`, which only root can enter: the owners of the sites run it |
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
 | `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
@@ -456,20 +456,21 @@ server and the versions of their packages every few hours, so the panel can show
 Off by default and switched on per server in the panel. A signed `packages_plan` command asks which Composer packages of a
 project would move to which version (protocol §24): those with a known vulnerability (`fix`), named ones (`update`), all
 within `composer.json` (`all`), or what `composer install` would do (`install`). It is a preview: **no file of the project
-changes.**
+changes.** `packages_apply` then makes exactly the changes of a preview, and `packages_rollback` takes them back, see
+[Making an update](#making-an-update).
 
 - **Composer never runs as root.** The agent reads the project, chooses user and PHP version, and starts a transient systemd
-  service, `towerhound-packages-*`. In there this same binary runs as the owner of the project and calls Composer on a copy of
+  service, `towerhound-packages-*`. In there this same binary runs as the owner of the project and calls Composer with a copy of
   `composer.json` and `composer.lock` in memory, with `--no-plugins --no-scripts`. A test proves that the root side starts
   nothing but systemd.
 - **The process gains nothing.** Code of the project could run in it: these two options have been bypassed before. So it
-  has no privileges, the disk is read-only, also by way of other processes of the same user (a user namespace of its own), unix sockets are closed (`docker.sock`, MySQL, Redis), and so are private networks,
+  has no privileges, the disk is read-only but for one directory of the project while an update is made, also by way of other processes of the same user (a user namespace of its own), unix sockets are closed (`docker.sock`, MySQL, Redis), and so are private networks,
   the metadata address of clouds and the server's own addresses. It gets 1.5 GB of memory, one CPU, 64 processes and
   15 minutes.
 - **It checks these limits itself** before it starts Composer, one by one, because systemd accepts settings it cannot enforce.
   If one does not hold, nothing starts (`sandbox_unavailable`).
 - **DNS.** A DNS server in a private network or at a loopback address is opened for port 53 only, by a rule in a table of its
-  own, `inet towerhound_packages`. It exists while a preview runs and does not depend on `firewall off`.
+  own, `inet towerhound_packages`. It exists while Composer runs and does not depend on `firewall off`.
 - **The owner** is the user all of project directory, `composer.json`, `composer.lock` and `vendor` belong to; it never comes
   from the panel. Refused are root, system accounts, `nobody`, mixed owners, and a user of the web server unless the configuration of
   nginx and Apache shows that there is one site only.
@@ -487,8 +488,49 @@ changes.**
 - **Not managed:** projects that need a Composer plugin, take packages from a directory of the server, have their own
   `vendor-dir`, or run on PHP older than 7.2.5; servers without systemd 239 or cgroup v2; installs without root.
 - **Switches.** `[packages] enabled = false` in `policy.toml` refuses the command whatever the panel says, without a restart;
-  so do `mode = "monitor"`, `[apps] enabled = false` and an `allow` list without `packages_plan`. Your own Composer repository
-  in a private network needs its address in `allow_hosts`.
+  so do `mode = "monitor"` and `[apps] enabled = false`. An `allow` list without `packages_apply` leaves only the previews.
+  Your own Composer repository in a private network needs its address in `allow_hosts`.
+
+#### Making an update
+
+The new `vendor` directory is made completely beside the old one and then takes its place in one step. Until then the site
+runs on the old one, and afterwards the agent looks whether the site still works.
+
+1. **The preview still holds.** It is an hour old at most, and project directory, owner, `composer.json` and `composer.lock` are
+   the same as then; otherwise `plan_stale`. A project that a deployment brings to the server (git, `releases/`, a `REVISION`
+   file, Plesk Git) is never changed (`deployed_by_git`).
+2. **Daily limit.** 20 updates per server and 5 per project in 24 hours. These numbers are in the program: neither the API nor the
+   panel can change them, and the clock is the server's own. If the count cannot be read or stored, there is no update.
+3. **Backup** of `vendor`, `composer.json` and `composer.lock` to `/var/lib/towerhound/packages/changes/<id>/`, readable for root only,
+   at most 1 GB, and 5 GB stay free there. Root stores what the process as the owner sends and never opens it. If `vendor`
+   has packages Composer did not install, or files of another user, the update stops here (`vendor_modified`, `owner_mismatch`).
+   So it does when a PHP file, a link or a file above 64 KB lies at the top of `vendor`; smaller files of another kind, such as `.htaccess`, are taken over.
+4. **New packages.** Composer fills a directory with a random name, `.th-<32 hex digits>`, and can write to nothing else, not even to the
+   project. If the web server hands out the project directory itself (CodeIgniter 3), that directory is made above the document root
+   and comes into the project only when every file is there. Without such a place, or with SELinux, an
+   `.htaccess` file closes it, which nginx alone does not read; then the random name is what protects it.
+5. **Swap.** In a process without network and without Composer: `vendor` and the new directory change places with one system call,
+   then `composer.lock` is replaced. `vendor` keeps its permissions and files such as `vendor/.htaccess`. With Laravel the two
+   files `bootstrap/cache/packages.php` and `services.php` are deleted; Laravel makes them again.
+   PHP-FPM still has the old autoloader in OPcache then, for `opcache.revalidate_freq`, which is 2 seconds unless it was changed. A
+   request in that time can end in an error when a package moved its classes. The next step allows for that.
+6. **Does the site work?** The agent asks this server's own web server for the home page of the sites of the project, and for one more address if
+   the panel names one, before and after. If a page that worked answers with a status of 500 or more or not at all, twice
+   or at the last of three attempts, the old packages are put back at once (`health_failed_rolled_back`). This is not
+   counted in the daily limit and never refused. **Only these pages are checked**: a working home page does not prove that everything works.
+7. **Cleaning up.** A process as the owner deletes the old directory. Root never deletes in a project.
+
+If the earlier packages cannot be put back (`rollback_failed`), for example because somebody changed `composer.lock` meanwhile, they
+stay in `.th-<32 hex digits>` in the project. The agent tries again when it starts, or before the next update of the project, but only
+within 24 hours and only while the site does not work, the address named in the panel included: later it would undo what a person repaired.
+
+If the agent or the server stops in between, the next start finishes the update or takes it back, depending on how far it
+was. `packages_rollback` puts the backup in place by the same steps and checks; it needs the `composer.lock` the update made, and
+counts in the daily limit. Like an update it stops when something in `vendor` would be lost. Backups stay for 14 days, the last 3 of each project.
+
+What the agent does not do: it runs no `artisan` command and no database migration, restarts neither PHP nor queue workers
+and changes neither `composer.json` nor the versions it allows. Where OPcache does not look for changed files
+(`opcache.validate_timestamps=0`), PHP has to be restarted by hand, and the check says nothing until then.
 
 ### Checks of PHP projects
 
@@ -889,7 +931,7 @@ server's root user can disable actions here:
 
 ```toml
 mode = "monitor"   # "monitor": monitor + scan only, whatever the panel says | "managed": no additional local restriction
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan"]
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan", "packages_apply", "packages_rollback"]
 extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 
 [metrics]
@@ -926,7 +968,7 @@ exclude_paths = []      # directories or glob patterns never entered, e.g. ["/ho
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 
 [packages]
-enabled = true          # false: no package update is previewed, whatever the panel says (agents before this feature refuse
+enabled = true          # false: no package update is previewed or made, whatever the panel says (agents before this feature refuse
                         # this section)
 allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
 
@@ -940,7 +982,7 @@ exclude = []            # packages you never want updated, names or glob pattern
   `allow` list leaves it out (a file written before port access rules existed lists six actions, so they stay off
   until it is added). Rolling back pending rules is always allowed.
 - `packages_plan` changes nothing but starts a process, so it is not permitted in monitor mode either, and not when an `allow`
-  list leaves it out.
+  list leaves it out. `packages_apply` and `packages_rollback` change files and follow the same rule, each by its own name.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
 - `[metrics]` can only switch things off; the watch list in the panel still decides what is sampled and how often. The
   agent reads it at every heartbeat (within a minute). With `enabled = false` nothing is sampled and nothing is sent,

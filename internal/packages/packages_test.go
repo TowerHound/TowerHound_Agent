@@ -239,7 +239,7 @@ func TestUnit(t *testing.T) {
 	o := &Owner{UID: 1001, GID: 5001}
 	s := &systemd{argv: []string{"/usr/local/bin/towerhound-agent", WorkerCommand}}
 	n := newNetwork([]byte("nameserver 127.0.0.53\n"), []netip.Addr{netip.MustParseAddr("203.0.113.7")}, []netip.Prefix{netip.MustParsePrefix("10.0.0.5/32")})
-	args := s.runArgs("01ARZ3NDEKTSV4RRFFQ69G5FAV", o, n, 257)
+	args := s.runArgs(unit{id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", owner: o, net: n}, 257)
 	for _, want := range []string{
 		"User=1001", "Group=5001", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=read-only",
 		"PrivateUsers=yes", "RestrictAddressFamilies=AF_INET AF_INET6", "ProtectProc=invisible", "MemoryMax=1536M", "MemorySwapMax=0", "TasksMax=64", "CPUQuota=100%",
@@ -255,13 +255,19 @@ func TestUnit(t *testing.T) {
 			t.Errorf("%s is not closed", want)
 		}
 	}
-	for _, bad := range []string{"ReadWritePaths", "RemoveIPC", "COMPOSER_ALLOW_SUPERUSER"} {
+	for _, bad := range []string{"ReadWritePaths", "BindPaths", "PrivateNetwork", "RemoveIPC", "COMPOSER_ALLOW_SUPERUSER"} {
 		if strings.Contains(all, bad) {
 			t.Errorf("%s must not be there", bad)
 		}
 	}
-	if old := strings.Join(s.runArgs("01ARZ3NDEKTSV4RRFFQ69G5FAV", o, n, 239), "\n"); strings.Contains(old, "ProtectProc") || strings.Contains(old, "RestrictSUIDSGID") {
+	if old := strings.Join(s.runArgs(unit{id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", owner: o, net: n}, 239), "\n"); strings.Contains(old, "ProtectProc") || strings.Contains(old, "RestrictSUIDSGID") {
 		t.Error("systemd 239 refuses a unit with settings it does not know")
+	}
+	args = s.runArgs(unit{id: "01ARZ3NDEKTSV4RRFFQ69G5FAV-3", owner: o, net: n, write: "/home/bob/my shop 100%", offline: true}, 257)
+	for _, want := range []string{`ReadWritePaths="/home/bob/my shop 100%"`, "PrivateNetwork=yes", "PrivateUsers=yes", "--unit=towerhound-packages-01arz3ndektsv4rrffq69g5fav-3.service"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("no %s", want)
+		}
 	}
 }
 

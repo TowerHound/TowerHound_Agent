@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -279,17 +281,10 @@ func OwnAddrs() map[netip.Addr]bool {
 // get returns the first n bytes of the answer to GET uri; nil when the answer is not a file. It returns false when the
 // site did not answer.
 func (w *webProbe) get(ctx context.Context, host string, l Listen, uri string, n int) ([]byte, bool) {
-	addr := l.Addr.Addr().Unmap()
-	switch {
-	case addr == netip.IPv4Unspecified():
-		addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-	case addr == netip.IPv6Unspecified():
-		addr = netip.IPv6Loopback()
-	}
-	if !addr.IsLoopback() && !w.own[addr] {
+	to, ok := l.here(w.own)
+	if !ok {
 		return nil, false
 	}
-	to := netip.AddrPortFrom(addr, l.Addr.Port()).String()
 	id := host + " " + to
 	if w.dead[id] || ctx.Err() != nil {
 		return nil, false
@@ -302,35 +297,14 @@ func (w *webProbe) get(ctx context.Context, host string, l Listen, uri string, n
 		w.dead[id] = project.Err() == nil
 		return nil, false
 	}
-	scheme := "http"
-	if l.TLS {
-		scheme = "https"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+host+uri, nil)
-	if err != nil {
-		return nil, false
-	}
-	req.Header.Set("User-Agent", w.agent)
-	tr := &http.Transport{ // no proxy
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "tcp", to)
-		},
-		// The connection stays on this machine and nothing secret is sent; many sites behind a CDN have a certificate
-		// that only the CDN accepts.
-		TLSClientConfig:        &tls.Config{ServerName: host, InsecureSkipVerify: true}, // #nosec G402
-		DisableKeepAlives:      true,
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 64 << 10,
-	}
-	defer tr.CloseIdleConnections()
 	if w.asked != nil {
 		w.asked(host, uri)
 	}
-	res, err := tr.RoundTrip(req) // follows no redirect
+	res, done, err := ask(ctx, w.agent, host, to, l.TLS, uri)
 	if err != nil {
 		return failed()
 	}
-	defer res.Body.Close()
+	defer done()
 	if res.StatusCode != http.StatusOK {
 		return nil, res.StatusCode < 500
 	}
@@ -343,6 +317,96 @@ func (w *webProbe) get(ctx context.Context, host string, l Listen, uri string, n
 		return nil, true
 	}
 	return b, true
+}
+
+// here returns the address on this machine to connect to, false when the site answers on another one.
+func (l Listen) here(own map[netip.Addr]bool) (string, bool) {
+	addr := l.Addr.Addr().Unmap()
+	switch {
+	case addr == netip.IPv4Unspecified():
+		addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	case addr == netip.IPv6Unspecified():
+		addr = netip.IPv6Loopback()
+	}
+	return netip.AddrPortFrom(addr, l.Addr.Port()).String(), addr.IsLoopback() || own[addr]
+}
+
+// ask sends one GET request to an address of this machine. It follows no redirect. done releases the answer.
+func ask(ctx context.Context, agent, host, to string, useTLS bool, uri string) (res *http.Response, done func(), err error) {
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+host+uri, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", agent)
+	tr := &http.Transport{ // no proxy
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", to)
+		},
+		// The connection stays on this machine and nothing secret is sent; many sites behind a CDN have a certificate
+		// that only the CDN accepts.
+		TLSClientConfig:        &tls.Config{ServerName: host, InsecureSkipVerify: true}, // #nosec G402
+		DisableKeepAlives:      true,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	if res, err = tr.RoundTrip(req); err != nil {
+		tr.CloseIdleConnections()
+		return nil, nil, err
+	}
+	return res, func() { res.Body.Close(); tr.CloseIdleConnections() }, nil
+}
+
+const (
+	pageTimeout = 20 * time.Second
+	pageSize    = 4 << 20
+)
+
+// phpDied is what PHP writes into a page with status 200 when it stops in the middle of it and errors are displayed.
+var phpDied = regexp.MustCompile(`(?:<b>|PHP |\n)(?:Fatal|Parse) error(?:</b>)?: `)
+
+// PageStatus asks this machine's own web server for a page of a site and returns the status, 0 when there was no complete
+// answer. The answer is thrown away. Encrypted ports come first: on the others many sites only redirect.
+func PageStatus(ctx context.Context, userAgent string, s Site, uri string) int {
+	own := OwnAddrs()
+	listen := slices.Clone(s.Listen)
+	slices.SortStableFunc(listen, func(a, b Listen) int {
+		switch {
+		case a.TLS == b.TLS:
+			return 0
+		case a.TLS:
+			return -1
+		}
+		return 1
+	})
+	for _, l := range listen[:min(len(listen), maxWebListen)] {
+		to, ok := l.here(own)
+		if !ok {
+			continue
+		}
+		if status, connected := page(ctx, userAgent, s.Name, to, l.TLS, uri); connected {
+			return status
+		}
+	}
+	return 0
+}
+
+func page(ctx context.Context, userAgent, host, to string, useTLS bool, uri string) (status int, connected bool) {
+	ctx, cancel := context.WithTimeout(ctx, pageTimeout)
+	defer cancel()
+	res, done, err := ask(ctx, userAgent, host, to, useTLS, uri)
+	if err != nil {
+		return 0, !errors.Is(err, syscall.ECONNREFUSED)
+	}
+	defer done()
+	b, err := io.ReadAll(io.LimitReader(res.Body, pageSize))
+	if err != nil || phpDied.Match(b) {
+		return 0, true
+	}
+	return res.StatusCode, true
 }
 
 type entryType int

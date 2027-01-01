@@ -49,16 +49,19 @@ const (
 	// PackagesPlan works out what an update of a project's packages would change (§24). It changes no file of the project,
 	// but it starts a process as the owner of the project.
 	PackagesPlan = "packages_plan"
+	// PackagesApply makes the changes of a preview, PackagesRollback puts the earlier packages back.
+	PackagesApply    = "packages_apply"
+	PackagesRollback = "packages_rollback"
 )
 
 // Actions is the allow list of policy.toml, in agent protocol order.
-var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, PackagesPlan}
+var Actions = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, PackagesPlan, PackagesApply, PackagesRollback}
 
 // Commands is every action the agent accepts.
-var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList, SiteBlocks, PackagesPlan}
+var Commands = []string{ScanAll, ScanRecent, Kill, Quarantine, Clean, Restore, FirewallApply, FirewallConfirm, FirewallRollback, IPSPolicy, IPList, SiteBlocks, PackagesPlan, PackagesApply, PackagesRollback}
 
-// Destructive lists the actions that modify the server (files or firewall); they are disabled in monitor mode.
-var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true}
+// Destructive lists the actions that modify the server (files, packages or firewall); they are disabled in monitor mode.
+var Destructive = map[string]bool{Quarantine: true, Clean: true, Restore: true, FirewallApply: true, PackagesApply: true, PackagesRollback: true}
 
 // managedOnly lists the other actions that are disabled in monitor mode.
 var managedOnly = map[string]bool{PackagesPlan: true}
@@ -66,6 +69,11 @@ var managedOnly = map[string]bool{PackagesPlan: true}
 // IsFirewall reports whether the action belongs to the port access rules.
 func IsFirewall(action string) bool {
 	return action == FirewallApply || action == FirewallConfirm || action == FirewallRollback
+}
+
+// IsPackages reports whether the action belongs to the package updates.
+func IsPackages(action string) bool {
+	return action == PackagesPlan || action == PackagesApply || action == PackagesRollback
 }
 
 // Modes.
@@ -84,8 +92,8 @@ mode = "monitor"
 
 # Effective permissions = allow ∩ actions permitted by the mode. firewall_apply loads the port access rules chosen
 # in the panel and lets the agent block attacking and known bad addresses (only in managed mode). packages_plan previews
-# package updates, see [packages] (only in managed mode).
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan"]
+# package updates, packages_apply makes them and packages_rollback takes them back, see [packages] (only in managed mode).
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan", "packages_apply", "packages_rollback"]
 
 # Scan roots outside /home*/<user>/ and /var/www/vhosts/<domain>/; absolute and ending with "/".
 extra_scan_roots = []
@@ -141,10 +149,12 @@ files = true            # false: PHP files are not compared with the official re
 exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
 
-# Package updates: which Composer packages of a project would move to which version. The panel switches it on per server.
-# Composer never runs as root: it runs as the owner of the project, in a process that cannot write to the disk and cannot
-# reach private networks or this server. It needs managed mode, packages_plan above and [apps] enabled; exclude_paths
-# keeps a project out. false: no such command is carried out, whatever the panel says.
+# Package updates: which Composer packages of a project would move to which version, and the update itself. The panel
+# switches it on per server. Composer never runs as root: it runs as the owner of the project, in a process that can write
+# to the directory of the new packages only and cannot reach private networks or this server. At most 20 updates are made
+# in 24 hours, 5 of them in one project; nothing can raise that. It needs managed mode, the three packages_ actions above
+# and [apps] enabled; exclude_paths keeps a project out. Without packages_apply there are only previews. false: no such
+# command is carried out, whatever the panel says.
 [packages]
 enabled = true
 allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
@@ -547,7 +557,7 @@ func (p Policy) Permits(action string) bool {
 		return false
 	}
 	// Package updates work on the projects of the inventory.
-	if action == PackagesPlan && !(p.PackagesEnabled && p.Apps.Enabled) {
+	if IsPackages(action) && !(p.PackagesEnabled && p.Apps.Enabled) {
 		return false
 	}
 	return slices.Contains(p.Allow, action)

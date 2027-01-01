@@ -1,7 +1,7 @@
 package packages
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,7 +27,9 @@ type fakeSandbox struct {
 	prepareErr error
 	change     func(*system)
 	before     func(*job)
-	out        []byte // what the worker says instead of running
+	endless    bool
+	around     func(w *worker, run func() int) int // stands in for the worker, if set
+	out        []byte                              // what the worker says instead of running
 	calls      []string
 }
 
@@ -37,10 +39,16 @@ func (f *fakeSandbox) prepare(context.Context, network) error {
 	return f.prepareErr
 }
 func (f *fakeSandbox) clean(context.Context) { f.calls = append(f.calls, "clean") }
-func (f *fakeSandbox) run(ctx context.Context, _ string, o *Owner, _ network, body []byte, log io.Writer) ([]byte, error) {
+func (f *fakeSandbox) run(ctx context.Context, _ unit, in io.Reader, out, log io.Writer) error {
 	f.calls = append(f.calls, "run")
 	if f.out != nil {
-		return f.out, nil
+		_, err := out.Write(f.out)
+		return err
+	}
+	rd := bufio.NewReader(in)
+	body, err := readLine(rd, 3*maxAnswer)
+	if err != nil {
+		f.t.Fatal(err)
 	}
 	var j job
 	if err := json.Unmarshal(body, &j); err != nil {
@@ -49,15 +57,27 @@ func (f *fakeSandbox) run(ctx context.Context, _ string, o *Owner, _ network, bo
 	if f.before != nil {
 		f.before(&j)
 	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	_ = enc.Encode(answer{Checked: true})
+	_ = json.NewEncoder(out).Encode(answer{Checked: true})
+	if f.endless && j.Step == stepBackup {
+		fmt.Fprint(out, "{}\n")
+		for {
+			if _, err := out.Write(make([]byte, 1<<16)); err != nil {
+				return err
+			}
+		}
+	}
 	w := worker{job: j, tmp: f.t.TempDir(), log: log}
-	_ = enc.Encode(w.plan(ctx))
-	return out.Bytes(), nil
+	do := func() int { return w.do(ctx, rd, out) }
+	if f.around != nil {
+		do = func(next func() int) func() int { return func() int { return f.around(&w, next) } }(do)
+	}
+	if code := do(); code != 0 {
+		return fmt.Errorf("exit code %d", code)
+	}
+	return nil
 }
 
-// fakePHPScript stands for PHP with Composer: what it does is decided by a shell script of the test, which gets the
+// phpScript stands for PHP with Composer: what it does is decided by a shell script of the test, which gets the
 // arguments of Composer. The version question is answered with $VERSION.
 func phpScript(t *testing.T, version, body string) string {
 	t.Helper()

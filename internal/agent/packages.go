@@ -19,11 +19,12 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/state"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 	"github.com/TowerHound/TowerHound_Agent/internal/update"
+	"github.com/TowerHound/TowerHound_Agent/internal/version"
 )
 
 // ---- package updates (protocol §24) ----
 //
-// A packages_plan command can take up to 15 minutes, so it runs beside the command loop: a quarantine must not wait for it.
+// These commands can take up to half an hour, so they run beside the command loop: a quarantine must not wait for them.
 
 // packagesEvery is how often the heartbeat looks again which PHP versions there are and whether the server is supported.
 const packagesEvery = time.Hour
@@ -34,9 +35,12 @@ const packagesUserMode = "user_mode"
 type packagesState struct {
 	mu      sync.Mutex
 	running string // id of the command
-	at      time.Time
-	reason  string
-	php     []string
+	// recovering: the last process of the agent was stopped during a change, perhaps. Until that is settled no command runs,
+	// and nothing is reported about the ones that were started.
+	recovering bool
+	at         time.Time
+	reason     string
+	php        []string
 
 	wg sync.WaitGroup
 }
@@ -47,6 +51,10 @@ type packagePlanner interface {
 	PHPVersions() []string
 	ComposerInfo(now time.Time) (version string, block int64)
 	Plan(ctx context.Context, id string, a packages.Args, allow []netip.Prefix) (*packages.Result, *packages.Error)
+	Apply(ctx context.Context, id string, a packages.ApplyArgs, allow []netip.Prefix) (*packages.Outcome, *packages.Error)
+	Rollback(ctx context.Context, id string, a packages.RollbackArgs) (*packages.Outcome, *packages.Error)
+	Recover(ctx context.Context) (list []packages.Recovered, pending bool)
+	Prune(now time.Time)
 	Clean(ctx context.Context)
 }
 
@@ -69,6 +77,9 @@ func (a *Agent) newPlanner() *packages.Planner {
 		Warn: func(msg string, err error) { a.Log.Warn(msg, "err", err) },
 	}, a.Log)
 	p.OwnAddrs, p.Sites = ownAddresses, a.webSites
+	p.Ask = func(ctx context.Context, s apps.Site, uri string) int {
+		return apps.PageStatus(ctx, version.UserAgent()+" update-check", s, uri)
+	}
 	p.SoleRoot = func(ctx context.Context) string { return a.discoverer().SoleRoot(ctx) }
 	p.Scanner = func(context.Context) apps.Scanner {
 		pol := policy.Load(a.Paths.PolicyFile())
@@ -112,11 +123,62 @@ func (a *Agent) packagesInfo(pol policy.Policy) *api.PackagesInfo {
 	return info
 }
 
-// packagesBusy reports whether the command with this id is running right now.
+// packagesBusy reports whether the command with this id is running right now, or whether that is still to be found out.
 func (a *Agent) packagesBusy(id string) bool {
 	a.packages.mu.Lock()
 	defer a.packages.mu.Unlock()
-	return a.packages.running == id
+	return a.packages.running == id || a.packages.recovering
+}
+
+// recoverWait is the time before each attempt to settle a change the agent was stopped in; the last one repeats.
+var recoverWait = []time.Duration{0, time.Minute, 10 * time.Minute, time.Hour}
+
+// packagesLoop first settles the changes an earlier process of the agent was in the middle of: each is finished or undone.
+// Then it deletes old backups, which must not depend on further commands.
+func (a *Agent) packagesLoop(ctx context.Context) {
+	for i := 0; sleep(ctx, recoverWait[min(i, len(recoverWait)-1)], nil); i++ {
+		list, pending := a.Packages.Recover(ctx)
+		for _, r := range list {
+			res := api.CommandResult{Status: "succeeded", FinishedAt: a.Client.Now().Unix(), Execution: &api.Execution{Argv: []string{"packages", "recover"}}}
+			a.state.View(func(s state.State) {
+				if c := s.Commands[r.ID]; c != nil {
+					res.StartedAt = c.At
+				}
+			})
+			if r.Err != nil {
+				res.Status, res.Error = "failed", &api.CommandError{Code: r.Err.Code, Message: r.Err.Message, Packages: r.Err.Packages}
+			} else {
+				res.Result, _ = json.Marshal(r.Outcome)
+			}
+			a.Log.Info("package update settled after a restart", "id", r.ID, "status", res.Status)
+			a.finish(ctx, r.ID, res)
+			a.appsChanged()
+		}
+		if !pending {
+			break
+		}
+		a.Log.Warn("an unfinished package update could not be settled yet; trying again")
+		// A disk that is not there must not stop the updates of every other project.
+		if i == len(recoverWait)-2 {
+			a.packages.settled()
+		}
+	}
+	a.packages.settled()
+	for sleep(ctx, packagesEvery, nil) {
+		a.Packages.Prune(time.Now())
+	}
+}
+
+func (s *packagesState) settled() {
+	s.mu.Lock()
+	s.recovering = false
+	s.mu.Unlock()
+}
+
+// appsChanged has the inventory read the projects again now and not at the next interval.
+func (a *Agent) appsChanged() {
+	a.rescanApps.Store(true)
+	signal(a.wakeApps)
 }
 
 func (a *Agent) handlePackages(ctx context.Context, id string, v *command.Validated, startedAt int64) {
@@ -131,9 +193,9 @@ func (a *Agent) handlePackages(ctx context.Context, id string, v *command.Valida
 	}
 	s := &a.packages
 	s.mu.Lock()
-	if s.running != "" {
+	if s.running != "" || s.recovering {
 		s.mu.Unlock()
-		refuse(packages.CodeBusy, "another package preview is running on this server")
+		refuse(packages.CodeBusy, "another package update is running on this server")
 		return
 	}
 	s.running = id
@@ -151,28 +213,57 @@ func (a *Agent) handlePackages(ctx context.Context, id string, v *command.Valida
 		a.revoke(e)
 		return
 	}
-	a.Log.Info("command started", "id", id, "action", v.Action, "operation", v.Packages.Operation, "path", v.Packages.Path)
+	a.Log.Info("command started", "id", id, "action", v.Action, "operation", v.Argv[1])
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer release()
 		res := api.CommandResult{Status: "succeeded", StartedAt: startedAt, Execution: exec}
-		plan, perr := a.Packages.Plan(ctx, id, *v.Packages, policy.Load(a.Paths.PolicyFile()).PackagesHosts)
+		out, perr := a.runPackages(ctx, id, v)
+		// A change that was undone has both: the error, and what the site answered.
+		if out != nil {
+			res.Result, _ = json.Marshal(out)
+		}
 		switch {
-		case perr != nil && ctx.Err() != nil:
-			res.Status, res.Error = "failed", &api.CommandError{Code: command.CodeAgentRestarted, Message: "the agent was stopped during the preview"}
+		case perr != nil && ctx.Err() != nil && perr.Code == packages.CodeTimeout:
+			res.Status, res.Error = "failed", &api.CommandError{Code: command.CodeAgentRestarted, Message: "the agent was stopped; nothing was changed"}
 		case perr != nil:
 			res.Status, res.Error = "failed", &api.CommandError{Code: perr.Code, Message: perr.Message, Packages: perr.Packages}
 			a.Log.Warn("command failed", "id", id, "action", v.Action, "code", perr.Code, "reason", perr.Message)
 		default:
 			ok := 0
 			exec.ExitCode = &ok
-			res.Result, _ = json.Marshal(plan)
-			a.Log.Info("command finished", "id", id, "action", v.Action, "changes", len(plan.Changes))
+			a.Log.Info("command finished", "id", id, "action", v.Action)
+		}
+		if v.Action != policy.PackagesPlan {
+			a.appsChanged()
 		}
 		res.FinishedAt = a.Client.Now().Unix()
 		a.finish(ctx, id, res)
 	}()
+}
+
+// runPackages returns nil and not a typed nil when there is no result.
+func (a *Agent) runPackages(ctx context.Context, id string, v *command.Validated) (any, *packages.Error) {
+	allow := policy.Load(a.Paths.PolicyFile()).PackagesHosts
+	if v.Action == policy.PackagesPlan {
+		plan, perr := a.Packages.Plan(ctx, id, *v.Packages, allow)
+		if plan == nil {
+			return nil, perr
+		}
+		return plan, perr
+	}
+	var out *packages.Outcome
+	var perr *packages.Error
+	if v.Action == policy.PackagesApply {
+		out, perr = a.Packages.Apply(ctx, id, *v.Apply, allow)
+	} else {
+		out, perr = a.Packages.Rollback(ctx, id, *v.Rollback)
+	}
+	if out == nil {
+		return nil, perr
+	}
+	return out, perr
 }
 
 // removePackages takes away what previews leave on the server outside the state directory.

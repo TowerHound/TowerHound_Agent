@@ -137,8 +137,8 @@ func (n network) rules() string {
 // RemoveRules is the script that takes the table out again, also when it is not there.
 const RemoveRules = "table inet " + Table + "\ndelete table inet " + Table + "\n"
 
-// loader runs an nft script.
-type loader interface {
+// nftLoader runs an nft script.
+type nftLoader interface {
 	Load(ctx context.Context, script string) error
 }
 

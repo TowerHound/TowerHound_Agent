@@ -49,8 +49,10 @@ type Validated struct {
 	IPList *iplist.Policy
 	// SiteBlocks is the setting of site_blocks; Args holds its JSON as well.
 	SiteBlocks *siteblock.Policy
-	// Packages are the args of packages_plan.
+	// Packages are the args of packages_plan, Apply those of packages_apply and Rollback those of packages_rollback.
 	Packages *packages.Args
+	Apply    *packages.ApplyArgs
+	Rollback *packages.RollbackArgs
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -218,6 +220,39 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, rj
 		}
 		return &Validated{Action: p.Action, Argv: []string{"packages", a.Operation}, Packages: a}, nil
+	case policy.PackagesApply:
+		var a struct {
+			PlanID *string `json:"plan_id"`
+			Digest *string `json:"digest"`
+			Check  *string `json:"check"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.PlanID == nil || a.Digest == nil {
+			return nil, reject(CodeInvalidArgs, "expected args {plan_id, digest, check?}")
+		}
+		if !packages.ValidID(*a.PlanID) || !packages.ValidDigest(*a.Digest) {
+			return nil, reject(CodeInvalidArgs, "plan_id must be a ULID and digest a SHA-256 in hex")
+		}
+		check, rj := checkArg(a.Check)
+		if rj != nil {
+			return nil, rj
+		}
+		return &Validated{Action: p.Action, Argv: []string{"packages", "apply"}, Apply: &packages.ApplyArgs{PlanID: *a.PlanID, Digest: *a.Digest, Check: check}}, nil
+	case policy.PackagesRollback:
+		var a struct {
+			ChangeID *string `json:"change_id"`
+			Check    *string `json:"check"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.ChangeID == nil {
+			return nil, reject(CodeInvalidArgs, "expected args {change_id, check?}")
+		}
+		if !packages.ValidID(*a.ChangeID) {
+			return nil, reject(CodeInvalidArgs, "change_id must be a ULID")
+		}
+		check, rj := checkArg(a.Check)
+		if rj != nil {
+			return nil, rj
+		}
+		return &Validated{Action: p.Action, Argv: []string{"packages", "rollback"}, Rollback: &packages.RollbackArgs{ChangeID: *a.ChangeID, Check: check}}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
 }
@@ -263,6 +298,17 @@ func packagesArgs(raw json.RawMessage) (*packages.Args, *Rejection) {
 		out.PHP = *a.PHP
 	}
 	return out, nil
+}
+
+// checkArg reads the address that is asked for before and after a change. It has no host: the request stays on this server.
+func checkArg(s *string) (string, *Rejection) {
+	if s == nil {
+		return "", nil
+	}
+	if !packages.ValidCheck(*s) {
+		return "", reject(CodeInvalidArgs, "check must be a path of the site that starts with one /")
+	}
+	return *s, nil
 }
 
 // strictDecode rejects unknown fields (protocol §6.4: here an unknown field is a security boundary).
