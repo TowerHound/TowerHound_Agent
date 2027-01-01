@@ -109,7 +109,8 @@ func queueDemo(s *mockapi.Server, agentID string) {
 			"requested_by": map[string]any{"id": "01JD0P2R4T6V8X0Z2B4D6F8H0J", "name": "Demo User"}}
 	}
 	sid := map[string]any{"scan_id": "261205-2034.1737497"}
-	s.QueueCommandLocked(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", mk("01JF9A2C4E6G8J0K2M4P6R8T0A", "quarantine", sid)))
+	file := map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "scan_id": "261205-2034.1737497", "file": "/var/www/example.com/a.php"}
+	s.QueueCommandLocked(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", mk("01JF9A2C4E6G8J0K2M4P6R8T0A", "quarantine", file)))
 	s.QueueCommandLocked(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", mk("01JF9A2C4E6G8J0K2M4P6R8T0B", "scan_all", map[string]any{"path": "/etc/"})))
 	s.QueueCommandLocked(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", mk("01JF9A2C4E6G8J0K2M4P6R8T0C", "kill", sid)))
 	s.QueueCommandLocked(mockapi.SignCommand(strings.Repeat("11", 32), "cmd-test-1", mk("01JF9A2C4E6G8J0K2M4P6R8T0D", "kill", sid)))

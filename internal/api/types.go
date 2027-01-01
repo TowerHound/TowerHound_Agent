@@ -78,6 +78,8 @@ type ScannerInfo struct {
 	SchemaVersion         *string `json:"schema_version"`
 	InstalledByTowerHound bool    `json:"installed_by_towerhound"`
 	ActiveScans           *int    `json:"active_scans,omitempty"`
+	// FileActions says that quarantine and clean take one file. Agents without it applied them to all files of a scan.
+	FileActions bool `json:"file_actions"`
 }
 
 // EnrollRequest is the POST /enroll body.

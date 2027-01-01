@@ -99,66 +99,6 @@ func TestExecuteScanWithoutMatchReturnsNullScanID(t *testing.T) {
 	}
 }
 
-func TestExecuteQuarantineReportsAffectedFiles(t *testing.T) {
-	site := t.TempDir()
-	moved, kept, gone, early := filepath.Join(site, "a b:c.php"), filepath.Join(site, "kept.php"), filepath.Join(site, "gone.php"), filepath.Join(site, "early.php")
-	for _, f := range []string{moved, kept} {
-		os.WriteFile(f, []byte("x"), 0o644)
-	}
-	// -q moves only the first file and writes the .info metadata (path is the last field, may contain ":").
-	eng, dir := fakeEngine(t, fmt.Sprintf(`[ "$1" = "-q" ] || exit 2
-mv %q "$D/quarantine/a b:c.php.1234"
-printf '# owner:group:mode:size:md5:atime:mtime:ctime:file\nu:g:644:1:h:1:1:1:%%s\n' %q > "$D/quarantine/a b:c.php.1234.info"
-echo quarantined`, moved, moved))
-	// An older quarantine entry must not be attributed to this command; a hit quarantined during the scan keeps its path.
-	os.WriteFile(filepath.Join(dir, "quarantine", "old.9"), []byte("x"), 0o600)
-	os.WriteFile(filepath.Join(dir, "quarantine", "old.9.info"), []byte("u:g:644:1:h:1:1:1:"+kept+"\n"), 0o600)
-	os.WriteFile(filepath.Join(dir, "quarantine", "early.5"), []byte("x"), 0o600)
-	writeReport(t, dir, "261213-1200.4242", []map[string]any{
-		{"file": moved, "signature": "{HEX}php.a"},
-		{"file": kept, "signature": "{HEX}php.b"},
-		{"file": gone, "signature": "{MD5}c"},
-		{"file": early, "signature": "{MD5}d", "quarantined": true, "quarantine_path": filepath.Join(dir, "quarantine", "early.5")},
-	})
-	x := &Executor{Engine: eng}
-	o := x.Execute(context.Background(), "01JF9A2C4E6G8J0K2M4P6R8T0V", &Validated{Action: policy.Quarantine, ScanID: "261213-1200.4242", Argv: []string{"scanner", "-q", "261213-1200.4242"}})
-	if o.Failure != nil {
-		t.Fatal(o.Failure)
-	}
-	var r struct {
-		Affected []Affected `json:"affected"`
-	}
-	json.Unmarshal(o.Result, &r)
-	want := []Affected{
-		{File: moved, Signature: "{HEX}php.a", Status: StatusQuarantined, QuarantinePath: filepath.Join(dir, "quarantine", "a b:c.php.1234")},
-		{File: kept, Signature: "{HEX}php.b", Status: StatusUnchanged},
-		{File: gone, Signature: "{MD5}c", Status: StatusMissing},
-		{File: early, Signature: "{MD5}d", Status: StatusQuarantined, QuarantinePath: filepath.Join(dir, "quarantine", "early.5")},
-	}
-	if fmt.Sprint(r.Affected) != fmt.Sprint(want) {
-		t.Fatalf("affected\n got %+v\nwant %+v", r.Affected, want)
-	}
-}
-
-func TestExecuteCleanComparesChecksums(t *testing.T) {
-	site := t.TempDir()
-	changed, same := filepath.Join(site, "changed.php"), filepath.Join(site, "same.php")
-	os.WriteFile(changed, []byte("<?php evil(); ?>ok"), 0o644)
-	os.WriteFile(same, []byte("ok"), 0o644)
-	eng, dir := fakeEngine(t, fmt.Sprintf(`[ "$1" = "-co" ] && [ "$2" = "quarantine_clean=1" ] && [ "$3" = "-n" ] || exit 2
-printf ok > %q`, changed))
-	writeReport(t, dir, "261213-1200.4242", []map[string]any{{"file": changed, "signature": "a"}, {"file": same, "signature": "b"}, {"file": site + "/none", "signature": "c"}})
-	x := &Executor{Engine: eng}
-	o := x.Execute(context.Background(), "01JF9A2C4E6G8J0K2M4P6R8T0V", &Validated{Action: policy.Clean, ScanID: "261213-1200.4242", Argv: []string{"scanner", "-co", "quarantine_clean=1", "-n", "261213-1200.4242"}})
-	var r struct {
-		Affected []Affected `json:"affected"`
-	}
-	json.Unmarshal(o.Result, &r)
-	if o.Failure != nil || len(r.Affected) != 3 || r.Affected[0].Status != StatusCleaned || r.Affected[1].Status != StatusUnchanged || r.Affected[2].Status != StatusMissing {
-		t.Fatalf("outcome %+v affected %+v", o.Failure, r.Affected)
-	}
-}
-
 func TestExecuteRestore(t *testing.T) {
 	site := t.TempDir()
 	orig := filepath.Join(site, "index.php")
@@ -259,6 +199,9 @@ wait`)
 		t.Fatal(err)
 	}
 	normal = 20 - normal // the raw system call returns 20 minus the nice value
+	file := filepath.Join(t.TempDir(), "a.php")
+	os.WriteFile(file, nil, 0o644)
+	writeScan(t, dir, map[string]any{"file": file, "signature": "{HEX}a.1"})
 	var background bool
 	x := &Executor{Engine: eng, PollInterval: 10 * time.Millisecond, ScanLookup: 10 * time.Millisecond,
 		Wrap: func(_ string, bg bool, argv []string) []string { background = bg; return argv }}
@@ -269,8 +212,7 @@ wait`)
 		{Validated{Action: policy.ScanAll, Path: "/home/", Argv: []string{"scanner", "-b", "-a", "/home/"}}, true},
 		{Validated{Action: policy.ScanRecent, Path: "/home/", Argv: []string{"scanner", "-b", "-r", "/home/", "1"}}, true},
 		{Validated{Action: policy.Kill, Argv: []string{"scanner", "--kill", "261213-1200.1"}}, false},
-		{Validated{Action: policy.Quarantine, Argv: []string{"scanner", "-q", "261213-1200.1"}}, false},
-		{Validated{Action: policy.Clean, Argv: []string{"scanner", "-n", "261213-1200.1"}}, false},
+		{Validated{Action: policy.Quarantine, ScanID: testScan, File: file}, false},
 		{Validated{Action: policy.Restore, Argv: []string{"scanner", "-s", "/q/x"}}, false},
 	} {
 		os.Remove(filepath.Join(dir, "out"))

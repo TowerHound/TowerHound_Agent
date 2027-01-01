@@ -538,7 +538,7 @@ func (a *Agent) setList(l *scanner.List) {
 
 // ScannerInfo builds the scanner block for enroll and heartbeat.
 func ScannerInfo(ctx context.Context, m scanner.Engine, r scanner.Runner, paths config.Paths, list func(context.Context) (*scanner.List, error)) api.ScannerInfo {
-	info := api.ScannerInfo{InstalledByTowerHound: readScannerMeta(paths).InstalledByTowerHound}
+	info := api.ScannerInfo{InstalledByTowerHound: readScannerMeta(paths).InstalledByTowerHound, FileActions: true}
 	if !m.Available() {
 		return info
 	}

@@ -2,13 +2,13 @@
   "_comment": "TowerHound agent protocol v1 test vectors (test keys only). Identical to the protocol spec vectors.",
   "command": {
     "name": "quarantine",
-    "payload_json": "{\"v\":1,\"id\":\"01JF9A2C4E6G8J0K2M4P6R8T0V\",\"agent_id\":\"01JF8Q3T5V7X9Z1B3D5F7H9K2M\",\"action\":\"quarantine\",\"args\":{\"scan_id\":\"261205-2034.1737497\"},\"issued_at\":1796503000,\"expires_at\":1796503900,\"requested_by\":{\"id\":\"01JD0P2R4T6V8X0Z2B4D6F8H0J\",\"name\":\"Jane Doe\"}}",
+    "payload_json": "{\"v\":1,\"id\":\"01JF9A2C4E6G8J0K2M4P6R8T0V\",\"agent_id\":\"01JF8Q3T5V7X9Z1B3D5F7H9K2M\",\"action\":\"quarantine\",\"args\":{\"finding_id\":\"01JF9A2C4E6G8J0K2M4P6R8T0W\",\"scan_id\":\"261205-2034.1737497\",\"file\":\"/var/www/vhosts/shop.example/httpdocs/wp-content/plugins/x/readme.com\"},\"issued_at\":1796503000,\"expires_at\":1796503900,\"requested_by\":{\"id\":\"01JD0P2R4T6V8X0Z2B4D6F8H0J\",\"name\":\"Jane Doe\"}}",
     "signed_message_prefix": "towerhound-command-v1\n",
     "envelope": {
       "id": "01JF9A2C4E6G8J0K2M4P6R8T0V",
       "key_id": "cmd-test-1",
-      "payload": "eyJ2IjoxLCJpZCI6IjAxSkY5QTJDNEU2RzhKMEsyTTRQNlI4VDBWIiwiYWdlbnRfaWQiOiIwMUpGOFEzVDVWN1g5WjFCM0Q1RjdIOUsyTSIsImFjdGlvbiI6InF1YXJhbnRpbmUiLCJhcmdzIjp7InNjYW5faWQiOiIyNjEyMDUtMjAzNC4xNzM3NDk3In0sImlzc3VlZF9hdCI6MTc5NjUwMzAwMCwiZXhwaXJlc19hdCI6MTc5NjUwMzkwMCwicmVxdWVzdGVkX2J5Ijp7ImlkIjoiMDFKRDBQMlI0VDZWOFgwWjJCNEQ2RjhIMEoiLCJuYW1lIjoiSmFuZSBEb2UifX0=",
-      "sig": "F1BhQUH0DJL2SsEYnjQhVIam261CquQSkFC7Jh23r4FIKcg8hYiLYBHmyhd18Rb1hGPaHubAvmIGc7njvffXBw=="
+      "payload": "eyJ2IjoxLCJpZCI6IjAxSkY5QTJDNEU2RzhKMEsyTTRQNlI4VDBWIiwiYWdlbnRfaWQiOiIwMUpGOFEzVDVWN1g5WjFCM0Q1RjdIOUsyTSIsImFjdGlvbiI6InF1YXJhbnRpbmUiLCJhcmdzIjp7ImZpbmRpbmdfaWQiOiIwMUpGOUEyQzRFNkc4SjBLMk00UDZSOFQwVyIsInNjYW5faWQiOiIyNjEyMDUtMjAzNC4xNzM3NDk3IiwiZmlsZSI6Ii92YXIvd3d3L3Zob3N0cy9zaG9wLmV4YW1wbGUvaHR0cGRvY3Mvd3AtY29udGVudC9wbHVnaW5zL3gvcmVhZG1lLmNvbSJ9LCJpc3N1ZWRfYXQiOjE3OTY1MDMwMDAsImV4cGlyZXNfYXQiOjE3OTY1MDM5MDAsInJlcXVlc3RlZF9ieSI6eyJpZCI6IjAxSkQwUDJSNFQ2VjhYMFoyQjRENkY4SDBKIiwibmFtZSI6IkphbmUgRG9lIn19",
+      "sig": "3JAP9fIkRU5wQOPaOfQDduKRV8XvksB0GWtFozoaKJZlmthdxlwKJTyABZszpFsK6b2Q5HEC6/mAN2XIr2N0DQ=="
     }
   },
   "keys": {
