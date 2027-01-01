@@ -235,10 +235,16 @@ func (d *Discoverer) nginx(ctx context.Context) []LogSource {
 
 // nginxDump returns the whole nginx configuration, nil without nginx.
 func (d *Discoverer) nginxDump(ctx context.Context) []byte {
+	b, _ := d.nginxConfig(ctx)
+	return b
+}
+
+// nginxConfig is nginxDump; known is false when there is an nginx that does not show its configuration.
+func (d *Discoverer) nginxConfig(ctx context.Context) (b []byte, known bool) {
 	dump := d.NginxDump
 	if dump == nil {
 		if _, err := exec.LookPath("nginx"); err != nil {
-			return nil
+			return nil, true
 		}
 		dump = func(ctx context.Context) ([]byte, error) {
 			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -248,9 +254,9 @@ func (d *Discoverer) nginxDump(ctx context.Context) []byte {
 	}
 	b, err := dump(ctx)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return b
+	return b, true
 }
 
 // ParseNginxConfig reads the access_log and log_format directives of an `nginx -T` dump. root prefixes the paths
@@ -479,6 +485,8 @@ type apacheParser struct {
 	sites   []VHost
 	// rewrites: Apache may log another address than the one that connected, or part of the configuration is not known.
 	rewrites bool
+	// partial: not every site is known.
+	partial bool
 }
 
 type apacheLog struct{ path, format string }
@@ -489,7 +497,7 @@ var apacheVars = map[string]string{"${APACHE_LOG_DIR}": "/var/log/apache2"}
 
 func (p *apacheParser) file(path string, depth int) {
 	if depth > 8 {
-		p.rewrites = true
+		p.rewrites, p.partial = true, true
 	}
 	if depth > 8 || p.seen[path] {
 		return
@@ -524,7 +532,9 @@ func (p *apacheParser) file(path string, depth int) {
 		case "include", "includeoptional":
 			if len(args) >= 2 {
 				pat := args[1]
-				p.rewrites = p.rewrites || strings.Contains(pat, "${") // which files that is, is not known
+				if strings.Contains(pat, "${") { // which files that is, is not known
+					p.rewrites, p.partial = true, true
+				}
 				if !filepath.IsAbs(pat) {
 					pat = filepath.Join(p.serverRoot, pat)
 				}
@@ -583,6 +593,8 @@ func (p *apacheParser) file(path string, depth int) {
 			if p.vhost && len(args) >= 2 {
 				p.docRoot = args[1]
 			}
+		case "virtualdocumentroot", "virtualdocumentrootip", "use": // a directory for each host name; a macro
+			p.partial = true
 		case "sslengine":
 			if p.vhost && len(args) >= 2 {
 				p.ssl = strings.EqualFold(args[1], "on")
@@ -598,7 +610,9 @@ func (p *apacheParser) file(path string, depth int) {
 			}
 		}
 	}
-	p.rewrites = p.rewrites || sc.Err() != nil // a directory, or a line that is too long: the rest was not read
+	if sc.Err() != nil { // a directory, or a line that is too long: the rest was not read
+		p.rewrites, p.partial = true, true
+	}
 }
 
 func (p *apacheParser) add(domain string, l apacheLog) {

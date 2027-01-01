@@ -18,6 +18,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/iplist"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
+	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/siteblock"
@@ -48,6 +49,8 @@ type Validated struct {
 	IPList *iplist.Policy
 	// SiteBlocks is the setting of site_blocks; Args holds its JSON as well.
 	SiteBlocks *siteblock.Policy
+	// Packages are the args of packages_plan.
+	Packages *packages.Args
 }
 
 // Checker implements protocol §6.2 steps 7-9: allow list, local restriction (policy.toml), argument and path checks.
@@ -208,8 +211,58 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			return nil, reject(CodePolicyDenied, "policy.toml does not permit firewall_apply, which blocking addresses needs")
 		}
 		return &Validated{Action: p.Action, Argv: []string{"site_blocks", map[bool]string{true: "on", false: "off"}[pol.Enabled]}, SiteBlocks: pol, Args: p.Args}, nil
+
+	case policy.PackagesPlan:
+		a, rj := packagesArgs(p.Args)
+		if rj != nil {
+			return nil, rj
+		}
+		return &Validated{Action: p.Action, Argv: []string{"packages", a.Operation}, Packages: a}, nil
 	}
 	return nil, reject(CodeUnknownAction, "action %q", p.Action)
+}
+
+// packagesArgs reads the args of packages_plan. What the project has is checked later; here it is made sure that no name
+// can be taken for an option or a version.
+func packagesArgs(raw json.RawMessage) (*packages.Args, *Rejection) {
+	var a struct {
+		Path      *string  `json:"path"`
+		Operation *string  `json:"operation"`
+		Packages  []string `json:"packages"`
+		PHP       *string  `json:"php"`
+		Minor     bool     `json:"minor"`
+	}
+	if err := strictDecode(raw, &a); err != nil || a.Path == nil || a.Operation == nil || a.Packages == nil {
+		return nil, reject(CodeInvalidArgs, "expected args {path, operation, packages, php?, minor?}")
+	}
+	if p := *a.Path; !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || len(p) > 4096 || !utf8.ValidString(p) || hasControl(p) {
+		return nil, reject(CodeInvalidArgs, "path must be absolute and clean")
+	}
+	out := &packages.Args{Path: *a.Path, Operation: *a.Operation, Packages: a.Packages, Minor: a.Minor}
+	switch out.Operation {
+	case packages.OpFix, packages.OpUpdate:
+		if len(a.Packages) < 1 || len(a.Packages) > packages.MaxPackages {
+			return nil, reject(CodeInvalidArgs, "%s needs 1 to %d packages", out.Operation, packages.MaxPackages)
+		}
+	case packages.OpAll, packages.OpInstall:
+		if len(a.Packages) > 0 {
+			return nil, reject(CodeInvalidArgs, "%s takes no packages", out.Operation)
+		}
+	default:
+		return nil, reject(CodeInvalidArgs, "operation must be fix, update, all or install")
+	}
+	for i, name := range a.Packages {
+		if !packages.ValidName(name) || slices.Contains(a.Packages[:i], name) {
+			return nil, reject(CodeInvalidArgs, "packages[%d] is not a package name or is there twice", i)
+		}
+	}
+	if a.PHP != nil {
+		if !packages.ValidPHP(*a.PHP) {
+			return nil, reject(CodeInvalidArgs, "php must be a version like 8.3")
+		}
+		out.PHP = *a.PHP
+	}
+	return out, nil
 }
 
 // strictDecode rejects unknown fields (protocol §6.4: here an unknown field is a security boundary).

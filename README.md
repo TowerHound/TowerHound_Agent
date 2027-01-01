@@ -16,12 +16,13 @@ from the panel.
   (`cmd/towerhound-agent/main_test.go`). It makes HTTPS requests to the API and downloads its signed updates from
   `https://get.towerhound.com` (TLS 1.2+, system CA store, `HTTPS_PROXY` / `proxy` in `agent.toml`). The scanner engine
   downloads its malware signatures over HTTPS from their provider; the agent's proxy setting does not cover that.
-- **There is no generic command execution capability, and there never will be.** The agent accepts twelve
+- **There is no generic command execution capability, and there never will be.** The agent accepts thirteen
   commands: six for scans and detections (`scan_all`, `scan_recent`, `kill`, `quarantine`, `clean`, `restore`), three for
   its own [port access rules](#port-access-rules-firewall) (`firewall_apply`, `firewall_confirm`, `firewall_rollback`),
   one for [attack scoring](#attack-scoring-and-blocking) (`ips_policy`), one for the
-  [known bad addresses](#known-bad-addresses) (`ip_list`) and one for
-  [addresses blocked without root](#blocked-addresses-without-root-cpanel) (`site_blocks`). It invokes the engine without a shell, with a
+  [known bad addresses](#known-bad-addresses) (`ip_list`), one for
+  [addresses blocked without root](#blocked-addresses-without-root-cpanel) (`site_blocks`) and one for
+  [previews of package updates](#package-updates) (`packages_plan`). It invokes the engine without a shell, with a
   fixed argv and an absolute path. Actions such as "read file" or "run script" will not be accepted into
   this repository.
 - **The API is not trusted.** Every command is checked for its signature against an embedded public key, the target
@@ -183,6 +184,7 @@ Publishing (download host `https://get.towerhound.com`):
 |---|---|
 | `/` and `/install.sh` | `scripts/install.sh` |
 | `/agent/<version>/` | `towerhound-agent-linux-amd64`, `towerhound-agent-linux-arm64`, `manifest.json`, `manifest.sig`, `release.json`, `SHA256SUMS` (never overwritten; a new build is a new version) |
+| `/composer/<version>/composer.phar` | Composer for the package previews (`scripts/release/composer.sh`); its signed record goes to the API |
 | `/agent/stable.json`, `/agent/beta.json` | copy of the channel's current `release.json` (what new installs get) |
 
 Existing servers update when the release is published in the admin panel (Releases: paste `release.json`, pick the
@@ -268,6 +270,8 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
 | `/var/lib/towerhound/apps/` (0600) | Checksums of the PHP files of each project, see [Checks of PHP projects](#checks-of-php-projects) |
+| `/var/lib/towerhound/packages/` (0700) | [Package updates](#package-updates): the previews with Composer's output (7 days, 50 at most) and the signed records of Composer versions |
+| `/var/lib/towerhound-composer/` | The Composer program. Outside `/var/lib/towerhound`, which only root can enter: the owners of the sites run it |
 | `/var/lib/towerhound/access-logs.json` (0600) | Site traffic: where each access log was read up to (device, inode, offset) and its detected format; removed when traffic is switched off |
 | `/var/lib/towerhound/ssh-logins.json` (0600) | Failed SSH logins: where the journal or the authentication log was read up to; removed when switched off |
 | `/var/lib/towerhound/ips-policy.json` (0600) | Attack scoring policy as received from the panel, bound to the agent ID |
@@ -427,7 +431,7 @@ server and the versions of their packages every few hours, so the panel can show
   development only. No file content, project name, URL or author. Branches (`dev-main`), links and repository URLs are left out.
 - **Development packages.** The mark comes from `composer.lock`, `installed.json` (Composer 2), `package-lock.json` and
   `pnpm-lock.yaml`. `yarn.lock` does not tell, so its packages are never marked; neither is a package in doubt.
-- **It only reads files.** No `composer`, `npm`, `git` or any other command runs: started as root inside a customer's
+- **The inventory only reads files.** No `composer`, `npm`, `git` or any other command runs: started as root inside a customer's
   directory they would execute that customer's configuration. A test proves that the code has no way to start a process.
 - **No symbolic link is followed** below a scan root, also not one that is swapped in during the scan. Where a deployment
   tool keeps `releases/` next to a link `current`, the link is read, and only the release it names is listed, as
@@ -446,6 +450,45 @@ server and the versions of their packages every few hours, so the panel can show
 - **Switches.** `[apps]` in `policy.toml`: `enabled = false`, `settings = false`, `files = false`, `exclude_paths`,
   `exclude_packages`. They apply within minutes. Switching the inventory off is reported in the heartbeat, so that the API
   deletes what it has stored.
+
+### Package updates
+
+Off by default and switched on per server in the panel. A signed `packages_plan` command asks which Composer packages of a
+project would move to which version (protocol §24): those with a known vulnerability (`fix`), named ones (`update`), all
+within `composer.json` (`all`), or what `composer install` would do (`install`). It is a preview: **no file of the project
+changes.**
+
+- **Composer never runs as root.** The agent reads the project, chooses user and PHP version, and starts a transient systemd
+  service, `towerhound-packages-*`. In there this same binary runs as the owner of the project and calls Composer on a copy of
+  `composer.json` and `composer.lock` in memory, with `--no-plugins --no-scripts`. A test proves that the root side starts
+  nothing but systemd.
+- **The process gains nothing.** Code of the project could run in it: these two options have been bypassed before. So it
+  has no privileges, the disk is read-only, also by way of other processes of the same user (a user namespace of its own), unix sockets are closed (`docker.sock`, MySQL, Redis), and so are private networks,
+  the metadata address of clouds and the server's own addresses. It gets 1.5 GB of memory, one CPU, 64 processes and
+  15 minutes.
+- **It checks these limits itself** before it starts Composer, one by one, because systemd accepts settings it cannot enforce.
+  If one does not hold, nothing starts (`sandbox_unavailable`).
+- **DNS.** A DNS server in a private network or at a loopback address is opened for port 53 only, by a rule in a table of its
+  own, `inet towerhound_packages`. It exists while a preview runs and does not depend on `firewall off`.
+- **The owner** is the user all of project directory, `composer.json`, `composer.lock` and `vendor` belong to; it never comes
+  from the panel. Refused are root, system accounts, `nobody`, mixed owners, and a user of the web server unless the configuration of
+  nginx and Apache shows that there is one site only.
+- **PHP** is the version of the site's PHP-FPM pool. Without a clear answer a person chooses in the panel; only the version
+  is sent, never a path.
+- **Composer** comes from `https://get.towerhound.com` with a record signed by the offline release key, never from the server.
+  Its digest is checked before every run. A second signed record says which versions must not run any more; it is renewed daily,
+  and after 7 days without a new one nothing runs. 2.11.4 is the oldest version in any case.
+- **Policy.** Versions with a known vulnerability and malicious packages are blocked, and except for `fix` a version
+  has to be 3 days old.
+- **What is sent.** Names, old and new versions, and how the project is deployed. Composer's output stays on the server, in
+  `/var/lib/towerhound/packages/<id>/output.log`, readable for root only. All previews together take 256 MB at most.
+- **Limits for the files of a project.** `composer.json` 1 MB with 1,000 plugins and 1,000 repositories, `composer.lock` 16 MB with
+  10,000 packages, and 10 seconds to read them.
+- **Not managed:** projects that need a Composer plugin, take packages from a directory of the server, have their own
+  `vendor-dir`, or run on PHP older than 7.2.5; servers without systemd 239 or cgroup v2; installs without root.
+- **Switches.** `[packages] enabled = false` in `policy.toml` refuses the command whatever the panel says, without a restart;
+  so do `mode = "monitor"`, `[apps] enabled = false` and an `allow` list without `packages_plan`. Your own Composer repository
+  in a private network needs its address in `allow_hosts`.
 
 ### Checks of PHP projects
 
@@ -810,7 +853,7 @@ server's root user can disable actions here:
 
 ```toml
 mode = "monitor"   # "monitor": monitor + scan only, whatever the panel says | "managed": no additional local restriction
-allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]
+allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply", "packages_plan"]
 extra_scan_roots = []   # e.g. ["/srv/sites/"]; absolute, ending with "/"
 
 [metrics]
@@ -845,12 +888,19 @@ settings = true         # false: .env and other settings are not read, the web s
 files = true            # false: PHP files are not compared with the official release or with the last deployment
 exclude_paths = []      # directories or glob patterns never entered, e.g. ["/home/bob/private", "/var/www/vhosts/*.test"]
 exclude_packages = []   # package names or glob patterns never sent, e.g. ["acme/*", "@acme/*"]
+
+[packages]
+enabled = true          # false: no package update is previewed, whatever the panel says (agents before this feature refuse
+                        # this section)
+allow_hosts = []        # addresses or networks of your own Composer repositories, e.g. ["10.0.0.5"]
 ```
 
 - No file → no local restriction; heartbeat `policy` = `managed`, every action, `sha256: null`; metrics as the panel's watch list says.
 - `firewall_apply` (port access rules, and blocking attacking and known bad addresses) is treated like the file-changing actions: not in monitor mode, and not when an
   `allow` list leaves it out (a file written before port access rules existed lists six actions, so they stay off
   until it is added). Rolling back pending rules is always allowed.
+- `packages_plan` changes nothing but starts a process, so it is not permitted in monitor mode either, and not when an `allow`
+  list leaves it out.
 - File present → effective permissions = `allow` ∩ actions permitted by the mode.
 - `[metrics]` can only switch things off; the watch list in the panel still decides what is sampled and how often. The
   agent reads it at every heartbeat (within a minute). With `enabled = false` nothing is sampled and nothing is sent,
@@ -928,6 +978,7 @@ already had it enabled keeps it).
 | `internal/apps` | Projects and their package versions: bounded walk without links or processes, lock file parsers; checks of settings, web access and changed PHP files |
 | `internal/firewall` | Port access rules: rule set validation, priority flattening into interval sets, nft rendering, apply / confirm / rollback with systemd timers, drift repair, country lists, host firewall detection; the tables of the automatically blocked and of the known bad addresses |
 | `internal/ips` | Attack scoring: policy, evidence per address, decisions, circuit breaker |
+| `internal/packages` | Previews of package updates: owner, PHP version, signed Composer records, the restricted process and its self-check |
 | `internal/realtime` | Real-time protection: kernel events (fanotify, or inotify without root), moved directories, queues, rounds of the scanner engine, catch-up scans |
 | `internal/iplist` | The list of known bad addresses: signature, format, setting from the panel |
 | `internal/siteblock` | Addresses blocked in the `.htaccess` files of a cPanel account without root: the block, safe replacement of the file, the sites, the self-check |

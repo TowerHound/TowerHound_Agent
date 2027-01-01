@@ -175,6 +175,9 @@ type HeartbeatRequest struct {
 	SiteBlocks *SiteBlocksInfo `json:"site_blocks,omitempty"`
 	// Apps is the state of the project inventory (protocol §19.2). Its presence tells the API that this agent has one.
 	Apps AppsInfo `json:"apps"`
+	// Packages is the state of package updates (protocol §24.1). Its presence tells the API that this agent knows
+	// packages_plan.
+	Packages *PackagesInfo `json:"packages,omitempty"`
 	// Realtime is the state of real-time protection (protocol §22.2). Its presence tells the API that this agent has it.
 	Realtime *RealtimeInfo `json:"realtime,omitempty"`
 }
@@ -243,6 +246,18 @@ type SiteBlocksSite struct {
 	State  string `json:"state"`
 }
 
+// PackagesInfo is the heartbeat packages block (protocol §24.1).
+type PackagesInfo struct {
+	Supported bool `json:"supported"`
+	// Reason is why it is not: user_mode, systemd_missing, systemd_too_old or cgroup_v1.
+	Reason string `json:"reason,omitempty"`
+	// OffBy is policy when policy.toml does not permit it.
+	OffBy    string   `json:"off_by,omitempty"`
+	PHP      []string `json:"php"`                // versions a person can choose from, oldest first
+	Composer string   `json:"composer,omitempty"` // version on this server
+	Block    int64    `json:"block,omitempty"`    // number of the record of blocked Composer versions
+}
+
 // IPListAnswer is the 200 response of GET /firewall/ip-list (protocol §21.3).
 type IPListAnswer struct {
 	State string `json:"state"` // update, current, none or not_included
@@ -263,6 +278,8 @@ type CommandEnvelope struct {
 type CommandError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Packages are packages of the project that stand in the way (packages_plan only).
+	Packages []string `json:"packages,omitempty"`
 }
 
 // CommandResult is the POST /commands/{id}/result body; fields are filled according to status.

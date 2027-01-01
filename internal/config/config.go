@@ -109,6 +109,15 @@ func (p Paths) RealtimeDir() string { return filepath.Join(p.StateDir, "realtime
 // AppsStateDir holds the checksums of the PHP files of each project (protocol §19.5).
 func (p Paths) AppsStateDir() string { return filepath.Join(p.StateDir, "apps") }
 
+// PackagesDir holds the previews of package updates and the output of Composer (protocol §24).
+func (p Paths) PackagesDir() string { return filepath.Join(p.StateDir, "packages") }
+
+// ComposerFile holds the signed records of Composer versions.
+func (p Paths) ComposerFile() string { return filepath.Join(p.StateDir, "packages", "composer.json") }
+
+// ComposerDir holds the Composer program. It is outside StateDir, which only root can enter: the owners of the sites run it.
+func (p Paths) ComposerDir() string { return p.StateDir + "-composer" }
+
 // MetricsSpoolDir holds metric batches awaiting delivery (protocol §14.3).
 func (p Paths) MetricsSpoolDir() string { return filepath.Join(p.SpoolDir(), "metrics") }
 
