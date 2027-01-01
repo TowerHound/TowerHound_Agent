@@ -511,6 +511,8 @@ runs on the old one, and afterwards the agent looks whether the site still works
 5. **Swap.** In a process without network and without Composer: `vendor` and the new directory change places with one system call,
    then `composer.lock` is replaced. `vendor` keeps its permissions and files such as `vendor/.htaccess`. With Laravel the two
    files `bootstrap/cache/packages.php` and `services.php` are deleted; Laravel makes them again.
+   PHP-FPM still has the old autoloader in OPcache then, for `opcache.revalidate_freq`, which is 2 seconds unless it was changed. A
+   request in that time can end in an error when a package moved its classes. The next step allows for that.
 6. **Does the site work?** The agent asks this server's own web server for the home page of the sites of the project, and for one more address if
    the panel names one, before and after. If a page that worked answers with a status of 500 or more or not at all, twice
    or at the last of three attempts, the old packages are put back at once (`health_failed_rolled_back`). This is not
