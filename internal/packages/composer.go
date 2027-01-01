@@ -143,6 +143,8 @@ type Composer struct {
 	Dir         string // the program; readable for every user of the server
 	ReleaseKeys trust.KeySet
 	BlockKeys   trust.KeySet
+	// Revoked are release keys that are not trusted any more; nil = none.
+	Revoked func() map[string]bool
 	// Fetch asks the API for the current records.
 	Fetch func(context.Context) (*Records, error)
 	HTTP  *http.Client
@@ -154,6 +156,13 @@ type Composer struct {
 type composerState struct {
 	Highest int64 `json:"highest"`
 	Records
+}
+
+func (c *Composer) openRelease(s *Signed) (*ComposerRelease, error) {
+	if c.Revoked != nil && c.Revoked()[s.KeyID] {
+		return nil, fmt.Errorf("release key %s was revoked", s.KeyID)
+	}
+	return OpenRelease(s, c.ReleaseKeys)
 }
 
 func (c *Composer) load() composerState {
@@ -173,7 +182,7 @@ func (c *Composer) Info(now time.Time) (version string, block int64) {
 		}
 	}
 	if s.Release != nil {
-		if r, err := OpenRelease(s.Release, c.ReleaseKeys); err == nil {
+		if r, err := c.openRelease(s.Release); err == nil {
 			if _, err := os.Stat(c.file(r.Version)); err == nil {
 				version = r.Version
 			}
@@ -211,7 +220,7 @@ func (c *Composer) Ready(ctx context.Context, now time.Time) (file, version stri
 	if s.Release == nil {
 		return "", "", fail(CodeComposer, "TowerHound has not released a Composer version yet")
 	}
-	r, err := OpenRelease(s.Release, c.ReleaseKeys)
+	r, err := c.openRelease(s.Release)
 	if err != nil {
 		return "", "", fail(CodeComposer, "%v", err)
 	}
@@ -242,7 +251,7 @@ func (c *Composer) accept(s *composerState, rec *Records, now time.Time) {
 		}
 	}
 	if rec.Release != nil && (s.Release == nil || *s.Release != *rec.Release) {
-		if _, err := OpenRelease(rec.Release, c.ReleaseKeys); err != nil {
+		if _, err := c.openRelease(rec.Release); err != nil {
 			c.Warn("record of a Composer version not accepted", err)
 		} else {
 			s.Release, changed = rec.Release, true

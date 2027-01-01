@@ -234,3 +234,30 @@ func TestSSHSection(t *testing.T) {
 		t.Error("on after an unreadable policy file")
 	}
 }
+
+func TestPackagesPermission(t *testing.T) {
+	for body, want := range map[string]bool{
+		`mode = "managed"`: true,
+		`mode = "monitor"`: false,
+		`allow = ["scan_all", "scan_recent", "kill", "quarantine", "clean", "restore", "firewall_apply"]`: false, // from before there were package updates
+		"[packages]\nenabled = false\n":                                            false,
+		"[packages]\nenabled = true\nallow_hosts = [\"10.0.0.5\", \"fd00::/8\"]\n": true,
+		"[apps]\nenabled = false\n":                                                false,
+	} {
+		p, err := Parse([]byte(body))
+		if err != nil || p.Permits(PackagesPlan) != want {
+			t.Errorf("%q: %v %v", body, p.Permits(PackagesPlan), err)
+		}
+	}
+	for _, bad := range []string{"[packages]\nenable = false\n", "[packages]\nallow_hosts = [\"repo.example.com\"]\n", "[packages]\nallow_hosts = [\"127.0.0.1\"]\n"} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+	if !Load(filepath.Join(t.TempDir(), "missing.toml")).Permits(PackagesPlan) {
+		t.Error("no file must not switch package updates off")
+	}
+	if fallback(nil, "broken").Permits(PackagesPlan) {
+		t.Error("an unreadable file must switch package updates off")
+	}
+}

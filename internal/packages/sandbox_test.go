@@ -15,17 +15,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
+	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
 )
 
 // attack is what the hostile program is asked to try; it prints one line for each thing that worked.
@@ -174,6 +178,9 @@ const testID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 func TestSandboxHoldsAHostileProgram(t *testing.T) {
 	o := siteUser(t)
 	s := sandboxOf(t, "hostile")
+	if why := s.support(); why != "" {
+		t.Skip(why)
+	}
 	n := newNetwork(readResolvConf(), addrs(t), nil)
 	a := attack{
 		Write:  []string{"/home/site/app/x", "/home/site/x", "/etc/x", "/var/lib/x", "/dev/shm/x", "/run/lock/x", "/run/user/x", "/opt/x"},
@@ -231,13 +238,23 @@ func TestSandboxChecksItself(t *testing.T) {
 		}
 		return a.Check
 	}
-	if err := s.prepare(t.Context(), n); err != nil {
+	if err := s.prepare(t.Context(), n); err != nil && s.support() == "" {
 		t.Fatal(err)
 	}
 	defer s.clean(t.Context())
 	full := s.runArgs(testID, o, n, s.version())
 	x := expect(t, o, n)
 	start := time.Now()
+	if s.support() == ReasonCgroupV1 {
+		// systemd accepts every setting here. Without the first check the next one must notice.
+		if got := run(full, x); got != checkSlice {
+			t.Errorf("with cgroup v1: %s", got)
+		}
+		if name, err := (system{udp: realSystem().udp, tcp: realSystem().tcp}).checkNetwork(x); err == nil {
+			t.Errorf("the network looks closed outside the sandbox: %s", name)
+		}
+		t.Skip("cgroup v1")
+	}
 	if got := run(full, x); got != "ok" {
 		t.Fatalf("with every limit: %s", got)
 	}
@@ -298,4 +315,75 @@ func TestSandboxChecksItself(t *testing.T) {
 		_ = s.systemctl(t.Context(), "start", Slice)
 		t.Logf("with the rule of an earlier slice: %s", run(full, x))
 	}
+}
+
+// TestSandboxPreviews previews the projects below /home/site/web with Composer from /opt/composer.phar and the internet.
+func TestSandboxPreviews(t *testing.T) {
+	o := siteUser(t)
+	phar, err := os.ReadFile("/opt/composer.phar")
+	dirs, _ := filepath.Glob("/home/site/web/*")
+	if err != nil || len(dirs) == 0 {
+		t.Skip("no projects")
+	}
+	_ = o
+	p := realPlanner(t, phar)
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir + "/application/composer.json"); err == nil {
+			dir += "/application"
+		}
+		before := tree(t, dir)
+		for _, op := range strings.Fields(os.Getenv("OPERATIONS")) {
+			a := Args{Path: dir, Operation: op, PHP: "8.2"}
+			if op == OpFix || op == OpUpdate {
+				a.Packages = []string{os.Getenv("PACKAGE")}
+				if b, _ := os.ReadFile(dir + "/composer.lock"); !strings.Contains(string(b), `"name": "`+a.Packages[0]+`"`) {
+					continue
+				}
+			}
+			start := time.Now()
+			id := ulid.New(time.Now())
+			res, perr := p.Plan(t.Context(), id, a, nil)
+			out, _ := json.Marshal(res)
+			t.Logf("%s %s %v: %v\n%.3000s\n%s", op, dir, time.Since(start).Round(time.Second), perr, out, tail(filepath.Join(p.Dir, id, "output.log")))
+		}
+		if after := tree(t, dir); after != before {
+			t.Errorf("%s changed:\n%s\n%s", dir, before, after)
+		}
+	}
+	if _, err := os.Stat("/home/site/PWNED"); err == nil {
+		t.Error("a script of the project was run")
+	}
+}
+
+func realPlanner(t *testing.T, phar []byte) *Planner {
+	t.Helper()
+	now := time.Now()
+	rec := &Records{Release: composerRelease(t, "2.11.4", "https://get.example/composer.phar", phar),
+		Block: block(t, int64(now.UTC().Year())*1e6+int64(now.UTC().Month())*1e4+int64(now.UTC().Day())*100, now, "2.11.4")}
+	c := composerOf(t, &rec)
+	c.Dir = "/opt/sandbox-test/composer"
+	_ = os.MkdirAll(c.Dir, 0o755)
+	if err := os.WriteFile(c.file("2.11.4"), phar, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := os.Executable()
+	p := NewPlanner(filepath.Join(t.TempDir(), "packages"), exe, c, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	p.Scanner = func(context.Context) apps.Scanner { return apps.Scanner{Roots: []string{"/home/site"}} }
+	p.Sites = func(context.Context) []apps.Site { return nil }
+	p.OwnAddrs = func() []netip.Addr { return addrs(t) }
+	return p
+}
+
+func tree(t *testing.T, dir string) string {
+	t.Helper()
+	out, err := exec.Command("find", dir, "-printf", "%p %i %s %T@ %u %m\n").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func tail(file string) string {
+	b, _ := os.ReadFile(file)
+	return string(b[max(0, len(b)-2500):])
 }

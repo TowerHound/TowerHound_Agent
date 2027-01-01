@@ -28,7 +28,6 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/iplist"
 	"github.com/TowerHound/TowerHound_Agent/internal/ips"
 	"github.com/TowerHound/TowerHound_Agent/internal/metrics"
-	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
@@ -78,7 +77,7 @@ type Agent struct {
 	// SiteBlocks blocks addresses in the sites of a hosting account (protocol §23); nil as root.
 	SiteBlocks *siteblock.Manager
 	// Packages works out package updates (protocol §24); Run sets it up, nil in user mode. PackagesHTTP downloads Composer.
-	Packages     *packages.Planner
+	Packages     packagePlanner
 	PackagesHTTP *http.Client
 	// AppsDelay is the time from the start to the first project inventory; 0 = a random 2 to 10 minutes.
 	AppsDelay time.Duration
@@ -265,7 +264,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop, a.ipListLoop)
 	}
-	if a.Packages == nil {
+	if a.Packages == nil && !config.UserMode() {
 		a.Packages = a.newPlanner()
 	}
 	if a.Packages != nil {

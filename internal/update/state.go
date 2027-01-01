@@ -91,6 +91,9 @@ func ReadState(dir string) State {
 	return st
 }
 
+// RevokedKeys returns the release keys a signed manifest has revoked.
+func RevokedKeys(dir string) map[string]bool { return readRevoked(dir) }
+
 func readRevoked(dir string) map[string]bool {
 	out := map[string]bool{}
 	b, err := os.ReadFile(RevokedKeysFile(dir))

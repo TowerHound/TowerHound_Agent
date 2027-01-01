@@ -242,7 +242,7 @@ func TestUnit(t *testing.T) {
 	for _, want := range []string{
 		"User=1001", "Group=5001", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=read-only",
 		"RestrictAddressFamilies=AF_INET AF_INET6", "ProtectProc=invisible", "MemoryMax=1536M", "MemorySwapMax=0", "TasksMax=64", "CPUQuota=100%",
-		"OOMScoreAdjust=1000", "RuntimeMaxSec=900", "IPAddressAllow=10.0.0.5/32 127.0.0.53/32", "--slice=towerhoundpackages.slice",
+		"OOMScoreAdjust=1000", "RuntimeMaxSec=900", "IPAddressAllow=10.0.0.5/32", "IPAddressAllow=127.0.0.53/32", "IPAddressDeny=169.254.0.0/16", "IPAddressDeny=203.0.113.7/32", "--slice=towerhoundpackages.slice",
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("no %s", want)

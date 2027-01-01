@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -40,11 +41,17 @@ type packagesState struct {
 	wg sync.WaitGroup
 }
 
-// newPlanner sets the planner of a root install up; nil in user mode.
+// packagePlanner is *packages.Planner, or a stand-in of the tests.
+type packagePlanner interface {
+	Support() string
+	PHPVersions() []string
+	ComposerInfo(now time.Time) (version string, block int64)
+	Plan(ctx context.Context, id string, a packages.Args, allow []netip.Prefix) (*packages.Result, *packages.Error)
+	Clean(ctx context.Context)
+}
+
+// newPlanner sets the planner of a root install up.
 func (a *Agent) newPlanner() *packages.Planner {
-	if config.UserMode() {
-		return nil
-	}
 	client := a.PackagesHTTP
 	if client == nil {
 		var err error
@@ -54,6 +61,7 @@ func (a *Agent) newPlanner() *packages.Planner {
 	}
 	p := packages.NewPlanner(a.Paths.PackagesDir(), agentBinary(), &packages.Composer{
 		StateFile: a.Paths.ComposerFile(), Dir: a.Paths.ComposerDir(), ReleaseKeys: trust.ReleaseKeys, BlockKeys: trust.ListKeys, HTTP: client,
+		Revoked: func() map[string]bool { return update.RevokedKeys(a.Paths.StateDir) },
 		Fetch: func(ctx context.Context) (*packages.Records, error) {
 			var r packages.Records
 			return &r, a.Client.Composer(ctx, &r)
@@ -99,7 +107,7 @@ func (a *Agent) packagesInfo(pol policy.Policy) *api.PackagesInfo {
 		s.reason, s.php, s.at = a.Packages.Support(), a.Packages.PHPVersions(), time.Now()
 	}
 	info.Supported, info.Reason, info.PHP = s.reason == "", s.reason, s.php
-	info.Composer, info.Block = a.Packages.Composer.Info(time.Now())
+	info.Composer, info.Block = a.Packages.ComposerInfo(time.Now())
 	return info
 }
 

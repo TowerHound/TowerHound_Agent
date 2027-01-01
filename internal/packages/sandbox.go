@@ -142,16 +142,6 @@ func (s *systemd) runArgs(id string, o *Owner, n network, version int) []string 
 }
 
 func properties(o *Owner, n network, version int) []string {
-	list := func(ps []netip.Prefix) string {
-		var b strings.Builder
-		for i, p := range ps {
-			if i > 0 {
-				b.WriteByte(' ')
-			}
-			b.WriteString(p.String())
-		}
-		return b.String()
-	}
 	allow := append([]netip.Prefix(nil), n.allow...)
 	for _, a := range n.resolvers {
 		allow = append(allow, netip.PrefixFrom(a, a.BitLen()))
@@ -164,25 +154,30 @@ func properties(o *Owner, n network, version int) []string {
 		// With ProtectProc or ProtectKernelTunables systemd 252 leaves /run writable as well, hence the third.
 		"ProtectSystem=strict", "ProtectHome=read-only", "ReadOnlyPaths=/ /run -/run/lock -/run/user",
 		"TemporaryFileSystem=/tmp:mode=1777,size=768M,nr_inodes=50000,nosuid,nodev,noexec /var/tmp:mode=1777,size=1M,nosuid,nodev,noexec",
-		"PrivateDevices=yes", "InaccessiblePaths=-/dev/shm -/dev/mqueue",
+		"PrivateDevices=yes",
+		// A disk or a login that is mounted meanwhile must not appear in there, writable.
+		"MountFlags=private", "InaccessiblePaths=-/dev/shm -/dev/mqueue",
 		"ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
-		"RestrictNamespaces=yes", "LockPersonality=yes", "RestrictRealtime=yes",
+		"RestrictNamespaces=yes", "RestrictRealtime=yes",
 		"RestrictAddressFamilies=AF_INET AF_INET6", "SystemCallArchitectures=native",
 		"SystemCallFilter=@system-service", "SystemCallErrorNumber=EPERM",
 		"KeyringMode=private", // no RemoveIPC: it would take the shared memory of the site as well
 		"MemoryMax=1536M", "MemorySwapMax=0", "OOMScoreAdjust=1000", "TasksMax=64", "CPUQuota=100%", "CPUWeight=10", "IOWeight=10",
 		"Nice=15", "IOSchedulingClass=best-effort", "IOSchedulingPriority=7", "LimitCORE=0",
 		"RuntimeMaxSec=" + strconv.Itoa(int(runTime.Seconds())), "TimeoutStopSec=5", "UMask=0077", "WorkingDirectory=/",
-		"IPAddressDeny=" + list(n.closed),
 	}
-	if len(allow) > 0 {
-		p = append(p, "IPAddressAllow="+list(allow))
+	// One network each: systemd-run 239 does not read a list.
+	for _, c := range n.closed {
+		p = append(p, "IPAddressDeny="+c.String())
+	}
+	for _, a := range allow {
+		p = append(p, "IPAddressAllow="+a.String())
 	}
 	for _, x := range []struct {
 		since int
 		p     string
 	}{
-		{242, "RestrictSUIDSGID=yes"}, {242, "ProtectHostname=yes"}, {244, "ProtectKernelLogs=yes"}, {245, "ProtectClock=yes"},
+		{242, "LockPersonality=yes"}, {242, "RestrictSUIDSGID=yes"}, {242, "ProtectHostname=yes"}, {244, "ProtectKernelLogs=yes"}, {245, "ProtectClock=yes"},
 		{247, "ProtectProc=invisible"}, {248, "PrivateIPC=yes"},
 	} {
 		if version >= x.since {
@@ -201,7 +196,8 @@ func (s *systemd) run(ctx context.Context, id string, o *Owner, n network, job [
 	cmd.Stdin = bytes.NewReader(job)
 	var out bytes.Buffer
 	cmd.Stdout = &limited{w: &out, left: maxAnswer}
-	cmd.Stderr = log
+	// Pipes, all three: with SELinux a file in /tmp or in the state directory cannot be passed on over D-Bus.
+	cmd.Stderr = struct{ io.Writer }{log}
 	// Ending systemd-run does not end the service.
 	cmd.Cancel = func() error {
 		_ = s.systemctl(context.Background(), "kill", "--signal=SIGKILL", unitName(id))

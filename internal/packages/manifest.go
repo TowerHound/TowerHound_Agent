@@ -17,8 +17,8 @@ var harmlessPlugins = []string{
 // cooldown is how old a version has to be unless it closes a vulnerability.
 const cooldown = "3 days"
 
-// dropConfig are settings of a project that would change where Composer writes, or switch off its own safeguards. None of
-// them is part of the content hash in composer.lock.
+// dropConfig are settings of a project that would change where Composer writes, or switch off its own safeguards. Of these
+// only policy is part of the content hash in composer.lock (see keepHash).
 var dropConfig = []string{
 	"policy", "audit", "vendor-dir", "bin-dir", "data-dir", "cache-dir", "cache-files-dir", "cache-repo-dir", "cache-vcs-dir", "home",
 	"process-timeout", "store-auths", "bin-compat", "archive-dir", "disable-tls", "secure-http", "cafile", "capath", "bump-after-update", "lock",
@@ -26,7 +26,7 @@ var dropConfig = []string{
 }
 
 // prepareManifest checks composer.json and returns the copy Composer gets. lock names the packages of composer.lock.
-func prepareManifest(raw []byte, op string, lock *Lock) ([]byte, *Error) {
+func prepareManifest(raw []byte, lock *Lock) ([]byte, *Error) {
 	bad := func(why string) ([]byte, *Error) { return nil, fail(CodeUnsupported, "composer.json %s", why) }
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
@@ -52,6 +52,19 @@ func prepareManifest(raw []byte, op string, lock *Lock) ([]byte, *Error) {
 	for _, k := range dropConfig {
 		delete(config, k)
 	}
+	config["allow-plugins"] = json.RawMessage("false")
+	doc["config"], _ = json.Marshal(config)
+	delete(doc, "scripts")
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return bad("is not valid JSON")
+	}
+	return out, nil
+}
+
+// composerConfig is the configuration of Composer's own directory. It holds the policy and not composer.json: there it would
+// be part of the content hash in the new composer.lock.
+func composerConfig(op string, lock *Lock) []byte {
 	policy := map[string]any{
 		"advisories": map[string]any{"block": true}, "malware": map[string]any{"block": true, "block-scope": "all"},
 		// Composer would otherwise go on without a repository or a list it cannot reach.
@@ -69,21 +82,15 @@ func prepareManifest(raw []byte, op string, lock *Lock) ([]byte, *Error) {
 		}
 		policy["cooldown"] = wait
 	}
-	config["policy"], _ = json.Marshal(policy)
-	config["allow-plugins"] = json.RawMessage("false")
-	doc["config"], _ = json.Marshal(config)
-	delete(doc, "scripts")
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return bad("is not valid JSON")
-	}
-	return out, nil
+	out, _ := json.Marshal(map[string]any{"config": map[string]any{"policy": policy}})
+	return out
 }
 
 // checkPlugins refuses a project that needs a plugin. Only an installed one counts: many projects list plugins they no
 // longer have.
 func checkPlugins(raw json.RawMessage, lock *Lock) *Error {
-	allowed := func(string) bool { return false }
+	// A project from before Composer 2.2 has no list; its plugins were all run.
+	allowed := func(string) bool { return len(raw) == 0 }
 	var all bool
 	var list map[string]bool
 	if json.Unmarshal(raw, &all) == nil {
@@ -136,7 +143,7 @@ func checkRepositories(raw json.RawMessage) *Error {
 		}
 		url, _ := repo.URL.(string)
 		local := url != "" && !strings.Contains(url, "://") && !strings.HasPrefix(url, "git@") || strings.HasPrefix(strings.ToLower(url), "file:")
-		if t := strings.ToLower(repo.Type); t == "path" || t == "artifact" || local && t != "package" && t != "composer" {
+		if t := strings.ToLower(repo.Type); t == "path" || t == "artifact" || local {
 			return fail(CodeUnsupported, "the project takes packages from a directory of the server (repository type %q)", t)
 		}
 	}

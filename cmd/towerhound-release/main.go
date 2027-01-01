@@ -3,6 +3,7 @@
 //	manifest  write the release manifest for built binaries
 //	seal      combine a manifest and its detached signature into release.json (the envelope)
 //	verify    check release.json against the embedded release keys (or -key) and, optionally, the binaries
+//	composer  write the record of a Composer version; composer-seal adds its signature (scripts/release/composer.sh)
 //	sign-test sign with a raw seed: tests only, never with a production key
 //
 // Production signing happens outside this tool with OpenSSL and the passphrase-protected key (scripts/release/sign.sh),
@@ -33,6 +34,8 @@ const usage = `usage:
   towerhound-release manifest -version V [-channel stable|beta] [-min-from V] [-base-url URL] [-revoke ID,...] -out FILE BINARY...
   towerhound-release seal -manifest FILE -sig FILE -key-id ID -out FILE
   towerhound-release verify [-key ID=BASE64]... [-dir DIR] RELEASE_JSON
+  towerhound-release composer -version V [-base-url URL] -out FILE COMPOSER_PHAR
+  towerhound-release composer-seal -record FILE -sig FILE -key-id ID -out FILE
   towerhound-release sign-test -manifest FILE -seed-hex HEX -key-id ID -out FILE
 `
 
@@ -54,6 +57,10 @@ func run(args []string, stdout io.Writer) error {
 		return cmdSeal(args[1:], false)
 	case "sign-test":
 		return cmdSeal(args[1:], true)
+	case "composer":
+		return cmdComposer(args[1:], stdout)
+	case "composer-seal":
+		return cmdComposerSeal(args[1:], stdout)
 	case "verify":
 		return cmdVerify(args[1:], stdout)
 	}

@@ -32,6 +32,8 @@ type Lock struct {
 	Packages map[string]Locked
 	// Dev: installed.json only: the packages for development are installed as well.
 	Dev bool
+	// Hash is the content hash: what composer.json said when the file was written.
+	Hash string
 }
 
 var errLock = errors.New("unexpected format")
@@ -84,6 +86,8 @@ func ParseLock(b []byte) (*Lock, error) {
 		case "packages", "packages-dev":
 			found = true
 			err = list(t == "packages-dev")
+		case "content-hash":
+			err = dec.Decode(&l.Hash)
 		case "dev":
 			var v any
 			if err = dec.Decode(&v); err == nil {
@@ -117,6 +121,17 @@ func ParseLock(b []byte) (*Lock, error) {
 	}
 	return l, nil
 }
+
+// keepHash puts the content hash of the old lock file into the new one. composer.json did not change, but Composer worked on
+// a copy without the project's own policy, which counts.
+func keepHash(next []byte, was, now string) []byte {
+	if was == now || !contentHash.MatchString(was) || !contentHash.MatchString(now) {
+		return next
+	}
+	return bytes.Replace(next, []byte(`"content-hash": "`+now+`"`), []byte(`"content-hash": "`+was+`"`), 1)
+}
+
+var contentHash = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func (l *Lock) private() []string {
 	var out []string

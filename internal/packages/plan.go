@@ -61,6 +61,11 @@ func NewPlanner(dir, exe string, c *Composer, log *slog.Logger) *Planner {
 // Support returns "" or the reason this server cannot be managed.
 func (p *Planner) Support() string { return p.sandbox.support() }
 
+// ComposerInfo returns the Composer version on this server and the number of the record of blocked versions.
+func (p *Planner) ComposerInfo(now time.Time) (version string, block int64) {
+	return p.Composer.Info(now)
+}
+
 // PHPVersions lists the PHP versions a person can choose from.
 func (p *Planner) PHPVersions() []string {
 	out := []string{}
@@ -251,7 +256,7 @@ func (p *Planner) fill(ctx context.Context, pr *project) *Error {
 			return &Error{Code: CodeUnresolvable, Message: "a named package is not in composer.lock", Packages: []string{name}}
 		}
 	}
-	if pr.copy, perr = prepareManifest(pr.manifest, pr.args.Operation, pr.locked); perr != nil {
+	if pr.copy, perr = prepareManifest(pr.manifest, pr.locked); perr != nil {
 		return perr
 	}
 	pr.php, perr = choosePHP(p.Root, pr.args.PHP, pr.Path, pr.owner, sites)
@@ -296,7 +301,7 @@ func (p *Planner) ask(ctx context.Context, id, dir string, pr *project, composer
 		Expect: expectation{UID: pr.owner.UID, GID: pr.owner.GID, Groups: pr.owner.Groups, ReadOnly: []string{"/", "/etc", "/var/lib", pr.Path},
 			Project: pr.Path, Dev: pr.dev, Ino: pr.ino, Closed: n.probes(), Resolvers: n.resolvers},
 		PHP: pr.php.Bin, Composer: composer, Home: pr.owner.Home, Operation: pr.args.Operation, Packages: pr.args.Packages, With: pr.limits(),
-		Manifest: pr.copy, Lock: pr.lock,
+		Manifest: pr.copy, Lock: pr.lock, Config: composerConfig(pr.args.Operation, pr.locked),
 	}
 	body, err := json.Marshal(j)
 	if err != nil {
@@ -377,6 +382,7 @@ func (pr *project) result(a *answer) (*Result, *Error) {
 	if err != nil {
 		return nil, fail(CodeFailed, "the new composer.lock cannot be read")
 	}
+	a.Lock = keepHash(a.Lock, pr.locked.Hash, next.Hash)
 	res := &Result{Unresolved: pr.known(a.Unresolved), AllDependencies: a.AllDependencies}
 	if pr.args.Operation == OpInstall {
 		now := pr.installed

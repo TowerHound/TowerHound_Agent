@@ -33,6 +33,7 @@ type job struct {
 	With     []string
 	Manifest []byte
 	Lock     []byte
+	Config   []byte // config.json of Composer's own directory
 }
 
 // answer is what the worker says, one JSON object per line: first that its checks are done, then the result. Root treats
@@ -182,7 +183,8 @@ func (w *worker) setUp() error {
 			return err
 		}
 	}
-	files := map[string][]byte{filepath.Join(w.dir, "composer.json"): w.job.Manifest, filepath.Join(w.dir, "composer.lock"): w.job.Lock}
+	files := map[string][]byte{filepath.Join(w.dir, "composer.json"): w.job.Manifest, filepath.Join(w.dir, "composer.lock"): w.job.Lock,
+		filepath.Join(home, "config.json"): w.job.Config}
 	const maxAuth = 1 << 20
 	if b, err := readLimited(filepath.Join(w.job.Expect.Project, "auth.json"), maxAuth); err == nil {
 		files[filepath.Join(w.dir, "auth.json")] = b

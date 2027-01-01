@@ -116,3 +116,27 @@ func TestOwnRequestsAreNotCounted(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// A dump lists an included file after the file that includes it, so its server blocks are not inside the http block.
+func TestVHostsOfIncludedFiles(t *testing.T) {
+	const nginx = `# configuration file /etc/nginx/nginx.conf:
+events {}
+http {
+    include mime.types;
+    include /etc/nginx/sites-enabled/*;
+}
+stream { include /etc/nginx/stream/*; }
+# configuration file /etc/nginx/mime.types:
+types { text/html html; }
+# configuration file /etc/nginx/sites-enabled/shop:
+server { listen 80; server_name shop.example; include snippets/root.conf; }
+# configuration file /etc/nginx/snippets/root.conf:
+root /var/www/shop;
+# configuration file /etc/nginx/stream/db:
+server { listen 3306; server_name db.example; }
+`
+	d := &Discoverer{Root: t.TempDir(), NginxDump: func(context.Context) ([]byte, error) { return []byte(nginx), nil }}
+	if got, want := showVHosts(d.VHosts(context.Background())), "shop.example /var/www/shop 0.0.0.0:80"; got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
