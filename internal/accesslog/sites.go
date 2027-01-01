@@ -15,6 +15,8 @@ type VHost struct {
 	Name   string
 	Root   string // as configured: absolute, possibly with links
 	Listen []Listen
+	// returns: the server block answers every request itself, a redirect for one.
+	returns bool
 }
 
 // Listen is an address on port 80 or 443. The unspecified address means every address of the server.
@@ -30,9 +32,13 @@ func (d *Discoverer) VHosts(ctx context.Context) []VHost {
 	if d.UserMode {
 		return nil // the configuration is not readable
 	}
-	all := append(parseNginxSites(d.nginxDump(ctx)), d.apacheSites()...)
+	apache, _ := d.apacheSites()
+	all := append(parseNginxSites(d.nginxDump(ctx)), apache...)
 	listen, roots := map[string][]Listen{}, map[string][]string{}
 	for _, s := range all {
+		if s.Name == "" {
+			continue
+		}
 		for _, l := range s.Listen {
 			if !slices.Contains(listen[s.Name], l) {
 				listen[s.Name] = append(listen[s.Name], l)
@@ -57,6 +63,38 @@ func (d *Discoverer) VHosts(ctx context.Context) []VHost {
 	return out
 }
 
+// SoleRoot returns the document root if every site of the web server has the same one. It is "" when there are more, and when
+// it is not certain: a root with a variable can be a directory for each customer.
+func (d *Discoverer) SoleRoot(ctx context.Context) string {
+	if d.UserMode {
+		return ""
+	}
+	dump, known := d.nginxConfig(ctx)
+	apache, all := d.apacheSites()
+	if !known || !all {
+		return ""
+	}
+	sites := append(parseNginxSites(dump), apache...)
+	sole, named := "", map[string]bool{}
+	for _, s := range sites {
+		if s.Root == "" || s.returns {
+			continue
+		}
+		r := filepath.Clean(s.Root)
+		if !filepath.IsAbs(r) || strings.Contains(r, "$") || sole != "" && r != sole {
+			return ""
+		}
+		sole, named[s.Name] = r, true
+	}
+	// nginx in front of Apache often has no root of its own, but then Apache knows one for the same name.
+	for _, s := range sites {
+		if s.Root == "" && !s.returns && (s.Name == "" || !named[s.Name]) {
+			return ""
+		}
+	}
+	return sole
+}
+
 // literalNames are the plain host names among server_name or ServerName and ServerAlias arguments.
 func literalNames(names []string) []string {
 	var out []string
@@ -71,9 +109,14 @@ func literalNames(names []string) []string {
 	return out
 }
 
+// sitesOf returns a site for each name; one without a name if there is no plain one, such as "_" or a pattern.
 func sitesOf(names []string, root string, listen []Listen) []VHost {
+	plain := literalNames(names)
+	if len(plain) == 0 {
+		plain = []string{""}
+	}
 	var out []VHost
-	for _, n := range literalNames(names) {
+	for _, n := range plain {
 		out = append(out, VHost{Name: n, Root: root, Listen: listen})
 	}
 	return out
@@ -88,6 +131,7 @@ func parseNginxSites(dump []byte) []VHost {
 		listen []Listen
 		any    bool // has a listen directive
 		ssl    bool // "ssl on" of old versions
+		ret    bool // has a return directive of its own
 	}
 	var servers []*server
 	var cur *server
@@ -129,6 +173,8 @@ func parseNginxSites(dump []byte) []VHost {
 				cur.names = append(cur.names, stmt[1:]...)
 			case stmt[0] == "root":
 				cur.root = stmt[1]
+			case stmt[0] == "return":
+				cur.ret = true
 			case stmt[0] == "ssl":
 				cur.ssl = stmt[1] == "on"
 			case stmt[0] == "listen":
@@ -159,7 +205,11 @@ func parseNginxSites(dump []byte) []VHost {
 		if root == "" {
 			root = httpRoot
 		}
-		out = append(out, sitesOf(s.names, root, s.listen)...)
+		sites := sitesOf(s.names, root, s.listen)
+		for i := range sites {
+			sites[i].returns = s.ret
+		}
+		out = append(out, sites...)
 	}
 	return out
 }
@@ -186,12 +236,13 @@ func parseListen(s string) (Listen, bool) {
 	return Listen{Addr: netip.AddrPortFrom(addr.Unmap(), uint16(n))}, true
 }
 
-func (d *Discoverer) apacheSites() []VHost {
-	var out []VHost
+// apacheSites returns the virtual hosts; all is false when there may be more.
+func (d *Discoverer) apacheSites() (out []VHost, all bool) {
+	all = true
 	for _, m := range []string{"/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf", "/etc/apache2/conf/httpd.conf"} { // Debian, RHEL, cPanel
 		p := d.apacheParser(m)
 		p.file(m, 0)
-		out = append(out, p.sites...)
+		out, all = append(out, p.sites...), all && !p.partial
 	}
-	return out
+	return out, all
 }

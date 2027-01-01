@@ -154,6 +154,9 @@ func properties(o *Owner, n network, version int) []string {
 		// With ProtectProc or ProtectKernelTunables systemd 252 leaves /run writable as well, hence the third.
 		"ProtectSystem=strict", "ProtectHome=read-only", "ReadOnlyPaths=/ /run -/run/lock -/run/user",
 		"TemporaryFileSystem=/tmp:mode=1777,size=768M,nr_inodes=50000,nosuid,nodev,noexec /var/tmp:mode=1777,size=1M,nosuid,nodev,noexec",
+		// Outside run other processes of this user, PHP-FPM for one. Their /proc/<pid>/root leads to the real disk, where
+		// nothing above counts. The kernel lets nobody in from another user namespace.
+		"PrivateUsers=yes",
 		"PrivateDevices=yes",
 		// A disk or a login that is mounted meanwhile must not appear in there, writable.
 		"MountFlags=private", "InaccessiblePaths=-/dev/shm -/dev/mqueue",

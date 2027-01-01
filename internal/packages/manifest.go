@@ -2,6 +2,7 @@ package packages
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path"
 	"slices"
@@ -25,8 +26,11 @@ var dropConfig = []string{
 	"update-with-minimal-changes", "allow-plugins", "notify-on-install", "discard-changes", "gitlab-protocol",
 }
 
+// maxEntries is the most plugins and repositories composer.json may list.
+const maxEntries = 1000
+
 // prepareManifest checks composer.json and returns the copy Composer gets. lock names the packages of composer.lock.
-func prepareManifest(raw []byte, lock *Lock) ([]byte, *Error) {
+func prepareManifest(ctx context.Context, raw []byte, lock *Lock) ([]byte, *Error) {
 	bad := func(why string) ([]byte, *Error) { return nil, fail(CodeUnsupported, "composer.json %s", why) }
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
@@ -43,7 +47,7 @@ func prepareManifest(raw []byte, lock *Lock) ([]byte, *Error) {
 	if v, ok := config["vendor-dir"]; ok && (json.Unmarshal(v, &dir) != nil || path.Clean(dir) != "vendor") {
 		return bad("keeps its packages in another directory than vendor")
 	}
-	if e := checkPlugins(config["allow-plugins"], lock); e != nil {
+	if e := checkPlugins(ctx, config["allow-plugins"], lock); e != nil {
 		return nil, e
 	}
 	if e := checkRepositories(doc["repositories"]); e != nil {
@@ -88,7 +92,7 @@ func composerConfig(op string, lock *Lock) []byte {
 
 // checkPlugins refuses a project that needs a plugin. Only an installed one counts: many projects list plugins they no
 // longer have.
-func checkPlugins(raw json.RawMessage, lock *Lock) *Error {
+func checkPlugins(ctx context.Context, raw json.RawMessage, lock *Lock) *Error {
 	// A project from before Composer 2.2 has no list; its plugins were all run.
 	allowed := func(string) bool { return len(raw) == 0 }
 	var all bool
@@ -96,6 +100,9 @@ func checkPlugins(raw json.RawMessage, lock *Lock) *Error {
 	if json.Unmarshal(raw, &all) == nil {
 		allowed = func(string) bool { return all }
 	} else if json.Unmarshal(raw, &list) == nil {
+		if len(list) > maxEntries {
+			return fail(CodeTooLarge, "composer.json lists more than %d plugins", maxEntries)
+		}
 		allowed = func(name string) bool {
 			for pattern, on := range list {
 				if ok, _ := path.Match(strings.ToLower(pattern), name); ok && on {
@@ -107,6 +114,9 @@ func checkPlugins(raw json.RawMessage, lock *Lock) *Error {
 	}
 	var need []string
 	for name, p := range lock.Packages {
+		if ctx.Err() != nil {
+			return errSlow()
+		}
 		if p.Type == "composer-plugin" && !slices.Contains(harmlessPlugins, name) && allowed(name) {
 			need = append(need, name)
 		}
@@ -133,15 +143,19 @@ func checkRepositories(raw json.RawMessage) *Error {
 			list = append(list, r)
 		}
 	}
+	if len(list) > maxEntries {
+		return fail(CodeTooLarge, "composer.json lists more than %d repositories", maxEntries)
+	}
 	for _, r := range list {
 		var repo struct {
-			Type string `json:"type"`
-			URL  any    `json:"url"`
+			Type string          `json:"type"`
+			URL  json.RawMessage `json:"url"`
 		}
 		if json.Unmarshal(r, &repo) != nil {
 			continue // "packagist.org": false
 		}
-		url, _ := repo.URL.(string)
+		var url string
+		_ = json.Unmarshal(repo.URL, &url)
 		local := url != "" && !strings.Contains(url, "://") && !strings.HasPrefix(url, "git@") || strings.HasPrefix(strings.ToLower(url), "file:")
 		if t := strings.ToLower(repo.Type); t == "path" || t == "artifact" || local {
 			return fail(CodeUnsupported, "the project takes packages from a directory of the server (repository type %q)", t)

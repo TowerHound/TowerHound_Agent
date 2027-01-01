@@ -44,9 +44,9 @@ type answer struct {
 	Code       string   `json:"code,omitempty"`
 	PHP        string   `json:"php,omitempty"`
 	Lock       []byte   `json:"lock,omitempty"`
-	Unresolved []string `json:"unresolved,omitempty"`
+	Unresolved nameList `json:"unresolved,omitempty"`
 	// Names are the packages of the project that Composer names in its explanation.
-	Names []string `json:"names,omitempty"`
+	Names nameList `json:"names,omitempty"`
 	// AllDependencies: also direct dependencies of the project that the packages need had to move.
 	AllDependencies bool `json:"all_dependencies,omitempty"`
 }
@@ -288,7 +288,7 @@ func (w *worker) composer(ctx context.Context, args ...string) (code string, nam
 	}
 	switch exit.ExitCode() {
 	case exitUnresolvable:
-		locked, err := ParseLock(w.job.Lock)
+		locked, err := ParseLock(ctx, w.job.Lock)
 		if err != nil {
 			return CodeUnresolvable, nil
 		}

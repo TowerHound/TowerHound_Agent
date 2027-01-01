@@ -51,7 +51,7 @@ func TestValidName(t *testing.T) {
 func TestFindOwner(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "etc/login.defs", "# comment\nUID_MAX 60000\nUID_MIN 1000\n")
-	write(t, root, "etc/passwd", "root:x:0:0::/root:/bin/sh\nwww-data:x:33:33::/var/www:/bin/sh\nmysql:x:110:110::/:/bin/sh\nbob:x:1001:5001::/home/bob:/bin/sh\n")
+	write(t, root, "etc/passwd", "root:x:0:0::/root:/bin/sh\nwww-data:x:33:33::/var/www:/bin/sh\nmysql:x:110:110::/:/bin/sh\nnobody:x:65534:65534::/:/bin/sh\nremote:x:70000:70000::/:/bin/sh\nbob:x:1001:5001::/home/bob:/bin/sh\n")
 	write(t, root, "etc/group", "docker:x:999:alice,bob\nbob:x:5001:\nadm:x:4:alice\n")
 	stat := func(uid uint32, change func(name string, st *syscall.Stat_t) error) func(string) (*syscall.Stat_t, error) {
 		return func(name string) (*syscall.Stat_t, error) {
@@ -95,6 +95,8 @@ func TestFindOwner(t *testing.T) {
 		{"root", stat(0, nil), true, CodeOwnerMismatch},
 		{"system account", stat(110, nil), true, CodeOwnerMismatch},
 		{"unknown user", stat(4242, nil), true, CodeOwnerMismatch},
+		{"nobody", stat(65534, nil), true, CodeOwnerMismatch},
+		{"above UID_MAX", stat(70000, nil), true, CodeOwnerMismatch},
 		{"shared web user", stat(33, nil), false, CodeOwnerMismatch},
 		{"web user with one site", stat(33, nil), true, ""},
 	} {
@@ -110,18 +112,15 @@ func TestFindOwner(t *testing.T) {
 }
 
 func TestOnlySite(t *testing.T) {
-	one := []apps.Site{{Name: "a.test", Root: "/var/www/a/public"}, {Name: "www.a.test", Root: "/var/www/a/public"}, {Name: "redirect"}}
-	if !onlySite("/var/www/a", one) {
-		t.Error("one site under two names")
-	}
-	if onlySite("/var/www/b", one) {
-		t.Error("the one site is another project")
-	}
-	if onlySite("/var/www/a", append(one, apps.Site{Name: "b.test", Root: "/var/www/b"})) {
-		t.Error("two sites")
-	}
-	if onlySite("/var/www/a", nil) {
-		t.Error("nothing known about the sites")
+	for _, c := range []struct {
+		project, root string
+		want          bool
+	}{
+		{"/var/www/a", "/var/www/a/public", true}, {"/var/www/a/app", "/var/www/a", true}, {"/var/www/b", "/var/www/a/public", false}, {"/var/www/a", "", false},
+	} {
+		if onlySite(c.project, c.root) != c.want {
+			t.Errorf("%s with the root %q: %v", c.project, c.root, !c.want)
+		}
 	}
 }
 
@@ -241,7 +240,7 @@ func TestUnit(t *testing.T) {
 	args := s.runArgs("01ARZ3NDEKTSV4RRFFQ69G5FAV", o, n, 257)
 	for _, want := range []string{
 		"User=1001", "Group=5001", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=read-only",
-		"RestrictAddressFamilies=AF_INET AF_INET6", "ProtectProc=invisible", "MemoryMax=1536M", "MemorySwapMax=0", "TasksMax=64", "CPUQuota=100%",
+		"PrivateUsers=yes", "RestrictAddressFamilies=AF_INET AF_INET6", "ProtectProc=invisible", "MemoryMax=1536M", "MemorySwapMax=0", "TasksMax=64", "CPUQuota=100%",
 		"OOMScoreAdjust=1000", "RuntimeMaxSec=900", "IPAddressAllow=10.0.0.5/32", "IPAddressAllow=127.0.0.53/32", "IPAddressDeny=169.254.0.0/16", "IPAddressDeny=203.0.113.7/32", "--slice=towerhoundpackages.slice",
 	} {
 		if !slices.Contains(args, want) {
@@ -326,7 +325,8 @@ func TestSelfCheck(t *testing.T) {
 	text := func(s string) func() (string, error) { return func() (string, error) { return s, nil } }
 	good := func() system {
 		return system{
-			ids:    func() (uint32, uint32, []uint32, error) { return 1001, 5001, []uint32{5001, 999}, nil },
+			ids:    func() (uint32, uint32, []uint32, error) { return 1001, 5001, []uint32{5001, unmapped}, nil },
+			uidMap: text("         0          0          1\n      1001       1001          1\n"),
 			status: text(status), cgroup: text("0::/" + Slice + "/towerhound-packages-x.service\n"), mounts: text(mounts),
 			readOnly: func(string) (bool, error) { return true, nil },
 			unix:     func() error { return syscall.EAFNOSUPPORT },
@@ -354,17 +354,24 @@ func TestSelfCheck(t *testing.T) {
 		change     func(*system)
 	}{
 		{"root", checkUser, func(s *system) {
-			s.ids = func() (uint32, uint32, []uint32, error) { return 0, 5001, []uint32{999}, nil }
+			s.ids = func() (uint32, uint32, []uint32, error) { return 0, 5001, []uint32{unmapped}, nil }
 		}},
 		{"another user", checkUser, func(s *system) {
-			s.ids = func() (uint32, uint32, []uint32, error) { return 1002, 5001, []uint32{999}, nil }
+			s.ids = func() (uint32, uint32, []uint32, error) { return 1002, 5001, []uint32{unmapped}, nil }
 		}},
 		{"another group", checkUser, func(s *system) {
-			s.ids = func() (uint32, uint32, []uint32, error) { return 1001, 33, []uint32{999}, nil }
+			s.ids = func() (uint32, uint32, []uint32, error) { return 1001, 33, []uint32{unmapped}, nil }
 		}},
 		{"one more group", checkUser, func(s *system) {
-			s.ids = func() (uint32, uint32, []uint32, error) { return 1001, 5001, []uint32{999, 27}, nil }
+			s.ids = func() (uint32, uint32, []uint32, error) { return 1001, 5001, []uint32{unmapped, unmapped}, nil }
 		}},
+		{"a group of the server", checkUser, func(s *system) {
+			s.ids = func() (uint32, uint32, []uint32, error) { return 1001, 5001, []uint32{999}, nil }
+		}},
+		{"user ids of the server", checkUserNS, func(s *system) { s.uidMap = text("         0          0 4294967295\n") }},
+		{"user ids of a container", checkUserNS, func(s *system) { s.uidMap = text("0 100000 65536\n") }},
+		{"another user in the namespace", checkUserNS, func(s *system) { s.uidMap = text("0 0 1\n1001 1001 1\n1002 1002 1\n") }},
+		{"no user ids", checkUserNS, func(s *system) { s.uidMap = text("") }},
 		{"new privileges", checkRights, func(s *system) { s.status = text(strings.Replace(status, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1)) }},
 		{"a capability", checkRights, func(s *system) {
 			s.status = text(strings.Replace(status, "CapBnd:\t0000000000000000", "CapBnd:\t0000000000001000", 1))

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -283,6 +284,7 @@ func TestPlanRefused(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(b.project, "composer.lock"), []byte(`{"packages":[]}`), 0o644)
 		}},
 		{"huge lock file", "80301", good, CodeTooLarge, func(b *bench) { _ = os.Truncate(filepath.Join(b.project, "composer.lock"), maxFile+1) }},
+		{"huge composer.json", "80301", good, CodeTooLarge, func(b *bench) { _ = os.Truncate(filepath.Join(b.project, "composer.json"), maxManifest+1) }},
 	} {
 		b := newBench(t, phpScript(t, c.php, c.body))
 		if c.change != nil {
@@ -320,9 +322,24 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestPruneBySize(t *testing.T) {
+	p := &Planner{Dir: t.TempDir()}
+	now := time.Now()
+	for i := range 4 {
+		dir := filepath.Join(p.Dir, fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G%04d", i))
+		write(t, dir, "composer.lock", "")
+		_ = os.Truncate(filepath.Join(dir, "composer.lock"), maxStored/2)
+		_ = os.Chtimes(dir, now, now.Add(-time.Duration(i)*time.Hour))
+	}
+	p.prune(now)
+	if entries, _ := os.ReadDir(p.Dir); len(entries) != 2 || entries[1].Name() != "01ARZ3NDEKTSV4RRFFQ69G0001" {
+		t.Errorf("%v", entries)
+	}
+}
+
 func TestPrepareManifest(t *testing.T) {
 	lock := func(extra string) *Lock {
-		l, err := ParseLock([]byte(`{"packages":[{"name":"a/b","version":"1.0.0"}` + extra + `],"packages-dev":[]}`))
+		l, err := ParseLock(t.Context(), []byte(`{"packages":[{"name":"a/b","version":"1.0.0"}`+extra+`],"packages-dev":[]}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -346,12 +363,12 @@ func TestPrepareManifest(t *testing.T) {
 		{"plugin it switched off", `{"config":{"allow-plugins":{"composer/installers":false}}}`, plugin("composer/installers"), ""},
 		{"allowed but not installed", `{"config":{"allow-plugins":{"composer/installers":true}}}`, "", ""},
 	} {
-		out, err := prepareManifest([]byte(c.body), lock(c.extra))
+		out, err := prepareManifest(t.Context(), []byte(c.body), lock(c.extra))
 		if code(err) != c.want || err == nil && !json.Valid(out) {
 			t.Errorf("%s: %v %s", c.name, err, out)
 		}
 	}
-	out, _ := prepareManifest([]byte(`{"config":{"audit":{"ignore":["x"]},"policy":false,"cache-dir":"/etc","platform":{"php":"8.1.0"},"secure-http":false}}`), lock(""))
+	out, _ := prepareManifest(t.Context(), []byte(`{"config":{"audit":{"ignore":["x"]},"policy":false,"cache-dir":"/etc","platform":{"php":"8.1.0"},"secure-http":false}}`), lock(""))
 	if s := string(out); strings.Contains(s, "audit") || strings.Contains(s, "/etc") || strings.Contains(s, "secure-http") || !strings.Contains(s, `"platform":{"php":"8.1.0"}`) {
 		t.Errorf("config: %s", s)
 	}
@@ -359,13 +376,79 @@ func TestPrepareManifest(t *testing.T) {
 
 func TestParseLockRefuses(t *testing.T) {
 	for _, bad := range []string{"", "{}", "[1]", `{"packages":{}}`, `{"packages":[{"name":"--x","version":"1"}]}`, `{"packages":[{"name":"a/b","version":"1\n2"}]}`,
-		`{"packages":[]} {}`, `{"packages":[{"name":"a/b","version":""}]}`} {
-		if _, err := ParseLock([]byte(bad)); err == nil {
+		`{"packages":[]} {}`, `{"packages":[],"dev":[1]}`, `{"packages":[],"dev":"no"}`, `{"packages":[],"dev-package-names":{}}`, `{"packages":[{"name":"a/b","version":""}]}`} {
+		if _, err := ParseLock(t.Context(), []byte(bad)); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
 	}
-	if l, err := ParseLock([]byte(`[{"name":"A/B","version":"dev-main"}]`)); err != nil || l.Packages["a/b"].Version != "dev-main" {
+	if l, err := ParseLock(t.Context(), []byte(`[{"name":"A/B","version":"dev-main"}]`)); err != nil || l.Packages["a/b"].Version != "dev-main" {
 		t.Errorf("Composer 1: %v %v", l, err)
+	}
+}
+
+// TestHostileFiles: files a customer prepares to keep the agent busy or to use its memory up are refused at once.
+func TestHostileFiles(t *testing.T) {
+	list := func(n int, item func(int) string) string {
+		var b strings.Builder
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(item(i))
+		}
+		return b.String()
+	}
+	plugins := list(maxLocked, func(i int) string {
+		return fmt.Sprintf(`{"name":"a/p%d","version":"1.0.0","type":"composer-plugin"}`, i)
+	})
+	lock, err := ParseLock(t.Context(), []byte(`{"packages":[`+plugins+`]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patterns := func(n int) string {
+		return `{"config":{"allow-plugins":{` + list(n, func(i int) string { return fmt.Sprintf(`"%s*%d":true`, strings.Repeat("*a", 40), i) }) + `}}}`
+	}
+	if _, err := prepareManifest(t.Context(), []byte(patterns(maxEntries+1)), lock); code(err) != CodeTooLarge {
+		t.Errorf("plugins: %v", err)
+	}
+	if _, err := prepareManifest(t.Context(), []byte(`{"config":{"allow-plugins":false},"repositories":[`+list(maxEntries+1, func(int) string { return "0" })+`]}`), lock); code(err) != CodeTooLarge {
+		t.Errorf("repositories: %v", err)
+	}
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := prepareManifest(stopped, []byte(patterns(maxEntries)), lock); code(err) != CodeTimeout {
+		t.Errorf("stopped: %v", err)
+	}
+	if _, err := ParseLock(stopped, []byte(lockA)); !errors.Is(err, context.Canceled) {
+		t.Errorf("stopped: %v", err)
+	}
+
+	empty := strings.Repeat(`"",`, maxFile/3-20)
+	for name, body := range map[string]string{
+		"dev":           `{"packages":[],"dev":[` + strings.Repeat("[],", maxFile/3-20) + `0]}`,
+		"package names": `{"packages":[],"dev-package-names":[` + empty + `""]}`,
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if _, err := ParseLock(t.Context(), []byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		runtime.ReadMemStats(&after)
+		if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 150 {
+			t.Errorf("%s: %d MB for a file of 16 MB", name, used)
+		}
+	}
+	if _, err := readAnswer([]byte("{\"checked\":true}\n{\"unresolved\":[" + empty + "\"\"]}\n")); code(err) != CodeFailed {
+		t.Errorf("answer: %v", err)
+	}
+}
+
+func TestPlanStops(t *testing.T) {
+	b := newBench(t, phpScript(t, "80301", newLock(lockB)))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.Plan(ctx, planID, Args{Path: b.project, Operation: OpAll, PHP: "8.3"}, nil); code(err) != CodeTimeout {
+		t.Error(err)
 	}
 }
 

@@ -140,3 +140,34 @@ server { listen 3306; server_name db.example; }
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
 }
+
+func TestSoleRoot(t *testing.T) {
+	const site = "server { server_name a.test www.a.test; root /var/www/a; }\n"
+	for _, c := range []struct{ name, nginx, apache, want string }{
+		{"one site", site, "", "/var/www/a"},
+		{"redirects", site + "server { server_name old.test; return 301 https://a.test$request_uri; }\n" +
+			"server { server_name a.test; if ($host = a.test) { return 301 https://$host$request_uri; } return 404; }", "", "/var/www/a"},
+		{"two sites", site + "server { server_name b.test; root /var/www/b; }", "", ""},
+		{"root for each host name", site + `server { server_name ~^(?<user>.+)\.test$; root /var/www/$user; }`, "", ""},
+		{"root with a variable under a plain name", site + "server { server_name b.test; root /var/www/$host; }", "", ""},
+		{"site without a name", site + "server { listen 8081; server_name _; root /var/www/b; }", "", ""},
+		{"no root at all", site + "server { server_name b.test; location /x { alias /var/www/b; } }", "", ""},
+		{"return in a location only", site + "server { server_name b.test; location /x { return 404; } }", "", ""},
+		{"Apache knows the root", "server { server_name a.test; location / { proxy_pass http://127.0.0.1:8080; } }", "<VirtualHost *:8080>\nServerName a.test\nDocumentRoot /var/www/a\n</VirtualHost>\n", "/var/www/a"},
+		{"another site in Apache", site, "<VirtualHost *:8080>\nServerName b.test\nDocumentRoot /var/www/b\n</VirtualHost>\n", ""},
+		{"mass hosting in Apache", site, "VirtualDocumentRoot /var/www/%0\n", ""},
+		{"macro in Apache", site, "Use Site b.test\n", ""},
+		{"nothing", "", "", ""},
+	} {
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, "etc/apache2/apache2.conf"), c.apache, time.Time{})
+		d := &Discoverer{Root: root, NginxDump: func(context.Context) ([]byte, error) { return []byte("http {\n" + c.nginx + "\n}\n"), nil }}
+		if got := d.SoleRoot(context.Background()); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+		d.NginxDump = func(context.Context) ([]byte, error) { return nil, fmt.Errorf("nginx: configuration file test failed") }
+		if got := d.SoleRoot(context.Background()); got != "" {
+			t.Errorf("%s, nginx does not show its configuration: %q", c.name, got)
+		}
+	}
+}

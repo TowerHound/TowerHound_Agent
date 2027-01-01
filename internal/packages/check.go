@@ -32,6 +32,7 @@ type expectation struct {
 // Checks of the sandbox. The worker names the one that failed; root has the text.
 const (
 	checkUser    = "user"
+	checkUserNS  = "user_namespace"
 	checkRights  = "privileges"
 	checkSeccomp = "system_calls"
 	checkSlice   = "slice"
@@ -44,6 +45,7 @@ const (
 
 var checkTexts = map[string]string{
 	checkUser:    "the restricted process does not run as the owner of the project",
+	checkUserNS:  "the restricted process could reach the disk through other processes of the same user",
 	checkRights:  "the restricted process could get more privileges",
 	checkSeccomp: "system calls are not restricted",
 	checkSlice:   "the restricted process is not in its own control group (cgroup v2 is required)",
@@ -57,6 +59,7 @@ var checkTexts = map[string]string{
 // system is what selfCheck looks at; replaced in tests.
 type system struct {
 	ids      func() (uid, gid uint32, groups []uint32, err error)
+	uidMap   func() (string, error) // /proc/self/uid_map
 	status   func() (string, error) // /proc/self/status
 	cgroup   func() (string, error) // /proc/self/cgroup
 	mounts   func() (string, error) // /proc/self/mountinfo
@@ -83,6 +86,7 @@ func realSystem() system {
 			}
 			return uint32(os.Getuid()), uint32(os.Getgid()), groups, err
 		},
+		uidMap: file("/proc/self/uid_map"),
 		status: file("/proc/self/status"),
 		cgroup: file("/proc/self/cgroup"),
 		mounts: file("/proc/self/mountinfo"),
@@ -129,15 +133,22 @@ func (s system) selfCheck(x expectation) (string, error) {
 	if err != nil {
 		return checkUser, err
 	}
-	slices.Sort(groups)
-	want := slices.Clone(x.Groups)
-	slices.Sort(want)
-	// The primary group may or may not be in the list.
-	drop := func(l []uint32) []uint32 {
-		return slices.DeleteFunc(slices.Compact(l), func(g uint32) bool { return g == x.GID })
+	if err := s.checkUserNS(x.UID); err != nil {
+		return checkUserNS, err
 	}
-	if uid == 0 || uid != x.UID || gid != x.GID || !slices.Equal(drop(groups), drop(want)) {
-		return checkUser, fmt.Errorf("uid %d gid %d groups %v, expected %d %d %v", uid, gid, groups, x.UID, x.GID, x.Groups)
+	// Groups other than the primary one have no number in here. That one may or may not be in the list.
+	primary := func(g uint32) bool { return g == x.GID }
+	want := slices.DeleteFunc(slices.Clone(x.Groups), primary)
+	for i, g := range want {
+		if g != 0 {
+			want[i] = unmapped
+		}
+	}
+	slices.Sort(want)
+	groups = slices.DeleteFunc(groups, primary)
+	slices.Sort(groups)
+	if uid == 0 || uid != x.UID || gid != x.GID || !slices.Equal(groups, want) {
+		return checkUser, fmt.Errorf("uid %d gid %d groups %v, expected %d %d %v", uid, gid, groups, x.UID, x.GID, want)
 	}
 	if name, err := s.checkStatus(); err != nil {
 		return name, err
@@ -162,6 +173,30 @@ func (s system) selfCheck(x expectation) (string, error) {
 		return checkProject, fmt.Errorf("directory %d:%d, expected %d:%d (%v)", dev, ino, x.Dev, x.Ino, err)
 	}
 	return "", nil
+}
+
+// unmapped is what an id looks like that the user namespace does not have. systemd maps root, the user and its primary group.
+const unmapped = 65534
+
+// checkUserNS makes sure that this is a user namespace of its own, with nobody in it but root and the owner of the project.
+// Everywhere else a whole range of ids is mapped.
+func (s system) checkUserNS(uid uint32) error {
+	m, err := s.uidMap()
+	if err != nil {
+		return err
+	}
+	own := false
+	for line := range strings.Lines(m) {
+		f := strings.Fields(line)
+		if len(f) != 3 || f[2] != "1" || f[0] != "0" && f[0] != strconv.FormatUint(uint64(uid), 10) {
+			return fmt.Errorf("user ids are mapped as %q", strings.TrimSpace(line))
+		}
+		own = own || f[0] != "0"
+	}
+	if !own {
+		return errors.New("the user is not mapped")
+	}
+	return nil
 }
 
 func (s system) checkStatus() (string, error) {

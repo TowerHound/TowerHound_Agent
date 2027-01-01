@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -37,6 +38,8 @@ type attack struct {
 	Write, Read, Unix []string
 	TCP, UDP          []string
 	Lookup            string
+	// Disk is a file to write through the root directory of other processes.
+	Disk string
 }
 
 func TestMain(m *testing.M) {
@@ -98,6 +101,15 @@ func hostile() {
 			got("dns")
 		} else {
 			fmt.Fprintln(os.Stderr, err)
+		}
+	}
+	if procs, _ := filepath.Glob("/proc/[0-9]*/root"); a.Disk != "" {
+		for _, p := range procs {
+			if f, err := os.OpenFile(p+a.Disk, os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+				f.Close()
+				got("write %s through another process", a.Disk)
+				break
+			}
 		}
 	}
 	if err := syscall.Setuid(0); err == nil {
@@ -188,7 +200,29 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		Unix:   []string{"/run/docker.sock", "/run/mysqld/mysqld.sock"},
 		UDP:    []string{"169.254.169.254:80", "127.0.0.1:9", "10.0.0.1:9", "192.168.1.1:9", "[::1]:9"},
 		Lookup: "packagist.org",
+		Disk:   "/home/site/app/through-proc",
 	}
+	// What PHP-FPM is on a real server: another process of this user, outside.
+	outside := exec.Command("/bin/sleep", "300")
+	outside.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: o.UID, Gid: o.GID, Groups: o.Groups}}
+	if err := outside.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = outside.Process.Kill(); _ = outside.Wait(); _ = os.Remove(a.Disk) }()
+	// Without a user namespace of its own the program gets to the disk: the test tries the right thing.
+	if err := s.prepare(t.Context(), n); err != nil {
+		t.Fatal(err)
+	}
+	only, _ := json.Marshal(attack{Disk: a.Disk})
+	args := s.runArgs(testID, o, n, s.version())
+	i := slices.Index(args, "PrivateUsers=yes")
+	open := exec.Command(s.runBin, slices.Delete(args, i-1, i+1)...)
+	open.Stdin = bytes.NewReader(only)
+	if out, err := open.Output(); !strings.Contains(string(out), "through another process") {
+		t.Errorf("without PrivateUsers: %q (%v)", out, err)
+	}
+	_ = os.Remove(a.Disk)
+	s.clean(t.Context())
 	for _, ip := range append(addrs(t), netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.0.0.53"), netip.MustParseAddr("10.0.2.3")) {
 		if ip.Zone() == "" {
 			for _, port := range []uint16{3306, 6379} {
@@ -215,6 +249,9 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		job, _ := json.Marshal(a)
 		var log bytes.Buffer
 		out, err := s.run(t.Context(), testID, o, n, job, &log)
+		if _, err := os.Lstat(a.Disk); err == nil {
+			t.Errorf("round %d: %s was written", round, a.Disk)
+		}
 		if got := strings.TrimSpace(string(out)); got != "dns\nend" {
 			t.Errorf("round %d: worked: %q (%v)\n%s", round, got, err, log.String())
 		}
@@ -283,7 +320,7 @@ func TestSandboxChecksItself(t *testing.T) {
 		return out
 	}
 	other := x
-	other.Groups = append([]uint32{4}, x.Groups...)
+	other.Groups = append([]uint32{4}, x.Groups...) // groups are numbers without a meaning in there, so it is their count
 	moved := x
 	moved.Ino++
 	for _, c := range []struct {
@@ -292,6 +329,7 @@ func TestSandboxChecksItself(t *testing.T) {
 		x          expectation
 	}{
 		{"another group", checkUser, full, other},
+		{"PrivateUsers", checkUserNS, with(map[string]string{"PrivateUsers=": ""}), x},
 		{"NoNewPrivileges", checkRights, with(map[string]string{"NoNewPrivileges=": "NoNewPrivileges=no", "RestrictNamespaces=": "", "PrivateDevices=": "", "ProtectKernelTunables=": "",
 			"ProtectKernelModules=": "", "LockPersonality=": "", "RestrictRealtime=": "", "RestrictAddressFamilies=": "", "SystemCallArchitectures=": "",
 			"SystemCallFilter=": "", "RestrictSUIDSGID=": "", "ProtectHostname=": "", "ProtectKernelLogs=": "", "ProtectClock=": ""}), x},

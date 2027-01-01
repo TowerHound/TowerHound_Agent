@@ -3,7 +3,8 @@
 #
 #   scripts/release/composer.sh 2.11.4 /secure/offline/path/rel-2026-a.pem rel-2026-a
 #
-# Downloads the version from getcomposer.org, compares it with the published SHA-256, and writes to
+# Downloads the version from getcomposer.org, checks the signature of the Composer project with the key next to this script,
+# and writes to
 # dist/composer/<version>/: composer.phar, to be published as https://get.towerhound.com/composer/<version>/composer.phar,
 # and composer.json, the signed record (Ed25519 over "towerhound-composer-release-v1\n" || record), which the API hands out.
 set -eu
@@ -14,10 +15,13 @@ cd "$(dirname "$0")/../.."
 dir="dist/composer/$version"
 mkdir -p "$dir"
 curl -fsS --proto '=https' -o "$dir/composer.phar" "https://getcomposer.org/download/$version/composer.phar"
-want=$(curl -fsS --proto '=https' "https://getcomposer.org/download/$version/composer.phar.sha256")
-[ "$(sha256sum "$dir/composer.phar" | cut -d' ' -f1)" = "${want%% *}" ] || { echo "the download does not match its published SHA-256" >&2; exit 1; }
 msg=$(mktemp)
 trap 'rm -f "$msg"' EXIT
+# A digest from the same site would prove nothing. The key is the one for tagged versions, from
+# https://composer.github.io/pubkeys.html and the same in github.com/composer/getcomposer.org (web/installer).
+curl -fsS --proto '=https' "https://getcomposer.org/download/$version/composer.phar.sig" | sed -n 's/.*"sha384": *"\([^"]*\)".*/\1/p' | sed 's#\\/#/#g' | openssl base64 -d -A >"$msg"
+openssl dgst -sha384 -verify scripts/release/composer-tags.pub -signature "$msg" "$dir/composer.phar" >/dev/null ||
+	{ rm -f "$dir/composer.phar"; echo "the download is not signed by the Composer project" >&2; exit 1; }
 go run ./cmd/towerhound-release composer -version "$version" -out "$dir/record.json" "$dir/composer.phar"
 {
 	printf 'towerhound-composer-release-v1\n'

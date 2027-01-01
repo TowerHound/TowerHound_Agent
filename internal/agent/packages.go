@@ -69,6 +69,7 @@ func (a *Agent) newPlanner() *packages.Planner {
 		Warn: func(msg string, err error) { a.Log.Warn(msg, "err", err) },
 	}, a.Log)
 	p.OwnAddrs, p.Sites = ownAddresses, a.webSites
+	p.SoleRoot = func(ctx context.Context) string { return a.discoverer().SoleRoot(ctx) }
 	p.Scanner = func(context.Context) apps.Scanner {
 		pol := policy.Load(a.Paths.PolicyFile())
 		s := apps.Scanner{ExcludePaths: pol.Apps.ExcludePaths}

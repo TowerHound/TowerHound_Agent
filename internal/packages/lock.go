@@ -3,6 +3,7 @@ package packages
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,13 +11,18 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
-	// maxFile is the largest composer.json, composer.lock or installed.json read, as in the inventory.
+	// maxFile is the largest composer.lock or installed.json read, as in the inventory.
 	maxFile = 16 << 20
+	// maxManifest is the largest composer.json. People write it, and root reads it as a whole.
+	maxManifest = 1 << 20
 	// maxLocked is the most packages a lock file may have.
 	maxLocked = 10_000
+	// readTime is how long root works on the files of a project.
+	readTime = 10 * time.Second
 )
 
 // Locked is a package of composer.lock or vendor/composer/installed.json.
@@ -41,9 +47,35 @@ var errLock = errors.New("unexpected format")
 // versionPattern also takes branches ("dev-main"), which the inventory leaves out.
 var versionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+/#-]{0,99}$`)
 
+// nameList is a list of packages in a file or an answer nobody vouches for.
+type nameList []string
+
+func (l *nameList) UnmarshalJSON(b []byte) error {
+	*l = nil
+	dec := json.NewDecoder(bytes.NewReader(b))
+	t, err := dec.Token()
+	if err != nil || t == nil {
+		return err
+	}
+	if t != json.Delim('[') {
+		return errLock
+	}
+	for dec.More() {
+		var s string
+		if len(*l) >= maxLocked {
+			return errLock
+		}
+		if err := dec.Decode(&s); err != nil {
+			return err
+		}
+		*l = append(*l, s)
+	}
+	return nil
+}
+
 // ParseLock reads composer.lock or installed.json as a token stream, one package at a time: a hostile file costs no more
 // memory than its size. Names and versions are checked, since they are sent to the panel.
-func ParseLock(b []byte) (*Lock, error) {
+func ParseLock(ctx context.Context, b []byte) (*Lock, error) {
 	l := &Lock{Packages: map[string]Locked{}, Dev: true}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	devNames := map[string]bool{}
@@ -53,6 +85,9 @@ func ParseLock(b []byte) (*Lock, error) {
 			return errLock
 		}
 		for dec.More() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var p struct {
 				Name    string `json:"name"`
 				Version string `json:"version"`
@@ -78,6 +113,9 @@ func ParseLock(b []byte) (*Lock, error) {
 		return nil, errLock
 	}
 	for dec.More() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		t, err := dec.Token()
 		if err != nil {
 			return nil, err
@@ -89,15 +127,15 @@ func ParseLock(b []byte) (*Lock, error) {
 		case "content-hash":
 			err = dec.Decode(&l.Hash)
 		case "dev":
-			var v any
-			if err = dec.Decode(&v); err == nil {
-				l.Dev = v != false
-			}
+			err = dec.Decode(&l.Dev) // true or false: anything else could take many times its size in memory
 		case "dev-package-names":
-			var names []string
+			var names nameList
 			err = dec.Decode(&names)
 			for _, n := range names {
 				devNames[strings.ToLower(n)] = true
+			}
+			if len(devNames) > maxLocked {
+				return nil, errLock
 			}
 		default:
 			var skip json.RawMessage

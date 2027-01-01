@@ -463,7 +463,7 @@ changes.**
   `composer.json` and `composer.lock` in memory, with `--no-plugins --no-scripts`. A test proves that the root side starts
   nothing but systemd.
 - **The process gains nothing.** Code of the project could run in it: these two options have been bypassed before. So it
-  has no privileges, the disk is read-only, unix sockets are closed (`docker.sock`, MySQL, Redis), and so are private networks,
+  has no privileges, the disk is read-only, also by way of other processes of the same user (a user namespace of its own), unix sockets are closed (`docker.sock`, MySQL, Redis), and so are private networks,
   the metadata address of clouds and the server's own addresses. It gets 1.5 GB of memory, one CPU, 64 processes and
   15 minutes.
 - **It checks these limits itself** before it starts Composer, one by one, because systemd accepts settings it cannot enforce.
@@ -471,7 +471,8 @@ changes.**
 - **DNS.** A DNS server in a private network or at a loopback address is opened for port 53 only, by a rule in a table of its
   own, `inet towerhound_packages`. It exists while a preview runs and does not depend on `firewall off`.
 - **The owner** is the user all of project directory, `composer.json`, `composer.lock` and `vendor` belong to; it never comes
-  from the panel. Refused are root, system accounts, mixed owners, and a user of the web server that serves more than one site.
+  from the panel. Refused are root, system accounts, `nobody`, mixed owners, and a user of the web server unless the configuration of
+  nginx and Apache shows that there is one site only.
 - **PHP** is the version of the site's PHP-FPM pool. Without a clear answer a person chooses in the panel; only the version
   is sent, never a path.
 - **Composer** comes from `https://get.towerhound.com` with a record signed by the offline release key, never from the server.
@@ -480,7 +481,9 @@ changes.**
 - **Policy.** Versions with a known vulnerability and malicious packages are blocked, and except for `fix` a version
   has to be 3 days old.
 - **What is sent.** Names, old and new versions, and how the project is deployed. Composer's output stays on the server, in
-  `/var/lib/towerhound/packages/<id>/output.log`, readable for root only.
+  `/var/lib/towerhound/packages/<id>/output.log`, readable for root only. All previews together take 256 MB at most.
+- **Limits for the files of a project.** `composer.json` 1 MB with 1,000 plugins and 1,000 repositories, `composer.lock` 16 MB with
+  10,000 packages, and 10 seconds to read them.
 - **Not managed:** projects that need a Composer plugin, take packages from a directory of the server, have their own
   `vendor-dir`, or run on PHP older than 7.2.5; servers without systemd 239 or cgroup v2; installs without root.
 - **Switches.** `[packages] enabled = false` in `policy.toml` refuses the command whatever the panel says, without a restart;

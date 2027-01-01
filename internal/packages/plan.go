@@ -30,6 +30,8 @@ const (
 	// Directories of earlier previews hold Composer's output, for the administrator of the server.
 	keepPlans = 7 * 24 * time.Hour
 	maxPlans  = 50
+	// maxStored is what all of them may take on the disk; a single one is about 18 MB at most.
+	maxStored = 256 << 20
 	// maxChanges is the most changes the result lists; the body of a result is limited to 256 KiB.
 	maxChanges = 1000
 )
@@ -40,6 +42,8 @@ type Planner struct {
 	Composer *Composer
 	Scanner  func(context.Context) apps.Scanner // scan roots and excluded paths of the inventory
 	Sites    func(context.Context) []apps.Site  // sites of the web server
+	// SoleRoot is the document root if the web server has one site only, "" if it has more or not all of them are known.
+	SoleRoot func(context.Context) string
 	OwnAddrs func() []netip.Addr
 	Log      *slog.Logger
 	// Root is a fake root directory in tests; empty in production.
@@ -165,7 +169,7 @@ func (p *Planner) Plan(ctx context.Context, id string, a Args, allow []netip.Pre
 	if perr != nil {
 		return nil, perr
 	}
-	res, perr := pr.result(ans)
+	res, perr := pr.result(ctx, ans)
 	if perr != nil {
 		return nil, perr
 	}
@@ -230,24 +234,32 @@ func (p *Planner) fill(ctx context.Context, pr *project) *Error {
 	pr.dev, pr.ino = uint64(st.Dev), st.Ino
 	sites := p.Sites(ctx)
 	var perr *Error
-	if pr.owner, perr = findOwner(p.Root, pr.Stat, func() bool { return onlySite(pr.Path, sites) }); perr != nil {
+	if pr.owner, perr = findOwner(p.Root, pr.Stat, func() bool { return onlySite(pr.Path, p.SoleRoot(ctx)) }); perr != nil {
 		return perr
 	}
 	for _, f := range []struct {
-		name string
-		into *[]byte
-	}{{"composer.json", &pr.manifest}, {"composer.lock", &pr.lock}} {
-		if *f.into, err = pr.ReadFile(f.name, maxFile); apps.IsTooLarge(err) {
-			return fail(CodeTooLarge, "%s is larger than 16 MB", f.name)
+		name  string
+		into  *[]byte
+		limit int64
+	}{{"composer.json", &pr.manifest, maxManifest}, {"composer.lock", &pr.lock, maxFile}} {
+		if *f.into, err = pr.ReadFile(f.name, f.limit); apps.IsTooLarge(err) {
+			return fail(CodeTooLarge, "%s is larger than %d MB", f.name, f.limit>>20)
 		} else if err != nil {
 			return fail(CodeUnsupported, "%s cannot be read", f.name)
 		}
 	}
-	if pr.locked, err = ParseLock(pr.lock); err != nil {
+	// What a customer wrote must not keep root busy.
+	ctx, cancel := context.WithTimeout(ctx, readTime)
+	defer cancel()
+	if pr.locked, err = ParseLock(ctx, pr.lock); ctx.Err() != nil {
+		return errSlow()
+	} else if err != nil {
 		return fail(CodeUnsupported, "composer.lock cannot be read")
 	}
 	if b, err := pr.ReadFile("vendor/composer/installed.json", maxFile); err == nil {
-		if pr.installed, err = ParseLock(b); err != nil {
+		if pr.installed, err = ParseLock(ctx, b); ctx.Err() != nil {
+			return errSlow()
+		} else if err != nil {
 			return fail(CodeUnsupported, "vendor/composer/installed.json cannot be read")
 		}
 	}
@@ -256,25 +268,19 @@ func (p *Planner) fill(ctx context.Context, pr *project) *Error {
 			return &Error{Code: CodeUnresolvable, Message: "a named package is not in composer.lock", Packages: []string{name}}
 		}
 	}
-	if pr.copy, perr = prepareManifest(pr.manifest, pr.locked); perr != nil {
+	if pr.copy, perr = prepareManifest(ctx, pr.manifest, pr.locked); perr != nil {
 		return perr
 	}
 	pr.php, perr = choosePHP(p.Root, pr.args.PHP, pr.Path, pr.owner, sites)
 	return perr
 }
 
-// onlySite reports whether the web server serves one document root and it belongs to this project.
-func onlySite(project string, sites []apps.Site) bool {
-	var root string
-	for _, s := range sites {
-		if s.Root == "" {
-			continue
-		}
-		if root != "" && s.Root != root {
-			return false
-		}
-		root = s.Root
-	}
+func errSlow() *Error {
+	return fail(CodeTimeout, "reading the Composer files of the project took too long")
+}
+
+// onlySite reports whether the document root of the only site belongs to this project.
+func onlySite(project, root string) bool {
 	if root == "" {
 		return false
 	}
@@ -374,11 +380,16 @@ func readAnswer(out []byte) (*answer, *Error) {
 }
 
 // result compares the lock files. Composer's answer is checked like a file of the customer.
-func (pr *project) result(a *answer) (*Result, *Error) {
+func (pr *project) result(ctx context.Context, a *answer) (*Result, *Error) {
 	if len(a.Lock) > maxFile {
 		return nil, fail(CodeTooLarge, "the new composer.lock is larger than 16 MB")
 	}
-	next, err := ParseLock(a.Lock)
+	ctx, cancel := context.WithTimeout(ctx, readTime)
+	defer cancel()
+	next, err := ParseLock(ctx, a.Lock)
+	if ctx.Err() != nil {
+		return nil, errSlow()
+	}
 	if err != nil {
 		return nil, fail(CodeFailed, "the new composer.lock cannot be read")
 	}
@@ -438,9 +449,17 @@ func (p *Planner) prune(now time.Time) {
 		}
 	}
 	slices.SortFunc(list, func(a, b old) int { return b.at.Compare(a.at) })
+	stored := int64(0)
 	for i, e := range list {
-		if i >= maxPlans-1 || now.Sub(e.at) > keepPlans {
-			_ = os.RemoveAll(filepath.Join(p.Dir, e.name))
+		dir := filepath.Join(p.Dir, e.name)
+		files, _ := os.ReadDir(dir)
+		for _, f := range files {
+			if info, err := f.Info(); err == nil {
+				stored += info.Size()
+			}
+		}
+		if i >= maxPlans-1 || now.Sub(e.at) > keepPlans || stored > maxStored {
+			_ = os.RemoveAll(dir)
 		}
 	}
 }

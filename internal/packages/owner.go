@@ -24,7 +24,10 @@ type Owner struct {
 // webUsers run the web server itself on some servers, which makes them the owner of every site.
 var webUsers = map[string]bool{"www-data": true, "apache": true, "nginx": true, "www": true, "http": true}
 
-const defaultUIDMin = 1000
+const (
+	defaultUIDMin = 1000
+	defaultUIDMax = 60000
+)
 
 // findOwner returns the user all files of the project belong to. It never comes from the panel. singleSite is asked for a
 // user of the web server: several sites that share one are kept apart by open_basedir only, which does not exist on the
@@ -59,7 +62,12 @@ func findOwner(root string, stat func(string) (*syscall.Stat_t, error), singleSi
 	if uid == 0 {
 		return nil, fail(CodeOwnerMismatch, "the project belongs to root")
 	}
-	if uid < uidMin(root) {
+	lowest, highest := uidRange(root)
+	if uid > highest {
+		// "nobody" for one: what belongs to it belongs to anybody.
+		return nil, fail(CodeOwnerMismatch, "the project belongs to %s, which is not a regular user", o.Name)
+	}
+	if uid < lowest {
 		if !webUsers[o.Name] {
 			return nil, fail(CodeOwnerMismatch, "the project belongs to the system account %s", o.Name)
 		}
@@ -114,20 +122,30 @@ func eachLine(file string, fn func(fields []string) bool) {
 	}
 }
 
-// uidMin is the first id of regular users (/etc/login.defs).
-func uidMin(root string) uint32 {
+// uidRange are the first and the last id of regular users (/etc/login.defs).
+func uidRange(root string) (lowest, highest uint32) {
+	lowest, highest = defaultUIDMin, defaultUIDMax
 	f, err := os.Open(filepath.Join(root, "/etc/login.defs"))
 	if err != nil {
-		return defaultUIDMin
+		return
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(io.LimitReader(f, 1<<20))
 	for sc.Scan() {
-		if w := bytes.Fields(sc.Bytes()); len(w) >= 2 && string(w[0]) == "UID_MIN" {
-			if n, err := strconv.ParseUint(string(w[1]), 10, 32); err == nil && n > 0 {
-				return uint32(n)
-			}
+		w := bytes.Fields(sc.Bytes())
+		if len(w) < 2 {
+			continue
+		}
+		n, err := strconv.ParseUint(string(w[1]), 10, 32)
+		if err != nil || n == 0 {
+			continue
+		}
+		switch string(w[0]) {
+		case "UID_MIN":
+			lowest = uint32(n)
+		case "UID_MAX":
+			highest = min(uint32(n), unmapped-1)
 		}
 	}
-	return defaultUIDMin
+	return
 }
