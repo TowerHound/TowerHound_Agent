@@ -18,7 +18,20 @@ import (
 func TestComposerRecord(t *testing.T) {
 	dir := t.TempDir()
 	in := func(name string) string { return filepath.Join(dir, name) }
-	_ = os.WriteFile(in("composer.phar"), []byte("phar"), 0o600)
+	for name, phar := range map[string]string{
+		"another version": "const VERSION = '2.11.1';",
+		"no version":      "const BRANCH_ALIAS_VERSION = '2.11.4';",
+		"two versions":    "const VERSION = '2.11.4'; const VERSION = '2.11.1';",
+	} {
+		_ = os.WriteFile(in("composer.phar"), []byte(phar), 0o600)
+		if err := run([]string{"composer", "-version", "2.11.4", "-out", in("record.json"), in("composer.phar")}, &bytes.Buffer{}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if _, err := os.Stat(in("record.json")); err == nil {
+			t.Errorf("%s: a record was written", name)
+		}
+	}
+	_ = os.WriteFile(in("composer.phar"), []byte("<?php public const VERSION = '2.11.4';"), 0o600)
 	if err := run([]string{"composer", "-version", "2.11.4", "-out", in("record.json"), in("composer.phar")}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}

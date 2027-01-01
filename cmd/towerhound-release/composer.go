@@ -10,12 +10,29 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/packages"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 )
+
+// composerVersion is the version in the source of Composer (Composer\Composer::VERSION), which composer.phar holds uncompressed.
+var composerVersion = regexp.MustCompile(`const VERSION = '([^']*)';`)
+
+// checkComposerVersion refuses a file of another version: the signature of the Composer project proves where a file comes
+// from, not which version it is, so the download site could pass off an old version as the one asked for.
+func checkComposerVersion(phar []byte, want string) error {
+	m := composerVersion.FindAllSubmatch(phar, 2)
+	if len(m) != 1 {
+		return errors.New("cannot tell which version of Composer the file is")
+	}
+	if got := string(m[0][1]); got != want {
+		return fmt.Errorf("the file is Composer %q, not %q", got, want)
+	}
+	return nil
+}
 
 // cmdComposer writes the record of a Composer version, which is then signed like a release manifest.
 func cmdComposer(args []string, stdout io.Writer) error {
@@ -31,6 +48,9 @@ func cmdComposer(args []string, stdout io.Writer) error {
 	}
 	b, err := os.ReadFile(fs.Arg(0))
 	if err != nil {
+		return err
+	}
+	if err := checkComposerVersion(b, *ver); err != nil {
 		return err
 	}
 	sum := sha256.Sum256(b)
