@@ -384,6 +384,14 @@ func TestStoppedAtEveryStep(t *testing.T) {
 				if got := c.state(t); got != want {
 					t.Errorf("%s: %s, want %s (%v)", name, got, want, list[0].Err)
 				}
+				if kind == "rollback" {
+					// The backup is used up with the rollback and stays without it.
+					was, err := readRecord(filepath.Join(c.changes(), change))
+					_, backup := os.Stat(filepath.Join(c.changes(), change, backupName))
+					if err != nil || (was.State == stateReverted) == undone || (backup == nil) != undone {
+						t.Errorf("%s: the update is %q, backup %v", name, was.State, backup)
+					}
+				}
 				if kind == "broken site" && !undone {
 					t.Errorf("%s: the broken packages stay", name)
 				}

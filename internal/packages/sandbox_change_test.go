@@ -4,6 +4,7 @@ package packages
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -110,7 +111,7 @@ func planAll(t *testing.T, p *Planner, dir, op string) ApplyArgs {
 	t.Helper()
 	start := time.Now()
 	id := ulid.New(time.Now())
-	res, perr := p.Plan(t.Context(), id, Args{Path: dir, Operation: op, PHP: "8.2"}, nil)
+	res, perr := p.Plan(t.Context(), id, Args{Path: dir, Operation: op, Packages: strings.Fields(os.Getenv("PACKAGES")), PHP: "8.2", Minor: os.Getenv("MINOR") != ""}, nil)
 	if perr != nil {
 		t.Fatalf("preview: %v\n%s", perr, tail(filepath.Join(p.Dir, id, "output.log")))
 	}
@@ -131,7 +132,8 @@ func page(name string, port uint16, uri string) (int, string) {
 }
 
 // TestSandboxUpdates updates PROJECT and puts it back, while a visitor keeps asking for the page and for the directory of
-// the new packages. WANT=broken: the update breaks the site. PORT is the web server.
+// the new packages. WANT=broken: the update breaks the site. OPERATION, PACKAGES and MINOR choose another
+// update than that of all packages. PORT is the web server.
 func TestSandboxUpdates(t *testing.T) {
 	siteUser(t)
 	dir := chosenProject(t)
@@ -150,7 +152,7 @@ func TestSandboxUpdates(t *testing.T) {
 		vendorMode = "755"
 	}
 	before := versions(dir)
-	a := planAll(t, p, dir, OpAll)
+	a := planAll(t, p, dir, cmp.Or(os.Getenv("OPERATION"), OpAll))
 
 	// The visitor: every answer of the page has to be one of a working site, and nothing of .th- may be served.
 	ctx, stop := context.WithCancel(t.Context())
@@ -166,9 +168,10 @@ func TestSandboxUpdates(t *testing.T) {
 				found, _ := filepath.Glob(strings.ReplaceAll(at, "%", "?") + "/.th-*")
 				for _, f := range found {
 					seen[filepath.Dir(f)] = true
-					s, _ := page(site, port, "/"+filepath.Base(f)+"/composer/installed.json")
+					// Many sites answer every address with their own page, so the file has to be recognised.
+					s, body := page(site, port, "/"+filepath.Base(f)+"/composer/installed.json")
 					// It keeps its name when it is moved.
-					if _, err := os.Stat(f); err == nil && s == 200 {
+					if _, err := os.Stat(f); err == nil && s == 200 && strings.Contains(body, `"packages"`) {
 						served[filepath.Dir(f)] = true
 					}
 				}

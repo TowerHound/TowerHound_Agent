@@ -293,14 +293,7 @@ func (p *Planner) Rollback(ctx context.Context, id string, a RollbackArgs) (*Out
 		return nil, perr
 	}
 	defer done()
-	res, perr := r.make(ctx, early, a.Check, func() *Error { return r.unpack(early, backup) })
-	if perr == nil {
-		if perr := was.save(stateReverted); perr != nil {
-			p.Log.Warn("cannot store that an update was put back", "id", was.ID, "err", perr)
-		}
-		_ = os.Remove(was.file(backupName))
-	}
-	return res, perr
+	return r.make(ctx, early, a.Check, func() *Error { return r.unpack(early, backup) })
 }
 
 const backupName = "backup.tar.gz"
@@ -344,7 +337,8 @@ func (r *run) begin(now time.Time) (done func(), perr *Error) {
 		return nil, fail(CodeFailed, "the output of Composer could not be stored")
 	}
 	r.log = &limited{w: log, left: maxLog}
-	if err := fsutil.WriteFileAtomic(r.file("before.lock"), r.before, 0o600); err == nil {
+	err = fsutil.WriteFileAtomic(r.file("before.lock"), r.before, 0o600)
+	if err == nil {
 		err = fsutil.WriteFileAtomic(r.file("after.lock"), r.after, 0o600)
 	}
 	if err != nil {
@@ -710,8 +704,16 @@ func (r *run) undo(ctx context.Context) *Error {
 	return perr
 }
 
-// finish deletes the earlier vendor directory of a change that stays.
+// finish deletes the earlier vendor directory of a change that stays. The backup a rollback was made from is used up.
 func (r *run) finish(ctx context.Context) {
+	if r.Undoes != "" {
+		if was, err := readRecord(filepath.Join(r.p.changes(), r.Undoes)); err == nil && was.State == stateDone {
+			if perr := was.save(stateReverted); perr != nil {
+				r.p.Log.Warn("cannot store that an update was put back", "id", was.ID, "err", perr)
+			}
+			_ = os.Remove(was.file(backupName))
+		}
+	}
 	if perr := r.remove(ctx); perr != nil {
 		r.p.Log.Warn("the earlier vendor directory is left behind; the next start of the agent deletes it", "path", r.inProject(), "err", perr)
 		return
