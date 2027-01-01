@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
+	inventory "github.com/TowerHound/TowerHound_Agent/internal/system"
 )
 
 func write(t *testing.T, root, name, body string) {
@@ -404,6 +406,22 @@ func TestSelfCheck(t *testing.T) {
 		}
 		if checkTexts[c.want] == "" {
 			t.Errorf("no text for %s", c.want)
+		}
+	}
+}
+
+// The system inventory gets every pool with its PHP, also where PHP has no command line binary.
+func TestPools(t *testing.T) {
+	plesk, fpm := t.TempDir(), t.TempDir()
+	write(t, plesk, "opt/plesk/php/8.3/etc/php-fpm.d/shop.test.conf", "[shop.test]\nuser = bob\n")
+	fakePHP(t, fpm, "usr/sbin/php-fpm", "8.0.30")
+	write(t, fpm, "etc/php-fpm.d/www.conf", "[www]\nuser = apache\n")
+	for root, want := range map[string]inventory.Pool{
+		plesk: {Source: inventory.PHPPlesk, Version: "8.3", Names: []string{"shop.test", "shop.test"}},
+		fpm:   {Source: inventory.PHPSystem, Version: "8.0", Names: []string{"www", "www"}},
+	} {
+		if got := Pools(root); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+			t.Errorf("%+v, want %+v", got, want)
 		}
 	}
 }

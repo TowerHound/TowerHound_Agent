@@ -473,3 +473,40 @@ func TestProperties(t *testing.T) {
 		t.Error("the worker runs outside its service")
 	}
 }
+
+func TestIgnoredRepos(t *testing.T) {
+	if got := ignoredRepos("Failed to synchronize cache for repo 'epel', ignoring this repo.\nIgnoring repositories: epel, remi-safe\n"); !slices.Equal(got, []string{"epel", "remi-safe"}) {
+		t.Fatalf("%q", got)
+	}
+	if got := ignoredRepos("something else"); got != nil {
+		t.Fatalf("%q", got)
+	}
+}
+
+// The history is a copy, everything else a link: what dnf writes to it must not reach the server.
+func TestCopyHistory(t *testing.T) {
+	from, to := t.TempDir(), filepath.Join(t.TempDir(), "persist")
+	for name, content := range map[string]string{"history.sqlite": "db", "history.sqlite-wal": "wal", "history.sqlite-shm": "shm", "repos": "x"} {
+		if err := os.WriteFile(filepath.Join(from, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(linkFiles(from, to), copyHistory(from, to)); err != nil {
+		t.Fatal(err)
+	}
+	for name, link := range map[string]bool{"history.sqlite": false, "history.sqlite-wal": false, "repos": true} {
+		st, err := os.Lstat(filepath.Join(to, name))
+		if err != nil || (st.Mode()&os.ModeSymlink != 0) != link {
+			t.Errorf("%s: %v %v", name, st, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(to, "history.sqlite-wal")); string(b) != "wal" {
+		t.Errorf("copied %q", b)
+	}
+	if _, err := os.Lstat(filepath.Join(to, "history.sqlite-shm")); err == nil {
+		t.Error("the shared memory file of the server is used")
+	}
+	if err := copyHistory(t.TempDir(), t.TempDir()); err != nil {
+		t.Errorf("without a history: %v", err)
+	}
+}

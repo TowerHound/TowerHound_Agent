@@ -32,6 +32,8 @@ type worker struct {
 
 	pools func(root string) []Pool
 
+	notes string // what the last command wrote to stderr
+
 	s           Snapshot
 	repoNames   map[string]string // ids of repositories that must not be sent → what is sent instead
 	installedAt func(Package) int64
@@ -124,6 +126,7 @@ func (w *worker) execute(ctx context.Context, name string, args ...string) ([]by
 	cmd.Stdout, cmd.Stderr = &limited{w: &out, left: maxOutput}, &limited{w: &errOut, left: 4 << 10}
 	cmd.WaitDelay = 5 * time.Second
 	err := cmd.Run()
+	w.notes = errOut.String()
 	var memory int64
 	if cmd.ProcessState != nil {
 		if u, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
@@ -132,7 +135,7 @@ func (w *worker) execute(ctx context.Context, name string, args ...string) ([]by
 	}
 	fmt.Fprintf(w.log, "%s: %s, %d MiB\n", path.Base(name), time.Since(started).Round(time.Millisecond), memory)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(errOut.String()))
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(w.notes))
 	}
 	if out.Len() >= maxOutput {
 		return nil, errors.New("the answer is too long")

@@ -38,6 +38,7 @@ var phpLayouts = []phpLayout{
 // The PHP of the RHEL family has no version in its paths.
 const (
 	plainPHP      = "/usr/bin/php"
+	plainFPM      = "/usr/sbin/php-fpm"
 	plainPHPPools = "/etc/php-fpm.d/*.conf"
 )
 
@@ -178,8 +179,10 @@ func pools(root string) []pool {
 	}
 	if plain := glob(root, plainPHPPools); len(plain) > 0 {
 		v := ""
-		if real, err := filepath.EvalSymlinks(root + plainPHP); err == nil {
-			v = versionInside(real)
+		for _, bin := range []string{plainPHP, plainFPM} { // a server can have PHP-FPM without the command line PHP
+			if real, err := filepath.EvalSymlinks(root + bin); err == nil && v == "" {
+				v = versionInside(real)
+			}
 		}
 		for _, f := range plain {
 			read(inventory.PHPSystem, f, v)

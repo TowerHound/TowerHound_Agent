@@ -2,7 +2,9 @@ package system
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -159,6 +161,17 @@ func parseRepolist(out string) (repos []Repo, names map[string]string) {
 	return repos, names
 }
 
+var ignoredRe = regexp.MustCompile(`(?m)^Ignoring repositories: (.+)$`)
+
+// ignoredRepos reads from the warnings of dnf which repositories it left out because it has no list of them and they have
+// skip_if_unavailable. Without them the lists would look complete.
+func ignoredRepos(warnings string) []string {
+	if m := ignoredRe.FindStringSubmatch(warnings); m != nil {
+		return strings.Split(strings.TrimSpace(m[1]), ", ")
+	}
+	return nil
+}
+
 var expireRe = regexp.MustCompile(`\(last: ([^)]+)\)`)
 
 // lastRefresh reads "172,800 second(s) (last: Fri Jan  1 14:33:55 2027)"; the process runs in UTC.
@@ -221,6 +234,48 @@ func linkFiles(from, to string) error {
 	return nil
 }
 
+// maxHistory is the largest history of dnf that is copied into memory.
+const maxHistory = 256 << 20
+
+// copyHistory replaces the links to the history of dnf with copies. dnf refuses to say where a package came from when it
+// cannot write to its history. SQLite makes the shared memory file anew.
+func copyHistory(from, to string) error {
+	const name = "history.sqlite"
+	_ = os.Remove(filepath.Join(to, name+"-shm"))
+	for _, f := range []string{name, name + "-wal"} {
+		in, err := os.Open(filepath.Join(from, f))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		st, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		if st.Size() > maxHistory {
+			return fmt.Errorf("%s has %d bytes, too many to copy", f, st.Size())
+		}
+		if err := os.Remove(filepath.Join(to, f)); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(filepath.Join(to, f), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, io.LimitReader(in, maxHistory)); err != nil {
+			out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // dnf fills the snapshot of a server of the Red Hat family.
 func (w *worker) dnf(ctx context.Context) error {
 	out, err := w.output(ctx, "rpm", "-qa", "--qf", rpmFormat)
@@ -251,6 +306,9 @@ func (w *worker) dnfUpdates(ctx context.Context) error {
 	if err := linkFiles(w.root+dnfPersist, persist); err != nil {
 		return err
 	}
+	if err := copyHistory(w.root+dnfPersist, persist); err != nil {
+		w.warn("dnf history", err)
+	}
 	// -C: what is there is used, however old it is; nothing is downloaded.
 	options := []string{"-C", "--setopt=cachedir=" + cache, "--setopt=logdir=" + logs, "--setopt=persistdir=" + persist}
 	run := func(args ...string) (string, error) {
@@ -271,6 +329,9 @@ func (w *worker) dnfUpdates(ctx context.Context) error {
 		return err
 	}
 	w.s.Repos, w.repoNames = parseRepolist(out)
+	for _, id := range ignoredRepos(w.notes) {
+		w.s.Repos = addRepo(w.s.Repos, dnfName(id, w.repoNames), 0)
+	}
 	out, err = run("-q", "repoquery", "--upgrades", "--latest-limit=1", "--qf", queryFormat)
 	if err != nil {
 		return err

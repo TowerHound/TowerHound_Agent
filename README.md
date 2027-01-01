@@ -554,6 +554,8 @@ looks: it downloads no lists, installs nothing and restarts nothing.
   get their caches as links in memory. They take no lock, so they neither wait for an update that runs nor hold one up.
 - **The lists are as old as the server lets them get.** The agent does not refresh them. The panel gets the time of the last
   refresh per repository and says so when it is long ago; an old list that names no update proves nothing.
+- **Cost.** About 2 seconds of CPU and 70 MB of memory for 930 packages with apt; about 15 seconds and 190 MB with dnf, which starts four
+  times.
 - **Restart.** The running kernel is compared with the newest installed one of the same flavor. A kernel the packages do not
   know (of the provider, for example) or a container is reported as such. `/run/reboot-required` and updates of libc, D-Bus and
   systemd since the last boot count too. Services that still use a library file that was replaced are listed by name; which
