@@ -126,10 +126,11 @@ func TestEndToEndAgainstMockAPI(t *testing.T) {
 			"issued_at": n, "expires_at": n + 900, "requested_by": map[string]any{"id": "01JD0P2R4T6V8X0Z2B4D6F8H0J", "name": "Jane Doe"}}
 	}
 	sid := map[string]any{"scan_id": "261205-2034.1737497"}
+	file := map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "scan_id": "261205-2034.1737497", "file": "/var/www/example.com/a.php"}
 	other := payload("01JF9A2C4E6G8J0K2M4P6R8T0D", "kill", sid)
 	other["agent_id"] = "01JF8Q3T5V7X9Z1B3D5F7H9K2M"
 	kill := mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", payload("01JF9A2C4E6G8J0K2M4P6R8T0B", "kill", sid))
-	mock.QueueCommand(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", payload("01JF9A2C4E6G8J0K2M4P6R8T0A", "quarantine", sid)))
+	mock.QueueCommand(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", payload("01JF9A2C4E6G8J0K2M4P6R8T0A", "quarantine", file)))
 	mock.QueueCommand(kill)
 	mock.QueueCommand(mockapi.SignCommand(strings.Repeat("11", 32), "cmd-test-1", payload("01JF9A2C4E6G8J0K2M4P6R8T0C", "scan_all", map[string]any{"path": "/home/x/"})))
 	mock.QueueCommand(mockapi.SignCommand(mockapi.TestCommandSeed, "cmd-test-1", other))

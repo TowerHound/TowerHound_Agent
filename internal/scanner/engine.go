@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +53,50 @@ func (m Engine) dir() string {
 
 // QuarantineDir is the engine's quarantine directory.
 func (m Engine) QuarantineDir() string { return filepath.Join(m.dir(), "quarantine") }
+
+// SessionDir is where the engine keeps its scan reports. Without root that is in the engine's directory for the user;
+// should there be several, after the user was renamed, it is the one in use.
+func (m Engine) SessionDir() (string, error) {
+	if os.Geteuid() == 0 {
+		return filepath.Join(m.dir(), "sess"), nil
+	}
+	found, err := filepath.Glob(filepath.Join(m.dir(), "pub", "*", "sess"))
+	if err != nil {
+		return "", err
+	}
+	var dir string
+	var used time.Time
+	for _, d := range found {
+		if st, err := os.Stat(d); err == nil && st.IsDir() && (dir == "" || st.ModTime().After(used)) {
+			dir, used = d, st.ModTime()
+		}
+	}
+	if dir == "" {
+		return "", fs.ErrNotExist
+	}
+	return dir, nil
+}
+
+var (
+	signatureType   = regexp.MustCompile(`\{(HEX|MD5|SHA256|CAV|YARA|CSIG)\}`)
+	signatureNumber = regexp.MustCompile(`\.[0-9]+$`)
+)
+
+// HasCleaner reports whether the engine has a rule that removes what the signature stands for. It has one for a few
+// signatures only.
+func (m Engine) HasCleaner(signature string) bool {
+	name := signatureType.ReplaceAllLiteralString(signature, "")
+	name = signatureNumber.ReplaceAllLiteralString(name, "")
+	if name == "" || strings.Contains(name, "/") {
+		return false
+	}
+	for _, rule := range []string{name, "custom." + name} {
+		if st, err := os.Stat(filepath.Join(m.dir(), "clean", rule)); err == nil && st.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
 
 // IgnoreListFile is the engine's list of paths left out of every scan, one per line.
 func (m Engine) IgnoreListFile() string { return filepath.Join(m.dir(), "ignore_paths") }

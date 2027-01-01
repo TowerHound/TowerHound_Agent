@@ -181,15 +181,29 @@ func isJSONArray(r json.RawMessage) bool {
 
 // Hit is the part of a report hit the command executor needs to describe what an action changed.
 type Hit struct {
-	File           string `json:"file"`
+	File           string `json:"file"` // as in the documents for the API: invalid UTF-8 is replaced
 	Signature      string `json:"signature"`
 	Quarantined    bool   `json:"quarantined"`
 	QuarantinePath string `json:"quarantine_path"`
+	// Name is File as it is on the disk. File names are bytes, which JSON cannot carry.
+	Name string `json:"-"`
 }
 
 // ReadHits returns the hits of a finished scan (`scanner --json-report <SCANID>`).
 func ReadHits(ctx context.Context, r Runner, scanID string) ([]Hit, error) {
-	rep, err := ReadReport(ctx, r, scanID)
+	if !ValidScanID(scanID) {
+		return nil, errors.New("scanner: invalid SCANID")
+	}
+	out, err := r.Run(ctx, "--json-report", scanID)
+	if err != nil {
+		return nil, err
+	}
+	// Each byte becomes the character with its number and is turned back after decoding.
+	chars := make([]rune, len(out))
+	for i, b := range out {
+		chars[i] = rune(b)
+	}
+	rep, err := ParseReport([]byte(string(chars)), scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -201,5 +215,28 @@ func ReadHits(ctx context.Context, r Runner, scanID string) ([]Hit, error) {
 	if err := json.Unmarshal(rep.Raw, &v); err != nil || len(v.Reports) != 1 {
 		return nil, fmt.Errorf("scanner: could not decode hits of %s", scanID)
 	}
-	return v.Reports[0].Hits, nil
+	hits := v.Reports[0].Hits
+	for i := range hits {
+		h := &hits[i]
+		h.Name = fromChars(h.File)
+		h.File, h.Signature = Printable(h.Name), Printable(fromChars(h.Signature))
+		h.QuarantinePath = fromChars(h.QuarantinePath)
+	}
+	return hits, nil
 }
+
+func fromChars(s string) string {
+	b := make([]byte, 0, len(s))
+	for _, c := range s {
+		if c > 0xff { // only from a \u escape
+			b = utf8.AppendRune(b, c)
+		} else {
+			b = append(b, byte(c))
+		}
+	}
+	return string(b)
+}
+
+// Printable replaces invalid UTF-8 in a path the way ExtractJSON does in a whole document, which makes it the path the
+// API knows the file by.
+func Printable(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }

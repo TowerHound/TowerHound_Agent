@@ -31,9 +31,10 @@ type Validated struct {
 	Argv []string
 	// Path is the resolved path passed to the scanner engine for scan actions (trailing /).
 	Path string
-	// ScanID is the scan the action applies to (kill, quarantine, clean).
+	// ScanID is the scan to stop (kill), or the one whose report has the file (quarantine, clean).
 	ScanID string
-	// File is the original location of the file being restored (restore).
+	// File is the one file the action applies to (quarantine, clean), or the original location of the file being restored
+	// (restore).
 	File string
 	// Firewall is the rule set of firewall_apply; Revision the target of firewall_confirm / firewall_rollback.
 	Firewall *firewall.Spec
@@ -108,19 +109,30 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 		}
 		return &Validated{Action: p.Action, Path: real, Argv: []string{"scanner", "-b", "-r", real, strconv.Itoa(*a.Days)}}, nil
 
-	case policy.Kill, policy.Quarantine, policy.Clean:
+	case policy.Kill:
 		var a struct {
 			ScanID *string `json:"scan_id"`
 		}
 		if err := strictDecode(p.Args, &a); err != nil || a.ScanID == nil || !scanner.ValidScanID(*a.ScanID) {
 			return nil, reject(CodeInvalidArgs, "expected args {scan_id: SCANID}")
 		}
-		argv := map[string][]string{
-			policy.Kill:       {"scanner", "--kill", *a.ScanID},
-			policy.Quarantine: {"scanner", "-q", *a.ScanID},
-			policy.Clean:      {"scanner", "-co", "quarantine_clean=1", "-n", *a.ScanID},
-		}[p.Action]
-		return &Validated{Action: p.Action, Argv: argv, ScanID: *a.ScanID}, nil
+		return &Validated{Action: p.Action, Argv: []string{"scanner", "--kill", *a.ScanID}, ScanID: *a.ScanID}, nil
+
+	case policy.Quarantine, policy.Clean:
+		// Always one file. There is no form for all files of a scan: each of them needs a decision of its own.
+		var a struct {
+			FindingID *string `json:"finding_id"`
+			ScanID    *string `json:"scan_id"`
+			File      *string `json:"file"`
+		}
+		if err := strictDecode(p.Args, &a); err != nil || a.FindingID == nil || a.ScanID == nil || a.File == nil ||
+			!ulid.Valid(*a.FindingID) || !scanner.ValidScanID(*a.ScanID) {
+			return nil, reject(CodeInvalidArgs, "expected args {finding_id, scan_id, file}")
+		}
+		if !strings.HasPrefix(*a.File, "/") || len(*a.File) > 4096 || hasControl(*a.File) {
+			return nil, reject(CodeInvalidArgs, "file must be an absolute path without control characters")
+		}
+		return &Validated{Action: p.Action, Argv: fileArgv(p.Action, listName(p.ID)), ScanID: *a.ScanID, File: *a.File}, nil
 
 	case policy.Restore:
 		var a struct {
@@ -135,7 +147,11 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 		if rj != nil {
 			return nil, rj
 		}
-		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}, File: *a.File}, nil
+		orig, err := readInfoPath(c.Root + qp + ".info") // as it is on the disk
+		if err != nil {
+			return nil, reject(CodeInvalidArgs, "could not read %s.info", filepath.Base(qp))
+		}
+		return &Validated{Action: p.Action, Argv: []string{"scanner", "-s", qp}, File: orig}, nil
 
 	case policy.FirewallApply:
 		spec, err := firewall.ParseSpec(p.Args)
@@ -284,6 +300,9 @@ func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection)
 	if err != nil {
 		return "", reject(CodeInvalidArgs, "quarantine directory does not exist")
 	}
+	if strings.ContainsRune(quarantinePath, utf8.RuneError) && filepath.Dir(quarantinePath) == filepath.Clean(filepath.Join(c.scannerDir(), "quarantine")) {
+		quarantinePath = c.quarantineName(qdir, filepath.Base(quarantinePath))
+	}
 	real, err := c.realpath(quarantinePath)
 	if err != nil || filepath.Dir(real) != qdir {
 		return "", reject(CodeInvalidArgs, "quarantine_path is not in the quarantine directory")
@@ -295,10 +314,27 @@ func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection)
 	if err != nil {
 		return "", reject(CodeInvalidArgs, "could not read %s.info", filepath.Base(real))
 	}
-	if orig != file {
+	if orig != file && scanner.Printable(orig) != file {
 		return "", reject(CodeInvalidArgs, "original path in .info does not match args.file")
 	}
 	return real, nil
+}
+
+// quarantineName returns the path of the one quarantine file the API knows by this name. The bytes of a name that are not
+// UTF-8 do not reach the API (scanner.Printable).
+func (c Checker) quarantineName(qdir, name string) string {
+	entries, _ := os.ReadDir(c.Root + qdir)
+	found := name
+	for _, e := range entries {
+		if scanner.Printable(e.Name()) != name {
+			continue
+		}
+		if found != name {
+			return filepath.Join(qdir, name) // ambiguous
+		}
+		found = e.Name()
+	}
+	return filepath.Join(qdir, found)
 }
 
 func (c Checker) scannerDir() string {

@@ -135,18 +135,47 @@ func TestCheckActionsPolicyAndArgv(t *testing.T) {
 
 	check := func(c Checker, action string, args any) (*Validated, *Rejection) {
 		b, _ := json.Marshal(args)
-		return c.Check(&Payload{V: 1, Action: action, Args: b})
+		return c.Check(&Payload{V: 1, ID: "01JF9A2C4E6G8J0K2M4P6R8T0V", Action: action, Args: b})
 	}
 	sid := map[string]any{"scan_id": "261205-2034.1737497"}
+	one := func(change map[string]any) map[string]any {
+		a := map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "scan_id": "261205-2034.1737497", "file": "/home/alice/a b.php"}
+		for k, v := range change {
+			if a[k] = v; v == nil {
+				delete(a, k)
+			}
+		}
+		return a
+	}
 
-	if _, rj := check(mon, "quarantine", sid); rj == nil || rj.Code != CodePolicyDenied {
+	if _, rj := check(mon, "quarantine", one(nil)); rj == nil || rj.Code != CodePolicyDenied {
 		t.Fatalf("quarantine in monitor mode: %v", rj)
 	}
-	if v, rj := check(m, "quarantine", sid); rj != nil || !slices.Equal(v.Argv, []string{"scanner", "-q", "261205-2034.1737497"}) {
+	if v, rj := check(m, "quarantine", one(nil)); rj != nil || v.File != "/home/alice/a b.php" || v.ScanID != "261205-2034.1737497" ||
+		!slices.Equal(v.Argv, []string{"scanner", "-co", "quarantine_clean=0", "-q", "towerhound.01JF9A2C4E6G8J0K2M4P6R8T0V"}) {
 		t.Fatalf("managed quarantine: %v %v", v, rj)
 	}
-	if v, rj := check(m, "clean", sid); rj != nil || !slices.Equal(v.Argv, []string{"scanner", "-co", "quarantine_clean=1", "-n", "261205-2034.1737497"}) {
+	if v, rj := check(m, "clean", one(nil)); rj != nil || v.File != "/home/alice/a b.php" ||
+		!slices.Equal(v.Argv, []string{"scanner", "-co", "quarantine_hits=1,quarantine_clean=1", "-n", "towerhound.01JF9A2C4E6G8J0K2M4P6R8T0V"}) {
 		t.Fatalf("clean: %v %v", v, rj)
+	}
+	for _, action := range []string{"quarantine", "clean"} {
+		for name, args := range map[string]any{
+			"all files of a scan": sid,
+			"no file":             one(map[string]any{"file": nil}),
+			"no scan":             one(map[string]any{"scan_id": nil}),
+			"no finding":          one(map[string]any{"finding_id": nil}),
+			"bad finding":         one(map[string]any{"finding_id": "x"}),
+			"bad scan":            one(map[string]any{"scan_id": "../x"}),
+			"relative file":       one(map[string]any{"file": "a.php"}),
+			"two lines":           one(map[string]any{"file": "/home/alice/a.php\n{HEX}x\t/etc/passwd"}),
+			"tab":                 one(map[string]any{"file": "/home/alice/a\tb.php"}),
+			"several files":       one(map[string]any{"files": []string{"/home/alice/a.php"}}),
+		} {
+			if _, rj := check(m, action, args); rj == nil || rj.Code != CodeInvalidArgs {
+				t.Errorf("%s with %s: %v, want %s", action, name, rj, CodeInvalidArgs)
+			}
+		}
 	}
 	if v, rj := check(mon, "kill", sid); rj != nil || !slices.Equal(v.Argv, []string{"scanner", "--kill", "261205-2034.1737497"}) {
 		t.Fatalf("kill must be permitted in monitor mode: %v %v", v, rj)
@@ -274,5 +303,35 @@ func TestRestoreTarget(t *testing.T) {
 	}
 	if _, rj := c.RestoreTarget(orig, "/usr/local/towerhound/scanner/quarantine/../../../../tmp/evil"); rj == nil {
 		t.Fatal("escaped quarantine with ../")
+	}
+}
+
+// Names with bytes that are not UTF-8 are known to the API in their printable form only.
+func TestRestoreTargetWithUnprintableName(t *testing.T) {
+	root := t.TempDir()
+	dir := "/usr/local/towerhound/scanner/quarantine/"
+	mkdirs(t, root, dir)
+	add := func(name, orig string) {
+		os.WriteFile(filepath.Join(root, dir, name), []byte("x"), 0o600)
+		os.WriteFile(filepath.Join(root, dir, name+".info"), []byte("a:b:644:1:h:1:1:1:"+orig+"\n"), 0o600)
+	}
+	add("caf\xe9.php.12", "/home/alice/caf\xe9.php")
+	add("plain.php.13", "/home/alice/plain.php")
+	c := Checker{Root: root, ScannerDir: "/usr/local/towerhound/scanner"}
+	args, _ := json.Marshal(map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "file": "/home/alice/caf\uFFFD.php", "quarantine_path": dir + "caf\uFFFD.php.12"})
+	restore := func() (*Validated, *Rejection) {
+		pol, _ := policy.Parse([]byte(`mode = "managed"`))
+		c.Policy = pol
+		return c.Check(&Payload{V: 1, Action: "restore", Args: args})
+	}
+	if v, rj := restore(); rj != nil || v.File != "/home/alice/caf\xe9.php" || v.Argv[2] != dir+"caf\xe9.php.12" {
+		t.Fatalf("%+v %v", v, rj)
+	}
+	if _, rj := c.RestoreTarget("/home/alice/other\uFFFD.php", dir+"caf\uFFFD.php.12"); rj == nil {
+		t.Fatal("accepted for another file")
+	}
+	add("caf\xe8.php.12", "/home/alice/caf\xe8.php")
+	if _, rj := restore(); rj == nil {
+		t.Fatal("accepted although two files have this name")
 	}
 }
