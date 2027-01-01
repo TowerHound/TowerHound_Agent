@@ -610,9 +610,24 @@ func TestMemoryMapLimits(t *testing.T) {
 		put(t, root, "/proc/"+pid+"/cgroup", "0::/system.slice/"+unit+".service\n")
 		put(t, root, "/proc/"+pid+"/maps", map[string]string{"10": gone, "11": strings.Repeat("7f0-7f1 r--p 0 08:01 1 /x\n", 100), "12": gone, "13": strings.Repeat("7f0-7f1 r--p 0 08:01 1 /x\n", 100)}[pid])
 	}
-	old, skipped := oldServices(root, func(string) bool { return true }, 1000, later)
+	old, skipped := oldServices(root, func(string) bool { return true }, 1000, time.Minute, time.Minute)
 	if !slices.Equal(old, []string{"a.service", "b.service"}) || !slices.Equal(skipped, []string{"c.service"}) {
 		t.Errorf("%q %q", old, skipped)
+	}
+
+	// Many long maps in one service do not keep the others from being read.
+	root = t.TempDir()
+	long = strings.Repeat("7f0-7f1 r--p 0 08:01 1 /x\n", 400_000)
+	for _, pid := range []string{"10", "11", "12", "13", "14", "15"} {
+		put(t, root, "/proc/"+pid+"/cgroup", "0::/system.slice/site.service\n")
+		put(t, root, "/proc/"+pid+"/maps", long)
+	}
+	put(t, root, "/proc/20/cgroup", "0::/system.slice/nginx.service\n")
+	put(t, root, "/proc/20/maps", gone)
+	started := time.Now()
+	old, skipped = oldServices(root, func(string) bool { return true }, maxMapBytes, 5*time.Millisecond, time.Minute)
+	if !slices.Equal(old, []string{"nginx.service"}) || !slices.Equal(skipped, []string{"site.service"}) || time.Since(started) > 5*time.Second {
+		t.Errorf("%q %q after %s", old, skipped, time.Since(started))
 	}
 }
 

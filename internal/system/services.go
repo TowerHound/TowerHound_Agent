@@ -22,7 +22,9 @@ var programDirs = []string{"/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/opt
 const (
 	maxMapLine  = 8 << 10 // longer than any path of a package
 	maxMapBytes = 32 << 20
-	maxMapsTime = 10 * time.Second // for all processes
+	// The processes of one service cannot use up the time of the others.
+	maxUnitTime = 2 * time.Second
+	maxMapsTime = 20 * time.Second // for all services
 )
 
 var errMapLimit = errors.New("the memory map is too long")
@@ -31,11 +33,13 @@ var errMapLimit = errors.New("the memory map is too long")
 // because an update replaced it. Processes outside these units are not looked at. skipped are the units with a process whose
 // map was over a limit: they may run old code as well.
 func OldServices(root string, wanted func(unit string) bool) (old, skipped []string) {
-	return oldServices(root, wanted, maxMapBytes, time.Now().Add(maxMapsTime))
+	return oldServices(root, wanted, maxMapBytes, maxUnitTime, maxMapsTime)
 }
 
-func oldServices(root string, wanted func(unit string) bool, maxBytes int64, deadline time.Time) (old, skipped []string) {
+func oldServices(root string, wanted func(unit string) bool, maxBytes int64, unitTime, allTime time.Duration) (old, skipped []string) {
 	old = []string{}
+	left := map[string]time.Duration{} // time left per unit
+	end := time.Now().Add(allTime)
 	procs, _ := filepath.Glob(root + "/proc/[0-9]*")
 	lines := bufio.NewReaderSize(nil, maxMapLine)
 	for _, dir := range procs {
@@ -50,9 +54,18 @@ func oldServices(root string, wanted func(unit string) bool, maxBytes int64, dea
 		if err != nil {
 			continue // it has ended
 		}
+		if _, ok := left[unit]; !ok {
+			left[unit] = unitTime
+		}
+		started := time.Now()
+		deadline := started.Add(left[unit])
+		if deadline.After(end) {
+			deadline = end
+		}
 		lines.Reset(f)
 		found, err := usesOldCode(lines, maxBytes, deadline)
 		f.Close()
+		left[unit] -= time.Since(started)
 		if found {
 			old = append(old, unit)
 		} else if errors.Is(err, errMapLimit) && !slices.Contains(skipped, unit) {
