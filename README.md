@@ -571,9 +571,19 @@ never run twice.
   best-effort disk priority, and under systemd 232 or newer the scope has `CPUWeight=10` and `IOWeight=10` (a normal
   service has 100). A scan still uses the CPU nobody else wants; the number of workers stays the engine's own setting.
   The other commands keep the normal priority.
-- The engine's own daily scan gets the same: at start and on `scanner ensure` the agent writes a marked block to the
-  file the engine keeps for settings of its daily job. Other lines in that file stay as they are. The block stays if the
-  agent is removed and the engine is kept. In user mode the daily job itself starts its scan with low priority.
+- The engine's own daily scan gets the same: at start, every 6 hours and on `scanner ensure` the agent writes a marked
+  block to the file the engine keeps for settings of its daily job. Other lines in that file stay as they are. The block
+  stays if the agent is removed and the engine is kept. In user mode the daily job itself starts its scan with low
+  priority.
+- **A file in the quarantine stays there until somebody decides about it.** The engine's daily job would delete it after
+  21 days; the same block keeps it from doing so, also while the agent is stopped. Temporary files and scan reports are
+  still deleted after that time (or the number of days set on the server). In user mode the job never touched the
+  quarantine.
+- `quarantine` and `clean` need the report of the scan, and a file can wait longer than 21 days for a decision. Every 6
+  hours the agent therefore renews the modification time of the reports that are still needed: for each detected file
+  that is in its place or in the quarantine the latest report that has it. If the agent does not run for weeks, such a
+  report can be deleted; the command then answers `not_in_report` and the file has to be scanned again.
+- `restore` of a file that is not in the quarantine any more runs nothing and answers `missing`.
 - `quarantine` and `clean` are about **one file**. The command names it and the scan that detected it; a file the report
   of that scan does not have is refused (`not_in_report`), so the API cannot make the agent touch any other file. The
   engine itself only knows "all files of a scan", so the agent writes a list with this one file for it and removes the

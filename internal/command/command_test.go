@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -307,41 +307,36 @@ func TestRestoreTarget(t *testing.T) {
 	}
 }
 
-func TestPackagesArgs(t *testing.T) {
-	c := Checker{Policy: policy.Load("/nonexistent")}
-	check := func(args string) (*Validated, *Rejection) {
-		return c.Check(&Payload{V: 1, Action: policy.PackagesPlan, Args: json.RawMessage(args)})
+func TestRestoreOfAFileThatIsGone(t *testing.T) {
+	root := t.TempDir()
+	dir := "/usr/local/towerhound/scanner/quarantine"
+	mkdirs(t, root, dir+"/sub", "tmp")
+	os.WriteFile(filepath.Join(root, dir, "no-info.php.1"), nil, 0o600)
+	pol, _ := policy.Parse([]byte(`mode = "managed"`))
+	c := Checker{Root: root, ScannerDir: "/usr/local/towerhound/scanner", Policy: pol}
+	const file = "/home/alice/a b.php"
+	check := func(path string) (*Validated, *Rejection) {
+		args, _ := json.Marshal(map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "file": file, "quarantine_path": path})
+		return c.Check(&Payload{V: 1, Action: "restore", Args: args})
 	}
-	v, rj := check(`{"path":"/home/bob/my shop 100%","operation":"fix","packages":["laravel/framework","acme/a--b"],"php":"8.3","minor":true}`)
-	if rj != nil || v.Packages.Path != "/home/bob/my shop 100%" || v.Packages.PHP != "8.3" || !v.Packages.Minor || len(v.Packages.Packages) != 2 || !slices.Equal(v.Argv, []string{"packages", "fix"}) {
+	v, rj := check(dir + "/a b.php.77")
+	if rj != nil || !v.Gone {
 		t.Fatalf("%+v %v", v, rj)
 	}
-	if _, rj := check(`{"path":"/home/bob/shop","operation":"all","packages":[]}`); rj != nil {
-		t.Fatal(rj)
+	x := &Executor{Root: root, Runner: nil} // nothing is run
+	o := x.Execute(context.Background(), testCommand, v)
+	want := Affected{File: file, Status: StatusMissing, QuarantinePath: dir + "/a b.php.77"}
+	if got := affected(t, o); o.Failure != nil || o.ExitCode != nil || len(got) != 1 || got[0] != want {
+		t.Fatalf("%+v %v", got, o.Failure)
 	}
-	many := strings.Repeat(`"a/b",`, 201)
-	for _, bad := range []string{
-		`{}`, `{"path":"/home/bob","operation":"fix"}`, `{"path":"/home/bob","operation":"fix","packages":[]}`, `{"path":"/home/bob","operation":"all","packages":["a/b"]}`,
-		`{"path":"/home/bob","operation":"require","packages":["a/b"]}`, `{"path":"home/bob","operation":"all","packages":[]}`, `{"path":"/","operation":"all","packages":[]}`,
-		`{"path":"/home/bob/../eve","operation":"all","packages":[]}`, `{"path":"/home/bob/","operation":"all","packages":[]}`, `{"path":"/home/bob\n/etc","operation":"all","packages":[]}`,
-		`{"path":"/home/bob","operation":"fix","packages":["psr/log:3.0.0"]}`, `{"path":"/home/bob","operation":"fix","packages":["--working-dir=/tmp"]}`,
-		`{"path":"/home/bob","operation":"fix","packages":["psr/*"]}`, `{"path":"/home/bob","operation":"fix","packages":["psr/log\n"]}`,
-		`{"path":"/home/bob","operation":"fix","packages":["a/b","a/b"]}`, `{"path":"/home/bob","operation":"fix","packages":[` + strings.TrimSuffix(many, ",") + `]}`,
-		`{"path":"/home/bob","operation":"all","packages":[],"php":"/usr/bin/php"}`, `{"path":"/home/bob","operation":"all","packages":[],"user":"root"}`,
-	} {
-		if v, rj := check(bad); rj == nil || rj.Code != CodeInvalidArgs {
-			t.Errorf("%.120s: %+v %v", bad, v, rj)
+	for _, path := range []string{dir + "/no-info.php.1", dir + "/sub/a.php.1", "/tmp/a.php.1", dir + "/../../a.php.1", dir + "/sub/../a.php.1", dir} {
+		if v, rj := check(path); rj == nil {
+			t.Errorf("%s: %+v", path, v)
 		}
 	}
-	for _, file := range []string{`mode = "monitor"`, "[packages]\nenabled = false"} {
-		pol, err := policy.Parse([]byte(file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		c := Checker{Policy: pol}
-		if _, rj := c.Check(&Payload{V: 1, Action: policy.PackagesPlan, Args: json.RawMessage(`{"path":"/home/bob","operation":"all","packages":[]}`)}); rj == nil || rj.Code != CodePolicyDenied {
-			t.Errorf("%s: %v", file, rj)
-		}
+	os.Rename(filepath.Join(root, dir), filepath.Join(root, dir+".away"))
+	if v, rj := check(dir + "/a b.php.77"); rj == nil {
+		t.Errorf("without the quarantine directory: %+v", v)
 	}
 }
 

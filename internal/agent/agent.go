@@ -248,18 +248,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	} else if added {
 		a.Log.Info("scanner engine directory excluded from scans", "file", a.Engine.IgnoreListFile())
 	}
-	if changed, err := lowerDailyScan(a.Engine); err != nil {
-		a.Log.Warn("could not lower the priority of the daily scan", "err", err)
-	} else if changed {
-		a.Log.Info("the daily scan now runs with low priority")
-	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	a.cancel = cancel
 	defer cancel(nil)
 	a.Log.Info("agent started", "version", version.Version, "agent_id", a.Config.AgentID, "api_url", a.Config.APIURL)
 
-	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop, a.realtimeLoop}
+	loops := []func(context.Context){a.heartbeatLoop, a.commandLoop, a.collectLoop, a.metricsSampleLoop, a.metricsSendLoop, a.trafficLoop, a.appsLoop, a.sshLoop, a.realtimeLoop, a.scannerCareLoop}
 	if a.Firewall != nil {
 		a.Firewall.Startup(ctx)
 		loops = append(loops, a.firewallLoop, a.ipListLoop)
