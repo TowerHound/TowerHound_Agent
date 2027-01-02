@@ -15,6 +15,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/fsutil"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
 	"github.com/TowerHound/TowerHound_Agent/internal/realtime"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 )
 
 // ---- real-time protection (protocol §22) ----
@@ -221,7 +222,9 @@ func (a *Agent) realtimeInfo() *api.RealtimeInfo {
 	for _, u := range st.Unwatched[:min(len(st.Unwatched), maxRealtimeUnwatch)] {
 		info.Unwatched = append(info.Unwatched, api.RealtimeUnwatched{Path: u.Path, Reason: u.Reason})
 	}
-	info.Unrecorded = st.Unrecorded
+	for _, f := range st.Unrecorded {
+		info.Unrecorded = append(info.Unrecorded, scanner.Printable(f))
+	}
 	return info
 }
 

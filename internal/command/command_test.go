@@ -14,6 +14,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/api"
 	"github.com/TowerHound/TowerHound_Agent/internal/policy"
+	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/trust"
 )
 
@@ -342,30 +343,57 @@ func TestRestoreOfAFileThatIsGone(t *testing.T) {
 
 // Names with bytes that are not UTF-8 are known to the API in their printable form only.
 func TestRestoreTargetWithUnprintableName(t *testing.T) {
+	const site, quarantine = "/home/alice/", "/usr/local/towerhound/scanner/quarantine/"
 	root := t.TempDir()
-	dir := "/usr/local/towerhound/scanner/quarantine/"
-	mkdirs(t, root, dir)
+	mkdirs(t, root, quarantine)
 	add := func(name, orig string) {
-		os.WriteFile(filepath.Join(root, dir, name), []byte("x"), 0o600)
-		os.WriteFile(filepath.Join(root, dir, name+".info"), []byte("a:b:644:1:h:1:1:1:"+orig+"\n"), 0o600)
+		os.WriteFile(filepath.Join(root, quarantine, name), []byte("x"), 0o600)
+		os.WriteFile(filepath.Join(root, quarantine, name+".info"), []byte("a:b:644:1:h:1:1:1:"+orig+"\n"), 0o600)
 	}
-	add("caf\xe9.php.12", "/home/alice/caf\xe9.php")
-	add("plain.php.13", "/home/alice/plain.php")
-	c := Checker{Root: root, ScannerDir: "/usr/local/towerhound/scanner"}
-	args, _ := json.Marshal(map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "file": "/home/alice/caf\uFFFD.php", "quarantine_path": dir + "caf\uFFFD.php.12"})
-	restore := func() (*Validated, *Rejection) {
-		pol, _ := policy.Parse([]byte(`mode = "managed"`))
-		c.Policy = pol
+	// The last one is valid: its name has the characters that stand for the byte in the first one.
+	names := []string{"caf\xe9.php", "caf\xe8.php", "caf\xe9\xe8.php", `caf\xE9.php`}
+	for _, n := range names {
+		add(n+".12", site+n)
+	}
+	pol, _ := policy.Parse([]byte(`mode = "managed"`))
+	c := Checker{Root: root, ScannerDir: "/usr/local/towerhound/scanner", Policy: pol}
+	restore := func(file, quarantined string) (*Validated, *Rejection) {
+		args, _ := json.Marshal(map[string]any{"finding_id": "01JF9A2C4E6G8J0K2M4P6R8T0W", "file": file, "quarantine_path": quarantined})
 		return c.Check(&Payload{V: 1, Action: "restore", Args: args})
 	}
-	if v, rj := restore(); rj != nil || v.File != "/home/alice/caf\xe9.php" || v.Argv[2] != dir+"caf\xe9.php.12" {
-		t.Fatalf("%+v %v", v, rj)
+	for _, n := range names {
+		v, rj := restore(scanner.Printable(site+n), scanner.Printable(quarantine+n+".12"))
+		if rj != nil || v.File != site+n || v.Argv[2] != quarantine+n+".12" {
+			t.Errorf("%q: %+v %v", n, v, rj)
+		}
 	}
-	if _, rj := c.RestoreTarget("/home/alice/other\uFFFD.php", dir+"caf\uFFFD.php.12"); rj == nil {
-		t.Fatal("accepted for another file")
+	if v, rj := restore(scanner.Printable(site+names[1]), scanner.Printable(quarantine+names[0]+".12")); rj == nil {
+		t.Errorf("accepted for another file: %+v", v)
 	}
-	add("caf\xe8.php.12", "/home/alice/caf\xe8.php")
-	if _, rj := restore(); rj == nil {
-		t.Fatal("accepted although two files have this name")
+
+	// Records from agents that wrote U+FFFD.
+	if v, rj := restore(site+"caf\uFFFD.php", quarantine+"caf\uFFFD.php.12"); rj == nil {
+		t.Errorf("accepted although several files have this name: %+v", v)
+	}
+	add("old\xe9.php.12", site+"old\xe9.php")
+	if v, rj := restore(site+"old\uFFFD.php", quarantine+"old\uFFFD.php.12"); rj != nil || v.File != site+"old\xe9.php" || v.Argv[2] != quarantine+"old\xe9.php.12" {
+		t.Errorf("%+v %v", v, rj)
+	}
+	if v, rj := restore(site+"other\uFFFD.php", quarantine+"old\uFFFD.php.12"); rj == nil {
+		t.Errorf("accepted for another file: %+v", v)
+	}
+	add(`lit\xE9.php.12`, site+`lit\xE9.php`) // valid UTF-8, sent as it was
+	if v, rj := restore(site+`lit\xE9.php`, quarantine+`lit\xE9.php.12`); rj != nil || v.File != site+`lit\xE9.php` {
+		t.Errorf("%+v %v", v, rj)
+	}
+
+	// What stands for a byte never leads out of the quarantine.
+	os.WriteFile(filepath.Join(root, "evil\xe9.php"), []byte("x"), 0o600)
+	os.WriteFile(filepath.Join(root, "evil\xe9.php.info"), []byte("a:b:644:1:h:1:1:1:/home/alice/evil\xe9.php\n"), 0o600)
+	os.Symlink(filepath.Join(root, "evil\xe9.php"), filepath.Join(root, quarantine, "link\xe9.php.12"))
+	for _, q := range []string{`/evil\xE9.php`, quarantine + `../../../../../evil\xE9.php`, quarantine + `\x2E\x2E\x2F\x2E\x2E\x2Fevil\xE9.php`, quarantine + `link\xE9.php.12`} {
+		if v, rj := restore(site+`evil\xE9.php`, q); rj == nil && !v.Gone {
+			t.Errorf("accepted %s: %+v", q, v)
+		}
 	}
 }

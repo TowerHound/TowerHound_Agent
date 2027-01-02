@@ -50,6 +50,7 @@ type fileRun struct {
 	id         string
 	heading    string   // first line of a report, which tells the engine its format
 	name       string   // path on the disk
+	shown      string   // path in the command, by which the API knows the file
 	signatures []string // all that the report has for the file
 	runs       int
 	output     strings.Builder
@@ -63,14 +64,18 @@ func (x *Executor) treatFile(ctx context.Context, id string, v *Validated) Outco
 	if err != nil {
 		return Outcome{Failure: reject(CodeNotInReport, "could not read the report of scan %s; scan the file again", v.ScanID)}
 	}
-	f := &fileRun{Executor: x, id: id}
+	f := &fileRun{Executor: x, id: id, shown: v.File}
+	same := func(h scanner.Hit) bool { return h.File == v.File }
+	if !slices.ContainsFunc(hits, same) {
+		same = func(h scanner.Hit) bool { return scanner.KnownAs(h.Name, v.File) }
+	}
 	var inQuarantine string // moved by the scan itself
 	for _, h := range hits {
-		if h.File != v.File {
+		if !same(h) {
 			continue
 		}
 		if f.name != "" && f.name != h.Name {
-			return Outcome{Failure: reject(CodeNotInReport, "scan %s has several files whose names differ only in bytes that are not UTF-8", v.ScanID)}
+			return Outcome{Failure: reject(CodeNotInReport, "scan %s has several files with this name, which differ in bytes that are not UTF-8; scan them again", v.ScanID)}
 		}
 		f.name = h.Name
 		if !slices.Contains(f.signatures, h.Signature) {
@@ -306,7 +311,7 @@ func (f *fileRun) say(s string) { f.output.WriteString(s + "\n") }
 func (f *fileRun) outcome(status, quarantinePath string, failure *Rejection) Outcome {
 	items := make([]Affected, 0, len(f.signatures))
 	for _, s := range f.signatures {
-		items = append(items, Affected{File: scanner.Printable(f.name), Signature: s, Status: status, QuarantinePath: scanner.Printable(quarantinePath)})
+		items = append(items, Affected{File: f.shown, Signature: s, Status: status, QuarantinePath: scanner.Printable(quarantinePath)})
 	}
 	tail := &tailBuffer{max: MaxOutput}
 	_, _ = tail.Write([]byte(f.output.String()))

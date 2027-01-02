@@ -190,19 +190,36 @@ func TestOnlyDetectedFilesAreTreated(t *testing.T) {
 
 func TestFileNamesThatAreNotUTF8(t *testing.T) {
 	x, dir, web := site(t)
-	name := web + "/caf\xe9.php"
-	os.WriteFile(name, []byte("evil code"), 0o644)
-	raw := `{"schema_version":"1.0","reports":[{"scan_id":"` + testScan + `","hits":[{"file":"` + name + `","signature":"{HEX}php.evil.1"}%s]}]}`
-	os.WriteFile(filepath.Join(dir, "report.json"), fmt.Appendf(nil, raw, `,{"file":"`+web+"/caf\xe8.php"+`","signature":"{HEX}php.evil.1"}`), 0o644)
+	names := []string{"caf\xe9.php", "caf\xe8.php", `caf\xE9.php`}
+	var hits []string
+	for _, n := range names {
+		os.WriteFile(filepath.Join(web, n), []byte("evil code"), 0o644)
+		hits = append(hits, `{"file":"`+web+"/"+strings.ReplaceAll(n, `\`, `\\`)+`","signature":"{HEX}php.evil.1"}`)
+	}
+	report := func(hits ...string) {
+		os.WriteFile(filepath.Join(dir, "report.json"), []byte(`{"schema_version":"1.0","reports":[{"scan_id":"`+testScan+`","hits":[`+strings.Join(hits, ",")+`]}]}`), 0o644)
+	}
+	quarantined := func(shown, name string) {
+		t.Helper()
+		o := treat(x, policy.Quarantine, web+"/"+shown)
+		// The API looks the file up by the name it sent.
+		want := Affected{File: web + "/" + shown, Signature: "{HEX}php.evil.1", Status: StatusQuarantined, QuarantinePath: scanner.Printable(dir + "/quarantine/" + name + ".77")}
+		if got := affected(t, o); o.Failure != nil || len(got) != 1 || got[0] != want || read(filepath.Join(web, name)) != "-" {
+			t.Fatalf("%s: %v %+v", shown, o.Failure, got)
+		}
+	}
+	report(hits...)
+	// The name an earlier agent reported fits two of them.
 	if o := treat(x, policy.Quarantine, web+"/caf\uFFFD.php"); o.Failure == nil || o.Failure.Code != CodeNotInReport {
 		t.Fatalf("two files with this name: %+v", o)
 	}
-	os.WriteFile(filepath.Join(dir, "report.json"), fmt.Appendf(nil, raw, ""), 0o644)
-	o := treat(x, policy.Quarantine, web+"/caf\uFFFD.php")
-	want := Affected{File: web + "/caf\uFFFD.php", Signature: "{HEX}php.evil.1", Status: StatusQuarantined, QuarantinePath: dir + "/quarantine/caf\uFFFD.php.77"}
-	if got := affected(t, o); o.Failure != nil || len(got) != 1 || got[0] != want || read(name) != "-" {
-		t.Fatalf("%v %+v", o.Failure, got)
+	quarantined(`caf\xE9.php`, names[0])
+	if read(filepath.Join(web, names[1])) != "evil code" || read(filepath.Join(web, names[2])) != "evil code" {
+		t.Fatal("another file was moved")
 	}
+	quarantined(`caf\x5CxE9.php`, names[2])
+	report(hits[1])
+	quarantined("caf\uFFFD.php", names[1])
 }
 
 func TestCleanTreatsOneFileAndKeepsTheOriginal(t *testing.T) {
@@ -301,7 +318,7 @@ func TestOneFileWithInstalledEngine(t *testing.T) {
 	files := map[string]string{
 		"a.php": rule + "echo 1; " + pad, "b.php": rule + "echo 2; " + pad, "c.php": rule + "echo 3; " + pad,
 		"both.php": rule + "$x = 'literal-marker'; " + pad, "plain.php": "<?php $x = 'literal-marker'; " + pad,
-		"caf\xe9 x:y.php": rule + "echo 4; " + pad,
+		"caf\xe9 x:y.php": rule + "echo 4; " + pad, "caf\xe8\xe9 x:y.php": rule + "echo 5; " + pad, `caf\xE9 x:y.php`: rule + "echo 6; " + pad,
 	}
 	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(web, name), []byte(text), 0o640); err != nil {
@@ -353,7 +370,7 @@ func TestOneFileWithInstalledEngine(t *testing.T) {
 		return map[string]any{"scan_id": scan, "file": scanner.Printable(filepath.Join(web, name))}
 	}
 
-	for i, name := range []string{"a.php", "caf\xe9 x:y.php"} {
+	for i, name := range []string{"a.php", "caf\xe9 x:y.php", "caf\xe8\xe9 x:y.php", `caf\xE9 x:y.php`} {
 		got, _ := run(10+2*i, policy.Quarantine, detected(name))
 		if got[0].Status != StatusQuarantined {
 			t.Fatalf("quarantine %q: %+v", name, got)
