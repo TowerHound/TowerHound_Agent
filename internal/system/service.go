@@ -28,6 +28,9 @@ const (
 	// minSystemd is the oldest version that knows every setting of properties.
 	minSystemd = 239
 
+	// ownPIDs is the first version with PrivatePIDs.
+	ownPIDs = 257
+
 	maxAnswer = 16 << 20
 	maxLog    = 16 << 10
 )
@@ -60,6 +63,18 @@ func first(names ...string) string {
 
 var systemdVersion = regexp.MustCompile(`^systemd (\d+)`)
 
+// version returns the version of systemd, 0 if it is not known.
+func (c *Collector) version() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, c.runBin, "--version").Output()
+	version := 0
+	if m := systemdVersion.FindSubmatch(out); m != nil {
+		version, _ = strconv.Atoi(string(m[1]))
+	}
+	return version
+}
+
 // Support tells why this server has no inventory, "" if it can.
 func (c *Collector) Support() string {
 	if Manager("") == "" {
@@ -68,14 +83,7 @@ func (c *Collector) Support() string {
 	if !exists("/run/systemd/system") || c.runBin == "" || c.ctl == "" {
 		return ReasonNoSystemd
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	out, _ := exec.CommandContext(ctx, c.runBin, "--version").Output()
-	version := 0
-	if m := systemdVersion.FindSubmatch(out); m != nil {
-		version, _ = strconv.Atoi(string(m[1]))
-	}
-	if version < minSystemd {
+	if c.version() < minSystemd {
 		return ReasonOldSystemd
 	}
 	return ""
@@ -118,9 +126,18 @@ func passwordFiles(root string) []string {
 	return []string{"InaccessiblePaths=" + strings.Join(files, " ")}
 }
 
-func (c *Collector) args(unit string) []string {
+// otherProcesses returns the property that hides every other process, nil if systemd does not know it. The process is root, and
+// root may end the processes of root without any further right.
+func otherProcesses(systemd int) []string {
+	if systemd < ownPIDs {
+		return nil
+	}
+	return []string{"PrivatePIDs=yes"}
+}
+
+func (c *Collector) args(unit string, systemd int) []string {
 	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound system inventory"}
-	for _, p := range slices.Concat(properties(), passwordFiles("")) {
+	for _, p := range slices.Concat(properties(), passwordFiles(""), otherProcesses(systemd)) {
 		args = append(args, "-p", p)
 	}
 	return append(args, "--", c.exe, WorkerCommand)
@@ -130,12 +147,12 @@ func (c *Collector) args(unit string) []string {
 func (c *Collector) Collect(ctx context.Context, excludeSites []string) (s *Snapshot, log string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, callTime)
 	defer cancel()
-	in, err := json.Marshal(job{ExcludeSites: excludeSites})
+	in, err := json.Marshal(job{ExcludeSites: excludeSites, BootedAt: bootedAt("")})
 	if err != nil {
 		return nil, "", err
 	}
 	unit := "towerhound-system-" + strings.ToLower(ulid.New(time.Now())) + ".service"
-	cmd := exec.CommandContext(ctx, c.runBin, c.args(unit)...)
+	cmd := exec.CommandContext(ctx, c.runBin, c.args(unit, c.version())...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	cmd.Dir = "/"
 	cmd.Stdin = bytes.NewReader(in)

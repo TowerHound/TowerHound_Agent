@@ -31,8 +31,8 @@ func TestOnServer(t *testing.T) {
 		m := map[string]string{}
 		for _, dir := range []string{"/etc", "/boot", "/usr/lib/sysimage", "/var/lib/rpm", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/dnf", "/var/cache", "/var/log", "/var/tmp", "/root"} {
 			_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || strings.HasPrefix(p, "/var/log/journal") || strings.HasPrefix(p, "/var/log/audit") || strings.HasPrefix(p, "/var/log/sa") || strings.HasPrefix(p, "/var/log/sysstat") || p == "/var/log/messages" || p == "/var/log/syslog" {
-					return nil // systemd notes that a unit ran, sysstat its samples
+				if err != nil || strings.HasPrefix(p, "/var/log/journal") || strings.HasPrefix(p, "/var/log/audit") || strings.HasPrefix(p, "/var/log/sa") || strings.HasPrefix(p, "/var/log/sysstat") || p == "/var/log/messages" || p == "/var/log/syslog" || p == "/var/log/cron" {
+					return nil // systemd notes that a unit ran, cron that a job did, sysstat its samples
 				}
 				if st, err := os.Lstat(p); err == nil {
 					s := st.Sys().(*syscall.Stat_t)
@@ -44,10 +44,17 @@ func TestOnServer(t *testing.T) {
 		return m
 	}
 	// The same restrictions around a shell: what must not be read cannot be.
-	args := c.args("towerhound-system-probe.service")
+	args := c.args("towerhound-system-probe.service", c.version())
 	args = append(args[:len(args)-2], "/bin/sh", "-c", `for f in /etc/shadow /etc/ssh/sshd_config /etc/towerhound /var/lib/towerhound /root/.ssh /root/.bashrc; do head -c1 $f 2>/dev/null | grep -q . && echo "$f"; ls $f/* >/dev/null 2>&1 && echo "$f"; done; echo x 2>/dev/null > /etc/probe && echo writable; test -r /etc/passwd && echo end`)
 	if out, err := exec.Command(c.runBin, args...).CombinedOutput(); strings.TrimSpace(string(out)) != "end" {
 		t.Errorf("open to the package managers: %s %v", out, err)
+	}
+	// Nor can it end a process of root, where systemd can prevent that.
+	if c.version() >= ownPIDs {
+		args[len(args)-1] = fmt.Sprintf(`kill -0 %d 2>/dev/null && echo open; echo end`, os.Getpid())
+		if out, err := exec.Command(c.runBin, args...).CombinedOutput(); strings.TrimSpace(string(out)) != "end" {
+			t.Errorf("other processes are within reach: %s %v", out, err)
+		}
 	}
 	before := files()
 	started := time.Now()
@@ -55,6 +62,9 @@ func TestOnServer(t *testing.T) {
 	t.Logf("took %s\n%s", time.Since(started).Round(time.Millisecond), log)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := bootedAt(""); s.Restart.BootedAt != want {
+		t.Errorf("booted at %d, want %d", s.Restart.BootedAt, want)
 	}
 	after := files()
 	for p, v := range after {
