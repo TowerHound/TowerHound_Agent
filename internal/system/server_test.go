@@ -18,10 +18,16 @@ import (
 // built agent, so it only runs where somebody asks for it:
 //
 //	TOWERHOUND_SYSTEM_AGENT=/usr/local/bin/towerhound-agent ./system.test -test.v -test.run TestOnServer
+//
+// It starts itself again as a service like that of the agent: SELinux allows a login more than a service.
 func TestOnServer(t *testing.T) {
 	exe := os.Getenv("TOWERHOUND_SYSTEM_AGENT")
 	if exe == "" || os.Geteuid() != 0 {
 		t.Skip("needs root, systemd and TOWERHOUND_SYSTEM_AGENT")
+	}
+	if os.Getenv("TOWERHOUND_SYSTEM_SERVICE") == "" {
+		asService(t)
+		return
 	}
 	c := NewCollector(exe)
 	if r := c.Support(); r != "" {
@@ -44,16 +50,20 @@ func TestOnServer(t *testing.T) {
 		return m
 	}
 	// The same restrictions around a shell: what must not be read cannot be.
-	args := c.args("towerhound-system-probe.service", c.version())
-	args = append(args[:len(args)-2], "/bin/sh", "-c", `for f in /etc/shadow /etc/ssh/sshd_config /etc/towerhound /var/lib/towerhound /root/.ssh /root/.bashrc; do head -c1 $f 2>/dev/null | grep -q . && echo "$f"; ls $f/* >/dev/null 2>&1 && echo "$f"; done; echo x 2>/dev/null > /etc/probe && echo writable; test -r /etc/passwd && echo end`)
-	if out, err := exec.Command(c.runBin, args...).CombinedOutput(); strings.TrimSpace(string(out)) != "end" {
-		t.Errorf("open to the package managers: %s %v", out, err)
+	probe := func(script string) string {
+		out, log, err := c.run(t.Context(), nil, "/bin/sh", "-c", script)
+		if err != nil {
+			t.Errorf("%s %v", log, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if out := probe(`for f in /etc/shadow /etc/ssh/sshd_config /etc/towerhound /var/lib/towerhound /root/.ssh /root/.bashrc; do head -c1 $f 2>/dev/null | grep -q . && echo "$f"; ls $f/* >/dev/null 2>&1 && echo "$f"; done; echo x 2>/dev/null > /etc/probe && echo writable; test -r /etc/passwd && echo end`); out != "end" {
+		t.Errorf("open to the package managers: %s", out)
 	}
 	// Nor can it end a process of root, where systemd can prevent that.
 	if c.version() >= ownPIDs {
-		args[len(args)-1] = fmt.Sprintf(`kill -0 %d 2>/dev/null && echo open; echo end`, os.Getpid())
-		if out, err := exec.Command(c.runBin, args...).CombinedOutput(); strings.TrimSpace(string(out)) != "end" {
-			t.Errorf("other processes are within reach: %s %v", out, err)
+		if out := probe(fmt.Sprintf(`kill -0 %d 2>/dev/null && echo open; echo end`, os.Getpid())); out != "end" {
+			t.Errorf("other processes are within reach: %s", out)
 		}
 	}
 	before := files()
@@ -81,5 +91,27 @@ func TestOnServer(t *testing.T) {
 	if file := os.Getenv("TOWERHOUND_SYSTEM_OUT"); file != "" {
 		b, _ := json.MarshalIndent(s, "", " ")
 		_ = os.WriteFile(file, b, 0o600)
+	}
+}
+
+// asService runs the test in a service with the settings of init/towerhound-agent.service.
+func asService(t *testing.T) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join("/run", fmt.Sprintf("towerhound-system-test-%d.log", os.Getpid()))
+	defer os.Remove(out)
+	args := []string{"--wait", "--quiet", "--collect", "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectSystem=full",
+		"-p", "StandardOutput=file:" + out, "-p", "StandardError=file:" + out, "--setenv=TOWERHOUND_SYSTEM_SERVICE=1"}
+	for _, name := range []string{"TOWERHOUND_SYSTEM_AGENT", "TOWERHOUND_SYSTEM_OUT"} {
+		args = append(args, "--setenv="+name+"="+os.Getenv(name))
+	}
+	msg, err := exec.Command(first("/usr/bin/systemd-run", "/bin/systemd-run"), append(args, self, "-test.v", "-test.run", "^TestOnServer$")...).CombinedOutput()
+	log, _ := os.ReadFile(out)
+	t.Logf("%s%s", msg, log)
+	if err != nil {
+		t.Errorf("as a service: %v", err)
 	}
 }

@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 const (
@@ -27,6 +30,8 @@ const (
 	maxAnswer = maxFile*4/3 + 1<<20
 	// maxLog is how much of Composer's output is kept.
 	maxLog = 1 << 20
+	// maxWritten is how much a worker may write beyond its answer before it is ended.
+	maxWritten = 8 << 20
 )
 
 // sandbox starts the worker.
@@ -50,6 +55,8 @@ type unit struct {
 	write string
 	// offline takes the network away as a whole.
 	offline bool
+	// large: a backup comes in or goes out. Its files are on the disk then and not in memory.
+	large bool
 }
 
 // systemd is the sandbox of production: a transient service.
@@ -58,6 +65,7 @@ type systemd struct {
 	nft    nftLoader // nil without the nft command
 	runBin string
 	ctl    string
+	files  string // directory for the files of a large run
 }
 
 func first(names ...string) string {
@@ -69,8 +77,8 @@ func first(names ...string) string {
 	return ""
 }
 
-func newSystemd(exe string, nft nftLoader) *systemd {
-	return &systemd{argv: []string{exe, WorkerCommand}, nft: nft, runBin: first("/usr/bin/systemd-run", "/bin/systemd-run"), ctl: first("/usr/bin/systemctl", "/bin/systemctl")}
+func newSystemd(exe, files string, nft nftLoader) *systemd {
+	return &systemd{files: files, argv: []string{exe, WorkerCommand}, nft: nft, runBin: first("/usr/bin/systemd-run", "/bin/systemd-run"), ctl: first("/usr/bin/systemctl", "/bin/systemctl")}
 }
 
 // Reasons the whole server cannot be managed (heartbeat packages.reason).
@@ -144,11 +152,11 @@ func unitName(id string) string { return "towerhound-packages-" + strings.ToLowe
 // runArgs are the arguments of systemd-run. The one path of a customer among them is the directory to write to. BindPaths
 // must never be: it opens the private directory of another customer.
 func (s *systemd) runArgs(u unit, version int) []string {
-	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unitName(u.id), "--slice=" + Slice, "--description=TowerHound package updates"}
+	args := []string{"--wait", "--quiet", "--collect", "--unit=" + unitName(u.id), "--slice=" + Slice, "--description=TowerHound package updates"}
 	for _, p := range properties(u, version) {
 		args = append(args, "-p", p)
 	}
-	return append(append(args, "--"), s.argv...)
+	return args
 }
 
 func properties(u unit, version int) []string {
@@ -210,22 +218,40 @@ func properties(u unit, version int) []string {
 }
 
 func (s *systemd) run(ctx context.Context, u unit, stdin io.Reader, out, log io.Writer) error {
+	return s.start(ctx, u, s.runArgs(u, s.version()), stdin, out, log)
+}
+
+// start runs the worker with the arguments of runArgs.
+func (s *systemd) start(ctx context.Context, u unit, args []string, stdin io.Reader, out, log io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, callTime)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, s.runBin, s.runArgs(u, s.version())...)
+	dir, limit := unitio.Dir, int64(maxAnswer+maxWritten)
+	if u.large {
+		dir, limit = s.files, maxBackup+maxWritten
+	}
+	files, err := unitio.New(dir, unitName(u.id), stdin)
+	if err != nil {
+		return err
+	}
+	defer files.Remove()
+	cmd := exec.CommandContext(ctx, s.runBin, slices.Concat(args, files.Args(), []string{"--"}, s.argv)...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	cmd.Dir = "/"
-	cmd.Stdin = struct{ io.Reader }{stdin}
-	cmd.Stdout = struct{ io.Writer }{out}
-	// Pipes, all three: with SELinux a file in /tmp or in the state directory cannot be passed on over D-Bus.
-	cmd.Stderr = struct{ io.Writer }{log}
+	cmd.Stderr = struct{ io.Writer }{log} // what systemd-run itself has to say
+	kill := func() { _ = s.systemctl(context.Background(), "kill", "--signal=SIGKILL", unitName(u.id)) }
 	// Ending systemd-run does not end the service.
 	cmd.Cancel = func() error {
-		_ = s.systemctl(context.Background(), "kill", "--signal=SIGKILL", unitName(u.id))
+		kill()
 		return cmd.Process.Kill()
 	}
 	cmd.WaitDelay = 10 * time.Second
-	return cmd.Run()
+	end := files.Watch(limit, kill)
+	err = cmd.Run()
+	end()
+	if e := files.Copy(out, log); err == nil {
+		err = e
+	}
+	return err
 }
 
 // limited passes on the first bytes and drops the rest.

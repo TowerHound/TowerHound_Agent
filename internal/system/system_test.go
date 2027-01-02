@@ -781,3 +781,37 @@ func TestCopyHistory(t *testing.T) {
 		t.Errorf("without a history: %v", err)
 	}
 }
+
+// systemdRun stands in for systemd-run: it connects the files it is told about, like systemd does.
+func systemdRun(t *testing.T, service string) *Collector {
+	t.Helper()
+	dir := t.TempDir()
+	script := put(t, dir, "/systemd-run", `#!/bin/sh
+[ "$1" = --version ] && { echo "systemd 257 (257)"; exit; }
+for a; do case $a in
+StandardInput=file:*) exec < "${a#*file:}" ;;
+StandardOutput=file:*) exec > "${a#*file:}" ;;
+StandardError=file:*) exec 2> "${a#*file:}" ;;
+--pipe) exit 99 ;;
+esac; done
+`+service)
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &Collector{exe: "/agent", runBin: script, ctl: "/bin/true", files: filepath.Join(dir, "units")}
+}
+
+func TestCollectThroughFiles(t *testing.T) {
+	c := systemdRun(t, `cat >&2; echo '{"manager":"apt","packages":[{"name":"bash","version":"5"}]}'`)
+	s, log, err := c.Collect(t.Context(), []string{"/srv/x"})
+	if err != nil || len(s.Packages) != 1 || !strings.Contains(log, "/srv/x") {
+		t.Fatalf("%+v %q %v", s, log, err)
+	}
+	if left, _ := os.ReadDir(c.files); len(left) != 0 {
+		t.Errorf("files stay: %v", left)
+	}
+	c = systemdRun(t, `echo broken >&2; exit 3`)
+	if _, log, err := c.Collect(t.Context(), nil); err == nil || log != "broken" {
+		t.Errorf("%q %v", log, err)
+	}
+}

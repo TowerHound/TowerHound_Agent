@@ -157,7 +157,7 @@ func sandboxOf(t *testing.T, mode string) *systemd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newSystemd(exe, firewall.Exec{Bin: firewall.FindNft()})
+	s := newSystemd(exe, filepath.Join(t.TempDir(), "units"), firewall.Exec{Bin: firewall.FindNft()})
 	s.argv[1] = mode
 	return s
 }
@@ -214,12 +214,12 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	only, _ := json.Marshal(attack{Disk: a.Disk})
-	args := s.runArgs(unit{id: testID, owner: o, net: n}, s.version())
+	u := unit{id: testID, owner: o, net: n}
+	args := s.runArgs(u, s.version())
 	i := slices.Index(args, "PrivateUsers=yes")
-	open := exec.Command(s.runBin, slices.Delete(args, i-1, i+1)...)
-	open.Stdin = bytes.NewReader(only)
-	if out, err := open.Output(); !strings.Contains(string(out), "through another process") {
-		t.Errorf("without PrivateUsers: %q (%v)", out, err)
+	var out, errs bytes.Buffer
+	if err := s.start(t.Context(), u, slices.Delete(args, i-1, i+1), bytes.NewReader(only), &out, &errs); !strings.Contains(out.String(), "through another process") {
+		t.Errorf("without PrivateUsers: %q (%v) %s", &out, err, &errs)
 	}
 	_ = os.Remove(a.Disk)
 	s.clean(t.Context())
@@ -269,14 +269,11 @@ func TestSandboxChecksItself(t *testing.T) {
 	run := func(args []string, x expectation) string {
 		t.Helper()
 		job, _ := json.Marshal(job{Expect: x, PHP: "/bin/true"})
-		cmd := exec.Command(s.runBin, args...)
-		cmd.Stdin = bytes.NewReader(job)
-		var log bytes.Buffer
-		cmd.Stderr = &log
-		out, _ := cmd.Output()
+		var out, log bytes.Buffer
+		_ = s.start(t.Context(), unit{id: testID}, args, bytes.NewReader(job), &out, &log)
 		var a answer
-		if err := json.Unmarshal(bytes.SplitN(out, []byte("\n"), 2)[0], &a); err != nil {
-			t.Fatalf("answer %q: %v\n%s", out, err, log.String())
+		if err := json.Unmarshal(bytes.SplitN(out.Bytes(), []byte("\n"), 2)[0], &a); err != nil {
+			t.Fatalf("answer %q: %v\n%s", &out, err, log.String())
 		}
 		if a.Checked {
 			return "ok"

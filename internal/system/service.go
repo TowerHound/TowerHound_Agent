@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 const (
@@ -33,6 +34,8 @@ const (
 
 	maxAnswer = 16 << 20
 	maxLog    = 16 << 10
+	// maxWritten is when a worker is ended that writes and writes.
+	maxWritten = maxAnswer + 4<<20
 )
 
 // Reasons a server has no inventory (heartbeat system.reason).
@@ -45,11 +48,12 @@ const (
 // Collector takes snapshots.
 type Collector struct {
 	exe, runBin, ctl string
+	files            string // unitio.Dir
 }
 
 // NewCollector prepares the collector; exe is the program of the agent.
 func NewCollector(exe string) *Collector {
-	return &Collector{exe: exe, runBin: first("/usr/bin/systemd-run", "/bin/systemd-run"), ctl: first("/usr/bin/systemctl", "/bin/systemctl")}
+	return &Collector{exe: exe, files: unitio.Dir, runBin: first("/usr/bin/systemd-run", "/bin/systemd-run"), ctl: first("/usr/bin/systemctl", "/bin/systemctl")}
 }
 
 func first(names ...string) string {
@@ -136,11 +140,11 @@ func otherProcesses(systemd int) []string {
 }
 
 func (c *Collector) args(unit string, systemd int) []string {
-	args := []string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound system inventory"}
+	args := []string{"--wait", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound system inventory"}
 	for _, p := range slices.Concat(properties(), passwordFiles(""), otherProcesses(systemd)) {
 		args = append(args, "-p", p)
 	}
-	return append(args, "--", c.exe, WorkerCommand)
+	return args
 }
 
 // Collect takes one snapshot. The log has the warnings of the worker and how long each step took.
@@ -151,34 +155,52 @@ func (c *Collector) Collect(ctx context.Context, excludeSites []string) (s *Snap
 	if err != nil {
 		return nil, "", err
 	}
-	unit := "towerhound-system-" + strings.ToLower(ulid.New(time.Now())) + ".service"
-	cmd := exec.CommandContext(ctx, c.runBin, c.args(unit, c.version())...)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	cmd.Dir = "/"
-	cmd.Stdin = bytes.NewReader(in)
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &limited{w: &out, left: maxAnswer}, &limited{w: &errOut, left: maxLog}
-	// Ending systemd-run does not end the service.
-	cmd.Cancel = func() error {
-		stop, done := context.WithTimeout(context.Background(), 20*time.Second)
-		defer done()
-		_ = exec.CommandContext(stop, c.ctl, "kill", "--signal=SIGKILL", unit).Run()
-		return cmd.Process.Kill()
-	}
-	cmd.WaitDelay = 10 * time.Second
-	err = cmd.Run()
-	log = strings.TrimSpace(errOut.String())
+	out, log, err := c.run(ctx, in, c.exe, WorkerCommand)
 	if err != nil {
 		return nil, log, err
 	}
 	s = &Snapshot{}
-	if err := json.Unmarshal(out.Bytes(), s); err != nil {
+	if err := json.Unmarshal(out, s); err != nil {
 		return nil, log, fmt.Errorf("the answer of the worker is not readable: %w", err)
 	}
 	if s.Manager == "" || len(s.Packages) == 0 {
 		return nil, log, errors.New("the worker found no packages")
 	}
 	return s, log, nil
+}
+
+// run starts a program in the restricted process and waits for its end.
+func (c *Collector) run(ctx context.Context, in []byte, argv ...string) (answer []byte, log string, err error) {
+	unit := "towerhound-system-" + strings.ToLower(ulid.New(time.Now())) + ".service"
+	files, err := unitio.New(c.files, unit, bytes.NewReader(in))
+	if err != nil {
+		return nil, "", err
+	}
+	defer files.Remove()
+	cmd := exec.CommandContext(ctx, c.runBin, slices.Concat(c.args(unit, c.version()), files.Args(), []string{"--"}, argv)...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+	cmd.Dir = "/"
+	var out, errOut bytes.Buffer
+	logs := &limited{w: &errOut, left: maxLog}
+	cmd.Stderr = logs // what systemd-run itself has to say
+	kill := func() {
+		stop, done := context.WithTimeout(context.Background(), 20*time.Second)
+		defer done()
+		_ = exec.CommandContext(stop, c.ctl, "kill", "--signal=SIGKILL", unit).Run()
+	}
+	// Ending systemd-run does not end the service.
+	cmd.Cancel = func() error {
+		kill()
+		return cmd.Process.Kill()
+	}
+	cmd.WaitDelay = 10 * time.Second
+	end := files.Watch(maxWritten, kill)
+	err = cmd.Run()
+	end()
+	if e := files.Copy(&limited{w: &out, left: maxAnswer}, logs); err == nil {
+		err = e
+	}
+	return out.Bytes(), strings.TrimSpace(errOut.String()), err
 }
 
 // writable asks the kernel, which also knows a disk that is mounted read-only.

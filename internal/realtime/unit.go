@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/TowerHound/TowerHound_Agent/internal/scanner"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 // job is one run of the scanner engine.
@@ -64,6 +66,7 @@ const maxOutput = 64 << 10
 type systemdLauncher struct {
 	engine    scanner.Engine
 	run_, ctl string // systemd-run, systemctl
+	files     string // unitio.Dir
 }
 
 func newSystemdLauncher(e scanner.Engine) (*systemdLauncher, error) {
@@ -78,7 +81,7 @@ func newSystemdLauncher(e scanner.Engine) (*systemdLauncher, error) {
 		}
 		return ""
 	}
-	l := &systemdLauncher{engine: e, run_: find("systemd-run"), ctl: find("systemctl")}
+	l := &systemdLauncher{engine: e, files: unitio.Dir, run_: find("systemd-run"), ctl: find("systemctl")}
 	if l.run_ == "" || l.ctl == "" {
 		return nil, errNoSystemd
 	}
@@ -87,11 +90,11 @@ func newSystemdLauncher(e scanner.Engine) (*systemdLauncher, error) {
 
 var errNoSystemd = errors.New("systemd is not running")
 
-// argv builds the systemd-run command line.
-func (l *systemdLauncher) argv(unit string, j job) []string {
+// argv builds the systemd-run command line; files connects the output.
+func (l *systemdLauncher) argv(unit string, j job, files []string) []string {
 	dir := filepath.Clean(l.engine.Dir)
 	args := []string{
-		l.run_, "--wait", "--pipe", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound real-time scan",
+		l.run_, "--wait", "--quiet", "--collect", "--unit=" + unit, "--description=TowerHound real-time scan",
 		"-p", "RuntimeMaxSec=" + strconv.Itoa(int(j.timeout.Seconds())),
 		"-p", "CPUWeight=" + strconv.Itoa(j.weight),
 		"-p", "Nice=" + strconv.Itoa(j.nice),
@@ -120,6 +123,7 @@ func (l *systemdLauncher) argv(unit string, j job) []string {
 	for _, name := range j.private {
 		args = append(args, "-p", "BindPaths="+filepath.Join(j.work, name)+":"+filepath.Join(dir, name))
 	}
+	args = append(args, files...)
 	// env(1) instead of the engine as the command: with SELinux, systemd may not start a script outside the system paths.
 	args = append(args, "--", "/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "HOME=/root", l.engine.Bin())
 	return append(args, j.args...)
@@ -130,22 +134,23 @@ func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
 		return nil, err
 	}
 	unit := "towerhound-realtime-" + j.kind + "-" + strings.ToLower(ulid.New(time.Now()))
-	argv := l.argv(unit, j)
+	files, err := unitio.New(l.files, unit, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer files.Remove() // a run that outlives the agent goes on writing to files without a name
+	argv := l.argv(unit, j, files.Args())
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	out := &tail{limit: maxOutput}
 	errOut := &tail{limit: 512}
-	cmd.Stderr = errOut
-	if j.silent {
-		cmd.Stdout = out // the others may outlive the agent and must not write into a closed pipe
-	}
+	cmd.Stderr = errOut // what systemd-run itself has to say
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	var err error
 	select {
 	case err = <-done:
 	case <-ctx.Done():
@@ -163,6 +168,13 @@ func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
 		_ = cmd.Process.Kill() // only systemd-run; a run that leaves a record goes on in its unit
 		<-done
 		return nil, ctx.Err()
+	}
+	var answer io.Writer = io.Discard
+	if j.silent {
+		answer = out // the record of the others has it
+	}
+	if e := files.Copy(answer, errOut); err == nil {
+		err = e
 	}
 	if err != nil && !foundHits(err) {
 		return out.Bytes(), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(errOut.Bytes())))
