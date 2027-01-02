@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"github.com/TowerHound/TowerHound_Agent/internal/apps"
 	"github.com/TowerHound/TowerHound_Agent/internal/firewall"
 	"github.com/TowerHound/TowerHound_Agent/internal/ulid"
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 // attack is what the hostile program is asked to try; it prints one line for each thing that worked.
@@ -40,6 +42,8 @@ type attack struct {
 	Lookup            string
 	// Disk is a file to write through the root directory of other processes.
 	Disk string
+	// Grow makes the log as large as a disk, without writing to it.
+	Grow bool
 }
 
 func TestMain(m *testing.M) {
@@ -136,6 +140,9 @@ func hostile() {
 		got("sudo")
 	}
 	got("end")
+	if a.Grow {
+		_ = os.Stderr.Truncate(1 << 42)
+	}
 }
 
 func siteUser(t *testing.T) *Owner {
@@ -246,16 +253,20 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		if out, err := web.CombinedOutput(); err != nil {
 			t.Errorf("round %d: the site lost its database: %v\n%s", round, err, out)
 		}
+		a.Grow = true
 		job, _ := json.Marshal(a)
 		var log bytes.Buffer
 		var answered bytes.Buffer
 		err := s.run(t.Context(), unit{id: testID, owner: o, net: n, large: round == 1}, bytes.NewReader(job), &answered, &log)
 		out := answered.Bytes()
+		if !errors.Is(err, unitio.ErrTooLarge) || log.Len() > unitio.MaxLog {
+			t.Errorf("round %d: a log without an end: %v, %d bytes", round, err, log.Len())
+		}
 		if _, err := os.Lstat(a.Disk); err == nil {
 			t.Errorf("round %d: %s was written", round, a.Disk)
 		}
 		if got := strings.TrimSpace(string(out)); got != "dns\nend" {
-			t.Errorf("round %d: worked: %q (%v)\n%s", round, got, err, log.String())
+			t.Errorf("round %d: worked: %q (%v)\n%.2000s", round, got, err, log.String())
 		}
 		s.clean(t.Context())
 	}

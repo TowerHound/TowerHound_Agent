@@ -30,8 +30,6 @@ const (
 	maxAnswer = maxFile*4/3 + 1<<20
 	// maxLog is how much of Composer's output is kept.
 	maxLog = 1 << 20
-	// maxWritten is how much a worker may write beyond its answer before it is ended.
-	maxWritten = 8 << 20
 )
 
 // sandbox starts the worker.
@@ -225,9 +223,9 @@ func (s *systemd) run(ctx context.Context, u unit, stdin io.Reader, out, log io.
 func (s *systemd) start(ctx context.Context, u unit, args []string, stdin io.Reader, out, log io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, callTime)
 	defer cancel()
-	dir, limit := unitio.Dir, int64(maxAnswer+maxWritten)
+	dir, limit := unitio.Dir, int64(maxAnswer)
 	if u.large {
-		dir, limit = s.files, maxBackup+maxWritten
+		dir, limit = s.files, maxBackup+maxAnswer // the answer comes before the backup
 	}
 	files, err := unitio.New(dir, unitName(u.id), stdin)
 	if err != nil {
@@ -245,10 +243,10 @@ func (s *systemd) start(ctx context.Context, u unit, args []string, stdin io.Rea
 		return cmd.Process.Kill()
 	}
 	cmd.WaitDelay = 10 * time.Second
-	end := files.Watch(limit, kill)
+	end := files.Watch(limit+unitio.MaxLog, kill)
 	err = cmd.Run()
 	end()
-	if e := files.Copy(out, log); err == nil {
+	if e := files.Copy(out, limit, log); err == nil {
 		err = e
 	}
 	return err

@@ -671,6 +671,29 @@ func TestStoppedForDays(t *testing.T) {
 	}
 }
 
+// TestRollbackNeedsSpace: the worker reads a copy of the backup.
+func TestRollbackNeedsSpace(t *testing.T) {
+	c := newChangeBench(t)
+	change := c.next()
+	if _, perr := c.Apply(t.Context(), change, c.preview(t), nil); perr != nil {
+		t.Fatal(perr)
+	}
+	free := c.free
+	c.free = func(dir string) int64 {
+		if strings.HasPrefix(dir, c.Dir) {
+			return freeRollback
+		}
+		return free(dir)
+	}
+	if _, perr := c.Rollback(t.Context(), c.next(), RollbackArgs{ChangeID: change}); code(perr) != CodeDiskFull || c.state(t) != "new" {
+		t.Errorf("%v, %s", perr, c.state(t))
+	}
+	c.free = free
+	if _, perr := c.Rollback(t.Context(), c.next(), RollbackArgs{ChangeID: change}); perr != nil || c.state(t) != "old" {
+		t.Errorf("%v, %s", perr, c.state(t))
+	}
+}
+
 // TestRollbackKeepsWhatWasAdded: what somebody put into vendor after the update is in no backup.
 func TestRollbackKeepsWhatWasAdded(t *testing.T) {
 	c := newChangeBench(t)

@@ -6,6 +6,7 @@
 package unitio
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,15 @@ import (
 
 // Dir is where the files of most runs are: in memory, because a full disk must not keep the agent from putting a site right.
 const Dir = "/run/towerhound-units"
+
+// MaxLog is how much of a log is read.
+const MaxLog = 8 << 20
+
+// ErrTooLarge: the run wrote more than it may; only the beginning was passed on.
+var ErrTooLarge = errors.New("the restricted process wrote too much")
+
+// again is how long a service that had to be ended may go on before the next try.
+const again = 2 * time.Second
 
 // Files are the input, the output and the log of one run.
 type Files struct {
@@ -80,7 +90,8 @@ func (f *Files) Args() []string {
 }
 
 // Watch calls stop once the output and the log together are larger than limit: nobody reads along who could stop taking them,
-// and neither the memory nor the disk may fill up. The function it returns ends the watch.
+// and neither the memory nor the disk may fill up. A stop that fails is
+// tried again. The function it returns ends the watch.
 func (f *Files) Watch(limit int64, stop func()) (end func()) {
 	done := make(chan struct{})
 	go func() {
@@ -93,7 +104,7 @@ func (f *Files) Watch(limit int64, stop func()) (end func()) {
 			case <-tick.C:
 				if size(f.path("out"))+size(f.path("log")) > limit {
 					stop()
-					return
+					tick.Reset(again)
 				}
 			}
 		}
@@ -109,22 +120,25 @@ func size(path string) int64 {
 	return st.Size()
 }
 
-// Copy passes on what the run wrote.
-func (f *Files) Copy(out, log io.Writer) error {
-	err := pass(out, f.path("out"))
-	if e := pass(log, f.path("log")); err == nil {
+// Copy passes on what the run wrote: limit bytes of the output and MaxLog of the log at most. The service has the files
+// themselves and can give them any size without writing a byte, so their size must not decide how long this takes.
+func (f *Files) Copy(out io.Writer, limit int64, log io.Writer) error {
+	err := pass(out, f.path("out"), limit)
+	if e := pass(log, f.path("log"), MaxLog); err == nil {
 		err = e
 	}
 	return err
 }
 
-func pass(w io.Writer, path string) error {
+func pass(w io.Writer, path string, limit int64) error {
 	r, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	_, err = io.Copy(w, r)
+	if _, err = io.Copy(w, io.LimitReader(r, limit)); err == nil && size(path) > limit {
+		err = ErrTooLarge
+	}
 	return err
 }
 

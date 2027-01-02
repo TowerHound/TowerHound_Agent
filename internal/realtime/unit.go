@@ -61,6 +61,9 @@ const leaveAfter = 20 * time.Second
 // maxOutput bounds the output kept of a job.
 const maxOutput = 64 << 10
 
+// maxRead bounds what is read to find the end of the output.
+const maxRead = 64 << 20
+
 // systemdLauncher runs the engine in a transient service of its own, so that its memory does not count against the agent
 // and a limit applies to exactly this run.
 type systemdLauncher struct {
@@ -173,7 +176,7 @@ func (l *systemdLauncher) run(ctx context.Context, j job) ([]byte, error) {
 	if j.silent {
 		answer = out // the record of the others has it
 	}
-	if e := files.Copy(answer, errOut); err == nil {
+	if e := files.Copy(answer, maxRead, errOut); err == nil && j.silent { // a run with a record is done, whatever it printed
 		err = e
 	}
 	if err != nil && !foundHits(err) {

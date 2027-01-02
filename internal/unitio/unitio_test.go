@@ -2,6 +2,7 @@ package unitio
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +37,7 @@ func TestFiles(t *testing.T) {
 		write(t, f, "out", "answer")
 		write(t, f, "log", "warning")
 		var out, log bytes.Buffer
-		if err := f.Copy(&out, &log); err != nil || out.String() != "answer" || log.String() != "warning" {
+		if err := f.Copy(&out, 100, &log); err != nil || out.String() != "answer" || log.String() != "warning" {
 			t.Errorf("%q %q %v", &out, &log, err)
 		}
 	}
@@ -74,7 +75,7 @@ func TestWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopped := make(chan struct{})
-	end := f.Watch(10, func() { close(stopped) })
+	end := f.Watch(10, func() { stopped <- struct{}{} })
 	defer end()
 	write(t, f, "out", "12345")
 	select {
@@ -83,10 +84,42 @@ func TestWatch(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 	}
 	write(t, f, "log", "678901")
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("it may write without an end")
+	for range 2 { // the first try can fail
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("it may write without an end")
+		}
+	}
+	go func() { // a try that is under way
+		for range stopped {
+		}
+	}()
+}
+
+// A service can make its files as large as it likes without writing anything.
+func TestCopyEnds(t *testing.T) {
+	f, err := New(t.TempDir(), "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, f, "out", "answer")
+	write(t, f, "log", "warning")
+	for _, name := range []string{"log", "out"} {
+		if err := os.Truncate(f.path(name), 1<<42); err != nil {
+			t.Skip(err) // not every file system takes it
+		}
+		var out, log bytes.Buffer
+		start := time.Now()
+		if err := f.Copy(&out, 1<<20, &log); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if took := time.Since(start); took > 5*time.Second || out.Len() > 1<<20 || log.Len() > MaxLog {
+			t.Errorf("%s: %s, %d and %d bytes", name, took, out.Len(), log.Len())
+		}
+		if !strings.HasPrefix(out.String(), "answer") || !strings.HasPrefix(log.String(), "warning") {
+			t.Errorf("%s: the beginning is missing", name)
+		}
 	}
 }
 

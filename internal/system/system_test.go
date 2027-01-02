@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 func put(t *testing.T, root, name, content string) string {
@@ -809,6 +811,10 @@ func TestCollectThroughFiles(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(c.files); len(left) != 0 {
 		t.Errorf("files stay: %v", left)
+	}
+	c = systemdRun(t, `echo large >&2; truncate -s 1T /proc/self/fd/2; echo '{}'`)
+	if _, log, err := c.Collect(t.Context(), nil); !errors.Is(err, unitio.ErrTooLarge) || !strings.HasPrefix(log, "large") || len(log) > maxLog {
+		t.Errorf("%.20q %v", log, err)
 	}
 	c = systemdRun(t, `echo broken >&2; exit 3`)
 	if _, log, err := c.Collect(t.Context(), nil); err == nil || log != "broken" {

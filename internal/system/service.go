@@ -35,7 +35,7 @@ const (
 	maxAnswer = 16 << 20
 	maxLog    = 16 << 10
 	// maxWritten is when a worker is ended that writes and writes.
-	maxWritten = maxAnswer + 4<<20
+	maxWritten = maxAnswer + unitio.MaxLog
 )
 
 // Reasons a server has no inventory (heartbeat system.reason).
@@ -197,7 +197,7 @@ func (c *Collector) run(ctx context.Context, in []byte, argv ...string) (answer 
 	end := files.Watch(maxWritten, kill)
 	err = cmd.Run()
 	end()
-	if e := files.Copy(&limited{w: &out, left: maxAnswer}, logs); err == nil {
+	if e := files.Copy(&out, maxAnswer, logs); err == nil {
 		err = e
 	}
 	return out.Bytes(), strings.TrimSpace(errOut.String()), err
