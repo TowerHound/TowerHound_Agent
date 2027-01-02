@@ -662,6 +662,10 @@ never run twice.
   that is in its place or in the quarantine the latest report that has it. If the agent does not run for weeks, such a
   report can be deleted; the command then answers `not_in_report` and the file has to be scanned again.
 - `restore` of a file that is not in the quarantine any more runs nothing and answers `missing`.
+- File names are bytes, and JSON cannot carry those that are not UTF-8. They are sent as `\xHH`, for example `b\xFC.php`; a
+  backslash in front of such digits in a name is sent as `\x5C`. So every file has a name of its own in the panel, and it
+  is restored under the exact name it had. Detections from version 0.1.24 and earlier have U+FFFD there. They can still be
+  treated, unless several files fit.
 - `quarantine` and `clean` are about **one file**. The command names it and the scan that detected it; a file the report
   of that scan does not have is refused (`not_in_report`), so the API cannot make the agent touch any other file. The
   engine itself only knows "all files of a scan", so the agent writes a list with this one file for it and removes the

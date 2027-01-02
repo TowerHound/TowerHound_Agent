@@ -56,9 +56,12 @@ type Report struct {
 
 // ExtractJSON extracts the JSON document from the engine stdout. Normally the output is JSON only; if there
 // is a leading banner line or trailing noise, a single value is read starting at the first line that begins
-// with "{". Invalid UTF-8 bytes (Linux file names are bytes) are replaced with U+FFFD; otherwise the API
+// with "{". Invalid UTF-8 bytes (Linux file names are bytes) are written out as Printable does; otherwise the API
 // would reject the body with invalid_json and the batch could never be delivered.
-func ExtractJSON(out []byte) (json.RawMessage, error) {
+func ExtractJSON(out []byte) (json.RawMessage, error) { return extractJSON(printableJSON(out)) }
+
+// extractJSON does the same with valid UTF-8 and leaves the names in it as they are.
+func extractJSON(out []byte) (json.RawMessage, error) {
 	start := -1
 	for i := 0; i < len(out); i++ {
 		if out[i] == '{' && (i == 0 || out[i-1] == '\n' || isSpaceOnlyPrefix(out[:i])) {
@@ -69,11 +72,7 @@ func ExtractJSON(out []byte) (json.RawMessage, error) {
 	if start < 0 {
 		return nil, errors.New("scanner: no JSON object in output")
 	}
-	data := out[start:]
-	if !utf8.Valid(data) {
-		data = []byte(strings.ToValidUTF8(string(data), "�"))
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
+	dec := json.NewDecoder(bytes.NewReader(out[start:]))
 	var raw json.RawMessage
 	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("scanner: could not decode JSON: %w", err)
@@ -140,7 +139,11 @@ func ParseList(out []byte) (*List, error) {
 
 // ParseReport validates the report output; if wantScanID is not empty it checks that the report belongs to that scan.
 func ParseReport(out []byte, wantScanID string) (*Report, error) {
-	raw, err := ExtractJSON(out)
+	return parseReport(printableJSON(out), wantScanID)
+}
+
+func parseReport(out []byte, wantScanID string) (*Report, error) {
+	raw, err := extractJSON(out)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +184,7 @@ func isJSONArray(r json.RawMessage) bool {
 
 // Hit is the part of a report hit the command executor needs to describe what an action changed.
 type Hit struct {
-	File           string `json:"file"` // as in the documents for the API: invalid UTF-8 is replaced
+	File           string `json:"file"` // as in the documents for the API, see Printable
 	Signature      string `json:"signature"`
 	Quarantined    bool   `json:"quarantined"`
 	QuarantinePath string `json:"quarantine_path"`
@@ -203,7 +206,7 @@ func ReadHits(ctx context.Context, r Runner, scanID string) ([]Hit, error) {
 	for i, b := range out {
 		chars[i] = rune(b)
 	}
-	rep, err := ParseReport([]byte(string(chars)), scanID)
+	rep, err := parseReport([]byte(string(chars)), scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +240,67 @@ func fromChars(s string) string {
 	return string(b)
 }
 
-// Printable replaces invalid UTF-8 in a path the way ExtractJSON does in a whole document, which makes it the path the
-// API knows the file by.
-func Printable(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+// Printable returns a path the way the API knows the file. JSON cannot carry a byte that is not UTF-8, so it is written
+// as \xHH with upper case digits. A backslash that already has such digits behind it becomes \x5C: no two paths look the
+// same.
+func Printable(s string) string {
+	if utf8.ValidString(s) && !strings.Contains(s, `\x`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 || isEscape(s[i:]) {
+			fmt.Fprintf(&b, `\x%02X`, s[i])
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// KnownAs reports whether the API may know the file with this path as shown. Up to version 0.1.24 the agent replaced
+// bytes that are not UTF-8 with U+FFFD, and the API still has such records; several files can have the same one.
+func KnownAs(path, shown string) bool {
+	return Printable(path) == shown || strings.ToValidUTF8(path, "\uFFFD") == shown
+}
+
+// isEscape reports whether s starts with \xHH as Printable writes it.
+func isEscape(s string) bool {
+	return len(s) >= 4 && s[0] == '\\' && s[1] == 'x' && isHex(s[2]) && isHex(s[3])
+}
+
+func isHex(c byte) bool { return '0' <= c && c <= '9' || 'A' <= c && c <= 'F' }
+
+// printableJSON does in a JSON document, where a backslash is written as two, what Printable does in a path.
+func printableJSON(doc []byte) []byte {
+	if utf8.Valid(doc) && !bytes.Contains(doc, []byte(`\\x`)) {
+		return doc
+	}
+	out := make([]byte, 0, len(doc)+len(doc)/8)
+	for i := 0; i < len(doc); {
+		if doc[i] == '\\' && i+1 < len(doc) { // an escape of JSON: two characters, which belong together
+			if doc[i+1] == '\\' && isEscape(string(doc[i+1:min(i+5, len(doc))])) {
+				out = append(out, `\\x5C`...)
+			} else {
+				out = append(out, doc[i])
+				if doc[i+1] >= utf8.RuneSelf { // no escape; the byte is looked at by itself
+					i++
+					continue
+				}
+				out = append(out, doc[i+1])
+			}
+			i += 2
+			continue
+		}
+		r, size := utf8.DecodeRune(doc[i:])
+		if r == utf8.RuneError && size == 1 {
+			out = fmt.Appendf(out, `\\x%02X`, doc[i])
+		} else {
+			out = append(out, doc[i:i+size]...)
+		}
+		i += size
+	}
+	return out
+}

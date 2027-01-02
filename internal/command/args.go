@@ -136,7 +136,7 @@ func (c Checker) Check(p *Payload) (*Validated, *Rejection) {
 			!ulid.Valid(*a.FindingID) || !scanner.ValidScanID(*a.ScanID) {
 			return nil, reject(CodeInvalidArgs, "expected args {finding_id, scan_id, file}")
 		}
-		if !strings.HasPrefix(*a.File, "/") || len(*a.File) > 4096 || hasControl(*a.File) {
+		if !strings.HasPrefix(*a.File, "/") || len(*a.File) > maxShownPath || hasControl(*a.File) {
 			return nil, reject(CodeInvalidArgs, "file must be an absolute path without control characters")
 		}
 		return &Validated{Action: p.Action, Argv: fileArgv(p.Action, listName(p.ID)), ScanID: *a.ScanID, File: *a.File}, nil
@@ -311,6 +311,9 @@ func checkArg(s *string) (string, *Rejection) {
 	return *s, nil
 }
 
+// maxShownPath is the longest path as scanner.Printable writes it: four characters for a byte.
+const maxShownPath = 4 * 4096
+
 // strictDecode rejects unknown fields (protocol §6.4: here an unknown field is a security boundary).
 func strictDecode(raw json.RawMessage, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -404,8 +407,12 @@ func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection)
 	if err != nil {
 		return "", reject(CodeInvalidArgs, "quarantine directory does not exist")
 	}
-	if strings.ContainsRune(quarantinePath, utf8.RuneError) && filepath.Dir(quarantinePath) == filepath.Clean(filepath.Join(c.scannerDir(), "quarantine")) {
-		quarantinePath = c.quarantineName(qdir, filepath.Base(quarantinePath))
+	if filepath.Dir(quarantinePath) == filepath.Clean(filepath.Join(c.scannerDir(), "quarantine")) {
+		name, ok := c.quarantineName(qdir, filepath.Base(quarantinePath))
+		if !ok {
+			return "", reject(CodeInvalidArgs, "several files in the quarantine have this name; restore the file on the server")
+		}
+		quarantinePath = filepath.Join(qdir, name)
 	}
 	real, err := c.realpath(quarantinePath)
 	if err != nil || filepath.Dir(real) != qdir {
@@ -418,7 +425,7 @@ func (c Checker) RestoreTarget(file, quarantinePath string) (string, *Rejection)
 	if err != nil {
 		return "", reject(CodeInvalidArgs, "could not read %s.info", filepath.Base(real))
 	}
-	if orig != file && scanner.Printable(orig) != file {
+	if !scanner.KnownAs(orig, file) {
 		return "", reject(CodeInvalidArgs, "original path in .info does not match args.file")
 	}
 	return real, nil
@@ -439,24 +446,29 @@ func (c Checker) goneFromQuarantine(file, quarantinePath string) bool {
 	}
 	entries, err := os.ReadDir(c.Root + qdir)
 	name := filepath.Base(quarantinePath)
-	return err == nil && !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == name || scanner.Printable(e.Name()) == name })
+	return err == nil && !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return scanner.KnownAs(e.Name(), name) })
 }
 
-// quarantineName returns the path of the one quarantine file the API knows by this name. The bytes of a name that are not
-// UTF-8 do not reach the API (scanner.Printable).
-func (c Checker) quarantineName(qdir, name string) string {
+// quarantineName returns the name on the disk of the quarantine file that the API knows by this name. It is false if
+// that can be more than one, which only happens with names from agents that did not tell them apart (scanner.KnownAs).
+func (c Checker) quarantineName(qdir, name string) (string, bool) {
 	entries, _ := os.ReadDir(c.Root + qdir)
-	found := name
+	found := ""
 	for _, e := range entries {
-		if scanner.Printable(e.Name()) != name {
-			continue
+		if scanner.Printable(e.Name()) == name {
+			return e.Name(), true
 		}
-		if found != name {
-			return filepath.Join(qdir, name) // ambiguous
+		if scanner.KnownAs(e.Name(), name) {
+			if found != "" {
+				return "", false
+			}
+			found = e.Name()
 		}
-		found = e.Name()
 	}
-	return filepath.Join(qdir, found)
+	if found == "" {
+		return name, true
+	}
+	return found, true
 }
 
 func (c Checker) scannerDir() string {
