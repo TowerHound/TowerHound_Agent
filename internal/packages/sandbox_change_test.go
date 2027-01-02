@@ -224,9 +224,13 @@ func TestSandboxUpdates(t *testing.T) {
 		return
 	}
 	start = time.Now()
-	res, perr = p.Rollback(t.Context(), ulid.New(time.Now()), RollbackArgs{ChangeID: id})
+	undo := ulid.New(time.Now())
+	res, perr = p.Rollback(t.Context(), undo, RollbackArgs{ChangeID: id})
 	out, _ = json.Marshal(res)
 	t.Logf("rollback: %s, %v\n%s", time.Since(start).Round(time.Second), perr, out)
+	if perr != nil {
+		t.Fatalf("%s", tail(filepath.Join(p.changes(), undo, "output.log")))
+	}
 	if versions(dir) != before {
 		t.Error("other packages than before")
 	}
