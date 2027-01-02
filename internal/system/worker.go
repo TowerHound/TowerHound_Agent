@@ -22,6 +22,7 @@ const WorkerCommand = "system-worker"
 // job is what the agent hands the worker on stdin.
 type job struct {
 	ExcludeSites []string // [traffic] exclude_sites: names that are never sent
+	BootedAt     int64    // the worker may not see the first process of the server
 }
 
 type worker struct {
@@ -94,7 +95,7 @@ func (w *worker) collect(ctx context.Context, j job) error {
 		w.s.AutoUpdates = c
 	}
 	w.s.Kernel = readKernel(w.root, w.s.Packages)
-	w.s.Restart = w.restart()
+	w.s.Restart = w.restart(j.BootedAt)
 	w.s.PHP = readPHP(w.s.Packages, w.pools(w.root), func(name string) bool {
 		return siteRe.MatchString(name) && len(name) <= 253 &&
 			!slices.ContainsFunc(j.ExcludeSites, func(p string) bool { m, _ := path.Match(p, name); return m })
