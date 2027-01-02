@@ -1104,6 +1104,32 @@ func TestServiceFullMode(t *testing.T) {
 	}
 }
 
+// openFile is a file as an event of limited mode delivers it.
+type openFile struct {
+	fd int
+	id inode
+}
+
+func openForEvent(t *testing.T, p string) openFile {
+	t.Helper()
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	return openFile{fd, inode{uint64(st.Dev), st.Ino}}
+}
+
+// released reports whether the file was closed. That its number is in use does not tell: the next file that is opened gets
+// it, and for a moment that can be the same file again, when it is scanned. So this is for waitFor.
+func (f openFile) released() bool {
+	var st syscall.Stat_t
+	return syscall.Fstat(f.fd, &st) != nil || inode{uint64(st.Dev), st.Ino} != f.id
+}
+
 func TestServiceLimitedMode(t *testing.T) {
 	before := scratchOutside
 	scratchOutside = nil // the test itself runs in /tmp
@@ -1111,38 +1137,51 @@ func TestServiceLimitedMode(t *testing.T) {
 	k := &fakeKernel{noFull: true}
 	b := startService(t, k)
 	waitFor(t, "started", func() bool { return b.Status().State == StateLimited })
-	open := func(p string) int {
-		fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return fd
+	// It would find the files below on its own, while they are still held.
+	waitFor(t, "catch-up scan at the start", func() bool { return b.Status().CatchUp.Finished > 0 })
+	send := func(f openFile) { k.out.Write(rawEvent(fanCloseWrite, fsID{}, "", "", f.fd)) }
+	held := func() bool {
+		b.watch.mu.Lock()
+		n := len(b.watch.held)
+		b.watch.mu.Unlock()
+		b.pipe.mu.Lock()
+		defer b.pipe.mu.Unlock()
+		return n == 1 && b.pipe.armed // its window has started
 	}
+	b.pipe.window = time.Hour // the test ends it
 	// Written to the account's tmp and moved into the site before the window ends: found under its final path.
 	tmp := b.put("tmp/upload1")
 	os.WriteFile(tmp, []byte("bad"), 0o644)
-	fd := open(tmp)
-	mail := open(b.put("mail/new/1"))
-	b.pipe.window = 200 * time.Millisecond
-	k.out.Write(rawEvent(fanCloseWrite, fsID{}, "", "", fd))
-	k.out.Write(rawEvent(fanCloseWrite, fsID{}, "", "", mail))
-	waitFor(t, "held", func() bool { b.watch.mu.Lock(); defer b.watch.mu.Unlock(); return len(b.watch.held) == 1 })
+	upload, mail := openForEvent(t, tmp), openForEvent(t, b.put("mail/new/1"))
+	send(upload)
+	send(mail)
+	waitFor(t, "upload held", held)
+	waitFor(t, "mail released at once", mail.released)
 	final := filepath.Join(b.home, "bob", "public_html", "bad.php")
 	if err := os.Rename(tmp, final); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "final path", b.hasFound(final))
-	for _, fd := range []int{fd, mail} {
-		if err := syscall.Fstat(fd, &syscall.Stat_t{}); !errors.Is(err, syscall.EBADF) {
-			t.Error("the file is still open")
-		}
+	if upload.released() {
+		t.Error("the file was not kept open until the window ended")
 	}
+	b.pipe.closeWindow()
+	waitFor(t, "upload released", upload.released)
+	waitFor(t, "final path", b.hasFound(final))
 	// Deleted files are dropped.
 	gone := b.put("public_html/bad-gone.php")
-	fd = open(gone)
-	k.out.Write(rawEvent(fanCloseWrite, fsID{}, "", "", fd))
+	deleted := openForEvent(t, gone)
+	send(deleted)
+	waitFor(t, "deleted file held", held)
 	os.Remove(gone)
-	waitFor(t, "released", func() bool { return syscall.Fstat(fd, &syscall.Stat_t{}) != nil })
+	b.pipe.closeWindow()
+	waitFor(t, "deleted file released", deleted.released)
+	// The window also ends on its own.
+	b.pipe.window = 10 * time.Millisecond
+	late := b.put("public_html/bad-late.php")
+	written := openForEvent(t, late)
+	send(written)
+	waitFor(t, "file of a window that ended on its own", b.hasFound(late))
+	waitFor(t, "its release", written.released)
 	if b.hasFound(gone)() {
 		t.Error("a deleted file was scanned")
 	}
@@ -1152,7 +1191,7 @@ func TestServiceLimitedMode(t *testing.T) {
 	b.watch.mu.Unlock()
 	b.pipe.window = time.Hour
 	for i := range 2 {
-		k.out.Write(rawEvent(fanCloseWrite, fsID{}, "", "", open(b.put(fmt.Sprintf("public_html/%d.php", i)))))
+		send(openForEvent(t, b.put(fmt.Sprintf("public_html/%d.php", i))))
 	}
 	waitFor(t, "catch-up", func() bool { return b.Status().CatchUp.Needed })
 	b.stop()
