@@ -157,7 +157,7 @@ func sandboxOf(t *testing.T, mode string) *systemd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newSystemd(exe, filepath.Join(t.TempDir(), "units"), firewall.Exec{Bin: firewall.FindNft()})
+	s := newSystemd(exe, "/var/lib/towerhound/packages/units", firewall.Exec{Bin: firewall.FindNft()})
 	s.argv[1] = mode
 	return s
 }
@@ -249,7 +249,7 @@ func TestSandboxHoldsAHostileProgram(t *testing.T) {
 		job, _ := json.Marshal(a)
 		var log bytes.Buffer
 		var answered bytes.Buffer
-		err := s.run(t.Context(), unit{id: testID, owner: o, net: n}, bytes.NewReader(job), &answered, &log)
+		err := s.run(t.Context(), unit{id: testID, owner: o, net: n, large: round == 1}, bytes.NewReader(job), &answered, &log)
 		out := answered.Bytes()
 		if _, err := os.Lstat(a.Disk); err == nil {
 			t.Errorf("round %d: %s was written", round, a.Disk)
