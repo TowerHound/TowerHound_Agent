@@ -31,8 +31,8 @@ func TestOnServer(t *testing.T) {
 		m := map[string]string{}
 		for _, dir := range []string{"/etc", "/boot", "/usr/lib/sysimage", "/var/lib/rpm", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/dnf", "/var/cache", "/var/log", "/var/tmp", "/root"} {
 			_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || strings.HasPrefix(p, "/var/log/journal") || strings.HasPrefix(p, "/var/log/audit") || strings.HasPrefix(p, "/var/log/sa") || strings.HasPrefix(p, "/var/log/sysstat") || p == "/var/log/messages" || p == "/var/log/syslog" {
-					return nil // systemd notes that a unit ran, sysstat its samples
+				if err != nil || strings.HasPrefix(p, "/var/log/journal") || strings.HasPrefix(p, "/var/log/audit") || strings.HasPrefix(p, "/var/log/sa") || strings.HasPrefix(p, "/var/log/sysstat") || p == "/var/log/messages" || p == "/var/log/syslog" || p == "/var/log/cron" {
+					return nil // systemd notes that a unit ran, cron that a job did, sysstat its samples
 				}
 				if st, err := os.Lstat(p); err == nil {
 					s := st.Sys().(*syscall.Stat_t)
