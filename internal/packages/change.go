@@ -33,10 +33,12 @@ const (
 	keepBackups = 3
 	// maxBackup is the most one backup may take on the disk, maxBackups all of them together. freeState stays free where
 	// they are, freeProject where the site is.
-	maxBackup   = 1 << 30
-	maxBackups  = 10 << 30
-	freeState   = 5 << 30
-	freeProject = 1 << 30
+	maxBackup  = 1 << 30
+	maxBackups = 10 << 30
+	freeState  = 5 << 30
+	// freeRollback has to be left of that disk while a rollback reads its backup; to put something right, less has to do.
+	freeRollback = 256 << 20
+	freeProject  = 1 << 30
 	// undoTime is how long the agent goes on trying to put the earlier packages back after that failed.
 	undoTime = 24 * time.Hour
 	// keepRecords is how many records without a backup stay, for the administrator of the server.
@@ -291,6 +293,10 @@ func (p *Planner) Rollback(ctx context.Context, id string, a RollbackArgs) (*Out
 	}
 	if _, err := backup.Seek(0, io.SeekStart); err != nil {
 		return nil, gone
+	}
+	// The worker gets a copy of it, and the disk must not be full afterwards.
+	if st, err := backup.Stat(); err != nil || p.space(p.Dir) < st.Size()+freeRollback {
+		return nil, fail(CodeDiskFull, "there is not enough space to put the earlier packages back: a copy of the backup has to fit on the disk of the agent's state directory")
 	}
 	r := &run{p: p, pr: pr, before: pr.lock, after: lock,
 		record: &record{ID: id, Undoes: was.ID, PHP: was.PHP, Manifest: was.Manifest, OldLock: was.NewLock, NewLock: was.OldLock, Laravel: was.Laravel}}

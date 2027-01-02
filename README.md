@@ -269,6 +269,7 @@ the systemd unit must carry `RestartPreventExitStatus=78`). To reconnect: `enrol
 | `/var/lib/towerhound/spool/` | Gzip batches waiting to be sent (50 MiB limit), `rejected/` (7 days) |
 | `/var/lib/towerhound/spool/metrics/` | Server health metric batches waiting to be sent (`<batch_id>.json.gz` 0600 + `.meta.json`); batches holding a sample older than 24 hours are dropped, then the oldest above 10 MiB |
 | `/var/lib/towerhound/metrics-plan.json` (0600) | Monitoring plan as received from the API; without it the built-in defaults apply |
+| `/run/towerhound-units/` (0700) | Input and output of the restricted processes the agent starts, while they run. SELinux does not let a service use pipes for that. Backups of Composer packages go through `/var/lib/towerhound/packages/units/` instead |
 | `/var/lib/towerhound/apps/` (0600) | Checksums of the PHP files of each project, see [Checks of PHP projects](#checks-of-php-projects) |
 | `/var/lib/towerhound/packages/` (0700) | [Package updates](#package-updates): the previews with Composer's output (7 days, 50 at most), the backups of updated projects (14 days, 3 per project, 10 GB at most), the count of the daily limit and the signed records of Composer versions |
 | `/var/lib/towerhound-composer/` | The Composer program. Outside `/var/lib/towerhound`, which only root can enter: the owners of the sites run it |

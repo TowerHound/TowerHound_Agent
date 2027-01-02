@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TowerHound/TowerHound_Agent/internal/unitio"
 )
 
 func put(t *testing.T, root, name, content string) string {
@@ -391,6 +393,7 @@ func TestDNFAddressIDs(t *testing.T) {
 		"repolist fails":          {"", customRepo},
 		"disabled":                {answers["repolist"] + repo(id, "disabled", "created by dnf config-manager from https://dl.example.io/"+secret, "https://dl.example.io/"+secret+"/acme/rpm/el8"), customRepo},
 		"other name":              {answers["repolist"] + repo(id, "enabled", "added from: https://dl.example.io/"+secret, "https://www.dl.example.io/"+secret+"/acme/rpm/el8"), customRepo},
+		"no host, changed later":  {answers["repolist"] + repo(id, "enabled", "created by dnf config-manager from file:///srv/"+secret+"/el8", "https://new.test/"), customRepo},
 		"the address was changed": {answers["repolist"] + repo(id, "enabled", "Acme", "https://new.example/"), customRepo},
 	} {
 		a := map[string]string{"rpm -qa": answers["rpm -qa"], "--installed": installed, "repoquery --upgrades": answers["repoquery --upgrades"], "--disableexcludes=all": strings.ReplaceAll(answers["--disableexcludes=all"], "repo.internal.example_el8", id)}
@@ -413,6 +416,24 @@ func TestDNFAddressIDs(t *testing.T) {
 	repos, names := parseRepolist(repo("epel", "disabled", "Extra Packages", "https://dl.fedoraproject.org/pub/epel/8/Everything/x86_64/") + repo("crb", "enabled", "CRB", "https://repo.almalinux.org/crb"))
 	if len(repos) != 1 || repos[0].Name != "crb" || dnfName("epel", names) != "epel" || dnfName(installerRepo, names) != installerRepo || dnfName("unknown", names) != customRepo {
 		t.Errorf("%+v %v", repos, names)
+	}
+}
+
+// The name dnf gave a repository tells that its id is an address, where the id does not.
+func TestAddedByAddress(t *testing.T) {
+	repo := func(id, name, url string) string {
+		return "\nRepo-id            : " + id + "\nRepo-name          : " + name + "\nRepo-status        : enabled\nRepo-baseurl       : " + url + "\n"
+	}
+	for _, c := range []struct{ id, name, url, want string }{
+		{"srv_X_el8", "created by dnf config-manager from file:///srv/X/el8", "file:///srv/X/el8", customRepo},
+		{"build_X", "created by dnf config-manager from http://build/X", "http://mirror.test/other", customRepo},
+		{"build_X", "added from: http://build/X", "http://mirror.test/other", customRepo},
+		{"build_X", "created by dnf config-manager\n                   : from http://build/X", "http://mirror.test/other", customRepo},
+		{"local", "Packages of ours", "file:///srv/X/el8", "local"},
+	} {
+		if _, names := parseRepolist(repo(c.id, c.name, c.url)); names[c.id] != c.want {
+			t.Errorf("%s (%s): %q", c.id, c.name, names[c.id])
+		}
 	}
 }
 
@@ -509,12 +530,12 @@ func TestRestart(t *testing.T) {
 	put(t, root, "/proc/1/stat", "1 (a) b) S 0 1 1 0 -1 4194560 1 1 1 1 1 1 1 1 20 0 1 0 50000 1 1")
 	w := &worker{root: root, s: Snapshot{Packages: []Package{{Name: "libc6"}, {Name: "systemd"}, {Name: "curl"}}}}
 	w.installedAt = func(p Package) int64 { return map[string]int64{"libc6": 1501, "systemd": 1499, "curl": 9999}[p.Name] }
-	got := w.restart()
+	got := w.restart(bootedAt(root))
 	if want := (Restart{BootedAt: 1500, Libraries: []string{"libc6"}}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v want %+v", got, want)
 	}
 	put(t, root, "/run/reboot-required", "*** System restart required ***")
-	if !w.restart().Flag {
+	if !w.restart(0).Flag {
 		t.Fatal("the request of the distribution is missing")
 	}
 }
@@ -702,6 +723,16 @@ func TestProperties(t *testing.T) {
 	}
 }
 
+// PrivatePIDs came with systemd 257; an older one would refuse to start the service.
+func TestOtherProcesses(t *testing.T) {
+	c := NewCollector("/agent")
+	for version, want := range map[int]bool{239: false, 256: false, 257: true, 259: true} {
+		if got := slices.Contains(c.args("unit", version), "PrivatePIDs=yes"); got != want {
+			t.Errorf("systemd %d: %v", version, got)
+		}
+	}
+}
+
 func TestPasswordFiles(t *testing.T) {
 	root := t.TempDir()
 	shadow := put(t, root, "/etc/shadow", "x")
@@ -750,5 +781,43 @@ func TestCopyHistory(t *testing.T) {
 	}
 	if err := copyHistory(t.TempDir(), t.TempDir()); err != nil {
 		t.Errorf("without a history: %v", err)
+	}
+}
+
+// systemdRun stands in for systemd-run: it connects the files it is told about, like systemd does.
+func systemdRun(t *testing.T, service string) *Collector {
+	t.Helper()
+	dir := t.TempDir()
+	script := put(t, dir, "/systemd-run", `#!/bin/sh
+[ "$1" = --version ] && { echo "systemd 257 (257)"; exit; }
+for a; do case $a in
+StandardInput=file:*) exec < "${a#*file:}" ;;
+StandardOutput=file:*) exec > "${a#*file:}" ;;
+StandardError=file:*) exec 2> "${a#*file:}" ;;
+--pipe) exit 99 ;;
+esac; done
+`+service)
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &Collector{exe: "/agent", runBin: script, ctl: "/bin/true", files: filepath.Join(dir, "units")}
+}
+
+func TestCollectThroughFiles(t *testing.T) {
+	c := systemdRun(t, `cat >&2; echo '{"manager":"apt","packages":[{"name":"bash","version":"5"}]}'`)
+	s, log, err := c.Collect(t.Context(), []string{"/srv/x"})
+	if err != nil || len(s.Packages) != 1 || !strings.Contains(log, "/srv/x") {
+		t.Fatalf("%+v %q %v", s, log, err)
+	}
+	if left, _ := os.ReadDir(c.files); len(left) != 0 {
+		t.Errorf("files stay: %v", left)
+	}
+	c = systemdRun(t, `echo large >&2; truncate -s 1T /proc/self/fd/2; echo '{}'`)
+	if _, log, err := c.Collect(t.Context(), nil); !errors.Is(err, unitio.ErrTooLarge) || !strings.HasPrefix(log, "large") || len(log) > maxLog {
+		t.Errorf("%.20q %v", log, err)
+	}
+	c = systemdRun(t, `echo broken >&2; exit 3`)
+	if _, log, err := c.Collect(t.Context(), nil); err == nil || log != "broken" {
+		t.Errorf("%q %v", log, err)
 	}
 }

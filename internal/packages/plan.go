@@ -64,7 +64,7 @@ func NewPlanner(dir, exe string, c *Composer, log *slog.Logger) *Planner {
 	if bin := firewall.FindNft(); bin != "" {
 		nft = firewall.Exec{Bin: bin}
 	}
-	return &Planner{Dir: dir, Composer: c, Log: log, sandbox: newSystemd(exe, nft)}
+	return &Planner{Dir: dir, Composer: c, Log: log, sandbox: newSystemd(exe, filepath.Join(dir, "units"), nft)}
 }
 
 // Support returns "" or the reason this server cannot be managed.
@@ -369,7 +369,7 @@ func (p *Planner) work(ctx context.Context, w work) (*answer, *Error) {
 	if w.offline {
 		w.job.Expect.Closed = append(w.job.Expect.Closed, publicAddr)
 	}
-	u := unit{id: w.unit, owner: pr.owner, net: n, offline: w.offline}
+	u := unit{id: w.unit, owner: pr.owner, net: n, offline: w.offline, large: w.in != nil || w.out != nil}
 	if w.write != nil {
 		u.write = w.write.Path
 	}

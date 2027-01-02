@@ -119,8 +119,8 @@ func readKernel(root string, list []Package) Kernel {
 // everywhere are packages that every process uses or that cannot be restarted on their own.
 var everywhere = []string{"libc6", "glibc", "systemd", "dbus", "dbus-daemon", "dbus-broker"}
 
-func (w *worker) restart() Restart {
-	r := Restart{BootedAt: bootedAt(w.root), Libraries: []string{}, Flag: exists(w.root + "/run/reboot-required")}
+func (w *worker) restart(booted int64) Restart {
+	r := Restart{BootedAt: booted, Libraries: []string{}, Flag: exists(w.root + "/run/reboot-required")}
 	for _, p := range w.s.Packages {
 		if slices.Contains(everywhere, p.Name) && !slices.Contains(r.Libraries, p.Name) && r.BootedAt > 0 && w.installedAt(p) > r.BootedAt {
 			r.Libraries = append(r.Libraries, p.Name)

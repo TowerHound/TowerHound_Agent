@@ -1456,9 +1456,9 @@ func TestOpenReal(t *testing.T) {
 func TestUnitArguments(t *testing.T) {
 	l := &systemdLauncher{engine: scanner.Engine{Dir: "/opt/engine/"}, run_: "/usr/bin/systemd-run", ctl: "/usr/bin/systemctl"}
 	argv := strings.Join(l.argv("u", job{args: []string{"-f", "/x.list"}, timeout: time.Minute, memory: "512M", weight: 20, nice: 19,
-		private: []string{"tmp"}, work: "/w", readOnly: []string{"/home"}, offline: true, silent: true}), " ")
+		private: []string{"tmp"}, work: "/w", readOnly: []string{"/home"}, offline: true, silent: true}, []string{"-p", "StandardOutput=file:/f/out"}), " ")
 	for _, want := range []string{"--wait", "--unit=u", "MemoryMax=512M", "RuntimeMaxSec=60", "KillSignal=SIGKILL", "BindPaths=/w/tmp:/opt/engine/tmp",
-		"ReadOnlyPaths=-/home", "PrivateNetwork=yes", "ReadWritePaths=/opt/engine", "/opt/engine/scanner -f /x.list"} {
+		"ReadOnlyPaths=-/home", "PrivateNetwork=yes", "StandardOutput=file:/f/out", "ReadWritePaths=/opt/engine", "/opt/engine/scanner -f /x.list"} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("%s is missing in %s", want, argv)
 		}
@@ -1484,7 +1484,7 @@ func TestExitCodeOfAScanWithHits(t *testing.T) {
 		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit "+code+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		l := &systemdLauncher{engine: scanner.Engine{Dir: dir}, run_: script, ctl: "/bin/true"}
+		l := &systemdLauncher{engine: scanner.Engine{Dir: dir}, run_: script, ctl: "/bin/true", files: filepath.Join(dir, "units")}
 		_, err := l.run(t.Context(), job{kind: "report", timeout: time.Minute, readOnly: []string{"/srv/with space"}})
 		return err
 	}
@@ -1500,7 +1500,7 @@ func TestExitCodeOfAScanWithHits(t *testing.T) {
 
 func TestUnitSkipsPathsThatNeedQuoting(t *testing.T) {
 	l := &systemdLauncher{engine: scanner.Engine{Dir: "/opt/engine"}, run_: "systemd-run"}
-	argv := strings.Join(l.argv("u", job{readOnly: []string{"/home", "/srv/with space"}}), "|")
+	argv := strings.Join(l.argv("u", job{readOnly: []string{"/home", "/srv/with space"}}, nil), "|")
 	if !strings.Contains(argv, "|ReadOnlyPaths=-/home|") || strings.Contains(argv, "space") {
 		t.Error(argv)
 	}

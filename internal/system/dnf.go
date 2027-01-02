@@ -143,7 +143,7 @@ func parseRepolist(out string) (repos []Repo, names map[string]string) {
 			return
 		}
 		names[id] = repoName(id)
-		if fromAddress(id, field["Repo-baseurl"]+" "+field["Repo-mirrors"]+" "+field["Repo-metalink"]) {
+		if addedByAddress(field["Repo-name"]) || fromAddress(id, field["Repo-baseurl"]+" "+field["Repo-mirrors"]+" "+field["Repo-metalink"]) {
 			names[id] = customRepo
 		}
 		if field["Repo-status"] != "disabled" {
@@ -177,6 +177,14 @@ var (
 	hostID = regexp.MustCompile(`^(?:[a-z0-9-]+\.)+(?:[a-z][a-z0-9-]*[a-z0-9]|[0-9]+\.[0-9]+\.[0-9]+)(?::[0-9]+)?_`)
 	noWord = regexp.MustCompile(`[^a-z0-9]+`)
 )
+
+// addedByAddress reports whether dnf gave the repository its name when it was added by its address ("created by dnf
+// config-manager from ADDRESS", "added from: ADDRESS"). Its id is then the address with other characters, also where
+// fromAddress cannot see it: an address without a host ("file:///srv/X/el8" is "srv_X_el8"), a host without a dot.
+func addedByAddress(name string) bool {
+	name = strings.ReplaceAll(name, " ", "") // dnf can break the line between any two words
+	return strings.Contains(name, "config-managerfrom") || strings.Contains(name, "addedfrom:")
+}
 
 // fromAddress reports whether a repository id was made out of an address: it has the host of one of its addresses in it, or
 // it looks like one, in case the address was changed later.

@@ -379,11 +379,21 @@ func (w *worker) unpack(ctx context.Context, in io.Reader) answer {
 	}
 	// Last, because a directory may be closed for writing and gets a new time with every file.
 	for _, d := range slices.Backward(dirs) {
-		if err := errors.Join(root.Chmod(d.name, d.mode), root.Chtimes(d.name, d.at, d.at)); err != nil {
+		if err := errors.Join(chmodDir(root, d.name, d.mode), root.Chtimes(d.name, d.at, d.at)); err != nil {
 			return w.failed(err)
 		}
 	}
 	return answer{}
+}
+
+// chmodDir takes the place of root.Chmod, which needs fchmodat2. The kernel of AlmaLinux 9 has that call, but its systemd does
+// not know it and refuses it in here. Allowing it would open a way around RestrictSUIDSGID.
+func chmodDir(root *os.Root, name string, mode fs.FileMode) error {
+	d, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Chmod(mode), d.Close())
 }
 
 func writeNew(root *os.Root, name string, r io.Reader, mode fs.FileMode, at time.Time) error {
